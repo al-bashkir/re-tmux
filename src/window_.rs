@@ -5855,8 +5855,7 @@ mod tests {
     fn a_session_group_keeps_the_order_of_joining_and_ends_with_its_last_session() {
         // A group stores IDs only: the sessions need not be in the table.
         let ids = [SessionId(30), SessionId(10), SessionId(20)];
-        let sg = session_group_new("test-group-order");
-        assert_eq!(session_group_new("test-group-order"), sg);
+        session_group_new("test-group-order");
         for &s in &ids {
             session_group_add_id("test-group-order", s);
         }
@@ -5867,11 +5866,13 @@ mod tests {
             session_group_session_ids("test-group-order").collect::<Vec<_>>(),
             ids
         );
-        assert!(find_session_group("test-group-other").is_some());
+        assert!(session_group_exists("test-group-other"));
         assert_eq!(
             session_group_of(ids[1]).as_deref(),
             Some("test-group-order")
         );
+        // A group that is there is not made again: it keeps its sessions.
+        session_group_new("test-group-order");
         assert_eq!(
             with_session_group("test-group-order", session_group::count),
             Some(3)
@@ -5883,7 +5884,7 @@ mod tests {
             session_group_remove(s);
         }
         assert_eq!(seen, ids);
-        assert!(find_session_group("test-group-order").is_none());
+        assert!(!session_group_exists("test-group-order"));
         // The other group never had a session: it stays until someone removes it.
         drop(remove_session_group("test-group-other"));
         assert_eq!(session_group_of(ids[0]), None);

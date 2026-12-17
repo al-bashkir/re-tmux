@@ -32,10 +32,7 @@ pub static CMD_FIND_WINDOW_ENTRY: cmd_entry = cmd_entry {
 fn cmd_find_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     let target = cmdq_get_target_id(item);
-    let Some(wp) = target
-        .wp
-        .filter(|&wp| with_state(|st| st.panes.find(wp).is_some()))
-    else {
+    let Some(wp) = target.wp.filter(|&wp| pane_exists(wp)) else {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
     // The match string goes into the filter with its bytes as they are.

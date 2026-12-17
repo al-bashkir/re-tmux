@@ -150,7 +150,7 @@ fn cmd_select_pane_marked_pane(self_: &cmd, s: SessionId, wl: WinlinkId, wp: Pan
         });
     }
     // The pane that is marked now (the state is not checked here, as in C).
-    let mwp = marked_state().wp.filter(|&p| !pane_ptr_any(p).is_null());
+    let mwp = marked_state().wp.filter(|&p| pane_exists_any(p));
 
     let mut ep = event_payload_create();
     let fs_pane = mwp.or(lwp).unwrap_or(wp);

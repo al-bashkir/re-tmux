@@ -378,7 +378,7 @@ pub fn cmd_split_window_mouse_move(c: ClientId, m: &mouse_event) {
         return;
     }
     // The pane that has this number, if there is one.
-    let wp = Some(PaneId(last_pane as u32)).filter(|&wp| !pane_ptr(wp).is_null());
+    let wp = Some(PaneId(last_pane as u32)).filter(|&wp| pane_exists(wp));
     let Some(wp) = wp.filter(|&wp| layout_pane_is_floating(wp)) else {
         with_state(|st| {
             st.clients

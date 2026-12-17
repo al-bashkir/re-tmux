@@ -83,7 +83,7 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let count = args.count();
     let mut wait = !args.has(b'b');
     let mut space = true;
-    let wp = target.wp.filter(|&wp| !pane_ptr_any(wp).is_null());
+    let wp = target.wp.filter(|&wp| pane_exists_any(wp));
     let pane = args.has(b'P');
 
     if pane {

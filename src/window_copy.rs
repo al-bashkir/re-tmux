@@ -61,10 +61,10 @@ pub static WINDOW_VIEW_MODE: window_mode = window_mode {
     },
 };
 
-/// The entry of a copy mode or a view mode (the functions of the mode run while it is in the
-/// table, live or closed).
-fn window_copy_entry(id: ModeId) -> Option<NonNull<window_mode_entry>> {
-    with_state(|st| st.modes.get(id))
+/// Is the entry of a copy mode or a view mode in the table, live or closed (the functions of the
+/// mode run while it is)?
+fn window_copy_entry_exists(id: ModeId) -> bool {
+    with_state(|st| st.modes.contains_any(id))
 }
 
 /// Take the input parser out of the view mode `id` for a parse (see `input_take`). None if the
@@ -3774,7 +3774,7 @@ fn window_copy_cmd_refresh_now(cs: &mut window_copy_cmd_state) -> window_copy_cm
     }
 
     let follow = window_copy_with(id, |data, _| data.refresh_follows()) == Some(true);
-    if window_copy_entry(id).is_some() {
+    if window_copy_entry_exists(id) {
         window_copy_do_refresh(id, follow);
     }
     window_pane_clear_flags_id(cs.pane, window_pane_flags::PANE_UNSEENCHANGES);
@@ -7328,7 +7328,7 @@ pub fn window_copy_rectangle_set(id: ModeId, rectflag: bool) {
 fn window_copy_mouse_mode(m: &mouse_event) -> Option<(PaneId, ModeId)> {
     let (_, wl) = mouse_window(m)?;
     let wp = mouse_pane_in(wl?, m)??;
-    with_state(|st| st.panes.find(wp))?;
+    pane_exists(wp).then_some(())?;
     if window_pane_mode_id(wp) == WINDOW_PANE_NO_MODE {
         return None;
     }

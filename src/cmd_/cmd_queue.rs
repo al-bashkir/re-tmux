@@ -144,12 +144,6 @@ pub fn cmdq_item_exists(id: CmdqItemId) -> bool {
     with_item(id, |_| ()).is_some()
 }
 
-/// The address of an item, for a line of the log only: null if the item is gone. The caller cannot
-/// read through it.
-pub fn cmdq_item_log_addr(id: CmdqItemId) -> *const () {
-    with_state(|st| st.cmdq_items.find(id)).map_or(null(), |item| item.as_ptr().cast_const().cast())
-}
-
 /// The items of a queue in the order they run, and the item that runs now.
 pub struct cmdq_list {
     pub item: Option<CmdqItemId>,
@@ -176,7 +170,7 @@ impl fmt::Display for QueueName {
             return f.write_str("<global>");
         };
         match client_name_opt(id) {
-            None => write!(f, "<{:p}>", client_ptr_any(id)),
+            None => write!(f, "<{:p}>", id_bits(id)),
             Some(name) => write!(f, "<{}>", _b(&name)),
         }
     }

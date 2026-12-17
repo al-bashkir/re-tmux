@@ -113,12 +113,12 @@ pub fn event_payload_set_target(ep: &mut event_payload, fs: &cmd_find_state) {
         })
     });
     let s =
-        fs.s.filter(|&s| !session_ptr_any(s).is_null())
+        fs.s.filter(|&s| session_exists_any(s))
             .or(wl.and_then(|(_, s, _)| s));
     let w =
-        fs.w.filter(|&w| !window_ptr_any(w).is_null())
+        fs.w.filter(|&w| window_exists_any(w))
             .or(wl.and_then(|(_, _, w)| w));
-    let wp = fs.wp.filter(|&wp| !pane_ptr_any(wp).is_null());
+    let wp = fs.wp.filter(|&wp| pane_exists_any(wp));
     event_payload_set_target_id(ep, wl.map_or(-1, |(idx, _, _)| idx), s, w, wp);
 }
 
@@ -135,7 +135,7 @@ pub fn event_payload_get_target(
         t.w.as_ref().map(Held::id),
         t.wp.as_ref().map(Held::id),
     );
-    let alive = ts.is_some_and(|s| with_state(|st| st.sessions.find(s).is_some()));
+    let alive = ts.is_some_and(session_exists);
 
     let mut wl = None;
     if let Some(s) = ts

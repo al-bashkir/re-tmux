@@ -877,7 +877,7 @@ fn text_changed() -> bool {
 fn persist_tick() {
     // A failed write is found here, whether @persist is on or not.
     let failed = drain_done();
-    if all_sessions().next().is_some() {
+    if all_session_ids().next().is_some() {
         HAD_SESSION.store(true, Ordering::Relaxed);
     }
     // After SIGTERM or SIGINT the panes fall back to their shells: that is not to be saved.
@@ -940,7 +940,7 @@ fn persist_tick() {
 pub fn persist_exit_empty() {
     if persist_stopping()
         || !HAD_SESSION.load(Ordering::Relaxed)
-        || all_sessions().next().is_some()
+        || all_session_ids().next().is_some()
         || !flag_option(OptionsOwner::GlobalSession, "@persist", false)
     {
         return;
@@ -1507,7 +1507,7 @@ pub fn persist_restore() {
 /// that was used most recently (the first of them when none was used). None if the restore made
 /// no session that still exists.
 fn persist_restored_last() -> Option<SessionId> {
-    let alive = |id: &SessionId| with_state(|st| st.sessions.get(*id)).is_some();
+    let alive = |id: &SessionId| session_exists_any(*id);
     RESTORED.with_borrow(|restored| {
         let live: Vec<_> = restored
             .sessions

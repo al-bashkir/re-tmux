@@ -79,10 +79,9 @@ pub enum PeerDispatch {
     Client,
 }
 
-/// The pointer of the peer with this ID, null when it is gone (adapter for the old code that holds
-/// peers by pointer, and for the log lines).
-pub(crate) fn peer_ptr(id: PeerId) -> *mut tmuxpeer {
-    with_state(|st| st.peers.find(id)).map_or(null_mut(), NonNull::as_ptr)
+/// Is the peer with this ID in the table (it is not removed yet)?
+fn peer_exists(id: PeerId) -> bool {
+    with_state(|st| st.peers.contains(id))
 }
 
 /// Call the dispatcher of a peer. `msg` is none when the peer is lost or has an error. No table
@@ -131,7 +130,7 @@ pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) 
                 Some(Ok(Some(msg))) => msg,
             };
             let msgtype = msgtype::try_from(msg.hdr.type_);
-            log_debug!("peer {:p} message {:?}", peer_ptr(id), msgtype);
+            log_debug!("peer {:p} message {:?}", id_bits(id), msgtype);
 
             if peer_check_version(id, &msg.hdr) {
                 // The fd of the message is closed (C: imsg_get_fd and close).
@@ -142,7 +141,7 @@ pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) 
             peer_dispatch(id, Some(&mut msg));
 
             // The dispatcher can have removed the peer.
-            if peer_ptr(id).is_null() {
+            if !peer_exists(id) {
                 return;
             }
         }
@@ -192,7 +191,7 @@ fn peer_check_version(id: PeerId, hdr: &ImsgHdr) -> bool {
     if hdr.type_ == msgtype::MSG_VERSION as u32 || version == PROTOCOL_VERSION as u32 {
         return false;
     }
-    log_debug!("peer {:p} bad version {}", peer_ptr(id), version);
+    log_debug!("peer {:p} bad version {}", id_bits(id), version);
 
     // C ignores the result.
     let _ = proc_send_id(id, msgtype::MSG_VERSION, None, &[]);
@@ -317,7 +316,7 @@ pub fn proc_loop(tp: &tmuxproc, loopcb: Option<fn() -> i32>) {
 pub fn proc_exit(tp: &tmuxproc) {
     // The peers in ID order: the order they were added, as the C list of peers.
     let mut after = None;
-    while let Some((id, _)) = with_state(|st| st.peers.next_live(after)) {
+    while let Some(id) = with_state(|st| st.peers.next_live(after)) {
         let _ = with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.flush()));
         after = Some(id);
     }
@@ -390,26 +389,19 @@ pub fn proc_add_peer(fd: OwnedFd, dispatch: PeerDispatch) -> PeerId {
                 dispatch,
             }),
             0,
-        )
+        );
     });
 
-    log_debug!(
-        "add peer {:p}: {} ({:?})",
-        peer_ptr(id),
-        fd_number,
-        dispatch
-    );
+    log_debug!("add peer {:p}: {} ({:?})", id_bits(id), fd_number, dispatch);
 
     proc_update_event(id);
     id
 }
 
-/// Remove the peer: its event is deleted, its queue is cleared, and its socket is closed. The
-/// pointer of the peer is not valid after this.
+/// Remove the peer: its event is deleted, its queue is cleared, and its socket is closed.
 pub fn proc_remove_peer(id: PeerId) {
-    let ptr = peer_ptr(id);
     let removed = with_state(|st| st.peers.remove(id));
-    log_debug!("remove peer {:p}", ptr);
+    log_debug!("remove peer {:p}", id_bits(id));
 
     if let Some(mut peer) = removed {
         let p = peer.get_mut();

@@ -3357,8 +3357,8 @@ fn input_fire_command_event(pane: PaneId, name: &str) {
     // An object of the state that is not in its table is left out (as its pointer was null).
     let (s, wl) = with_state(|st| {
         (
-            fs.s.filter(|&s| st.sessions.get(s).is_some()),
-            fs.wl.filter(|&wl| st.winlinks.find(wl).is_some()),
+            fs.s.filter(|&s| st.sessions.contains_any(s)),
+            fs.wl.filter(|&wl| st.winlinks.contains(wl)),
         )
     });
     if let Some(s) = s {
@@ -3795,7 +3795,7 @@ fn input_client_requests(cid: ClientId) -> Vec<RequestId> {
     let mut list = Vec::new();
     with_state(|st| {
         let mut after = None;
-        while let Some((id, _)) = st.requests.next_live(after) {
+        while let Some(id) = st.requests.next_live(after) {
             if st.requests.with(id, |ir| ir.c == Some(cid)) == Some(true) {
                 list.push(id);
             }

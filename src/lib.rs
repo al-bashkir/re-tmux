@@ -165,7 +165,7 @@ use std::{
         CStr, CString, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulonglong, c_void,
     },
     mem::size_of,
-    ptr::{NonNull, null, null_mut},
+    ptr::{NonNull, null_mut},
     sync::{
         Mutex,
         atomic::{self, AtomicBool, AtomicU32, AtomicU64},
@@ -1545,8 +1545,7 @@ struct window_pane {
     id: u32,
     active_point: u32,
 
-    /// The window of the pane. Write it with `window_pane_link_window_id`. Read it as a pointer
-    /// with `window_ptr`.
+    /// The window of the pane. Write it with `window_pane_link_window_id`.
     window_id: Option<WindowId>,
     /// Taken at the free of the pane (`window_pane_free`), so the order of the free stays as it
     /// is. The parent of the set is the options of the window.
@@ -1839,7 +1838,7 @@ struct winlink {
     /// The window that `window_ref` holds, and it stays when the reference goes (as the pointer
     /// of C does) until the winlink is freed: the code that sees a winlink while its window is
     /// destroyed reads the same window. Only `winlink_set_window_id` and
-    /// `winlink_swap_windows_id` write it. Read it as a pointer with `window_ptr`.
+    /// `winlink_swap_windows_id` write it.
     window_id: Option<WindowId>,
     /// The reference to the window. `session_winlink_remove` takes it out before the winlink leaves the
     /// index of its session, as C removes the reference there: the last reference destroys the
@@ -2458,20 +2457,17 @@ impl cmd_find_state {
 
     /// The session of the state, or none if it has none or the session is gone.
     fn live_s(&self) -> Option<SessionId> {
-        self.s
-            .filter(|&s| with_state(|st| st.sessions.get(s).is_some()))
+        self.s.filter(|&s| session_exists_any(s))
     }
 
     /// The window of the state, or none if it has none or the window is gone.
     fn live_w(&self) -> Option<WindowId> {
-        self.w
-            .filter(|&w| with_state(|st| st.windows.get(w).is_some()))
+        self.w.filter(|&w| window_exists_any(w))
     }
 
     /// The pane of the state, or none if it has none or the pane is gone.
     fn live_wp(&self) -> Option<PaneId> {
-        self.wp
-            .filter(|&wp| with_state(|st| st.panes.get(wp).is_some()))
+        self.wp.filter(|&wp| pane_exists_any(wp))
     }
 }
 
@@ -2889,7 +2885,7 @@ struct client {
     prompt_id: Option<PromptId>,
 
     /// The session of the client, or none. Set only by `client_store_session`. All zero bytes are
-    /// none, as the client is made from zero bytes. Read it as a pointer with `session_ptr`.
+    /// none, as the client is made from zero bytes.
     session: Option<SessionId>,
     /// The session that the client had before. The session can be freed: C leaves the pointer as
     /// it is, so this ID says which session it was. Set only by `client_save_last_session_id` and

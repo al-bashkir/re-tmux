@@ -104,9 +104,9 @@ fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> Option<(OptionsOwner, Opt
     // An object of the state that is gone from its table is left out.
     let (s, wp, wl) = with_state(|st| {
         (
-            fs.s.filter(|&s| st.sessions.get(s).is_some()),
-            fs.wp.filter(|&wp| st.panes.get(wp).is_some()),
-            fs.wl.filter(|&wl| st.winlinks.find(wl).is_some()),
+            fs.s.filter(|&s| st.sessions.contains_any(s)),
+            fs.wp.filter(|&wp| st.panes.contains_any(wp)),
+            fs.wl.filter(|&wl| st.winlinks.contains(wl)),
         )
     });
     let find = |owner| options_holder(owner, hd.name).map(|holder| (owner, holder));
@@ -527,7 +527,7 @@ pub fn hooks_monitor_add(
     // A session that is gone from its table is left out. The monitor is freed only by
     // `hooks_monitor_free`, which removes the sink and ends the set first.
     let set = MonitorSet::for_session(
-        s.filter(|&s| !session_ptr_any(s).is_null()),
+        s.filter(|&s| session_exists_any(s)),
         MonitorTarget::Hook(hm),
     );
     let sink = events_add_sink(name, hooks_monitor_hook_cb, id_bits(hm));

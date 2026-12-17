@@ -106,7 +106,7 @@ fn cmd_switch_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             return cmd_retval::CMD_RETURN_ERROR;
         }
     } else if args.has(b'l') {
-        s = last_session.filter(|&last| !session_ptr(last).is_null());
+        s = last_session.filter(|&last| session_exists(last));
         if s.is_none() {
             cmdq_error_id!(item, "can't find last session");
             return cmd_retval::CMD_RETURN_ERROR;

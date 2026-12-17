@@ -21,7 +21,7 @@ use crate::*;
 /// The live session with this number, as an ID (none if there is no such session).
 pub fn session_find_id(id: u32) -> Option<SessionId> {
     let id = SessionId(id);
-    with_state(|st| st.sessions.find(id)).map(|_| id)
+    session_exists(id).then_some(id)
 }
 
 /// The IDs of the winlinks of a session in index order. The walk has the next winlink before the
@@ -335,7 +335,7 @@ pub fn session_update_activity_id(s: SessionId, from: Option<timeval>) {
 /// session is not live or no session is. The one after the last is the first, and the one before
 /// the first is the last.
 fn session_in_order(s: SessionId, sort_crit: &sort_criteria, forward: bool) -> Option<SessionId> {
-    if all_sessions().next().is_none() || session_ptr(s).is_null() {
+    if all_session_ids().next().is_none() || !session_exists(s) {
         return None;
     }
 
@@ -619,23 +619,16 @@ pub fn session_group_of(s: SessionId) -> Option<Rc<str>> {
     session_group_name_of(s)
 }
 
-/// Find session group by name.
-pub fn session_group_find(name: &str) -> *mut session_group {
-    find_session_group(name).map_or(null_mut(), NonNull::as_ptr)
-}
-
-/// Create a new session group.
-pub fn session_group_new(name: &str) -> *mut session_group {
-    let sg = session_group_find(name);
-    if !sg.is_null() {
-        return sg;
+/// Create a new session group. A group with this name is left as it is.
+pub fn session_group_new(name: &str) {
+    if session_group_exists(name) {
+        return;
     }
 
     insert_session_group(Box::new(session_group {
         name: name.to_string().into(),
         sessions: Vec::new(),
-    }))
-    .as_ptr()
+    }));
 }
 
 /// Add a session to a session group, at the end of its list. A session that is in a group already

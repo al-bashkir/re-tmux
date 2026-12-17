@@ -43,7 +43,7 @@ pub fn set_global_options(oo: Box<options>) {
     with_state(|st| {
         st.global_sets
             .table(GlobalSet::Server)
-            .insert(GlobalSet::Server, oo, 0)
+            .insert(GlobalSet::Server, oo, 0);
     });
 }
 
@@ -52,7 +52,7 @@ pub fn set_global_s_options(oo: Box<options>) {
     with_state(|st| {
         st.global_sets
             .table(GlobalSet::Session)
-            .insert(GlobalSet::Session, oo, 0)
+            .insert(GlobalSet::Session, oo, 0);
     });
 }
 
@@ -61,7 +61,7 @@ pub fn set_global_w_options(oo: Box<options>) {
     with_state(|st| {
         st.global_sets
             .table(GlobalSet::Window)
-            .insert(GlobalSet::Window, oo, 0)
+            .insert(GlobalSet::Window, oo, 0);
     });
 }
 

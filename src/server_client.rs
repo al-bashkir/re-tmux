@@ -425,10 +425,10 @@ pub fn server_client_create(fd: std::os::fd::OwnedFd) -> ClientId {
     cn.click_timer.set(server_client_click_timer, id_bits(id));
     cn.exit_timer.set(server_client_exit_timer, id_bits(id));
 
-    let c = with_state(|s| s.clients.insert(id, cn, 0));
+    with_state(|s| s.clients.insert(id, cn, 0));
 
     cmdq_new(id);
-    log_debug!("new client {:p}", c);
+    log_debug!("new client {:p}", id_bits(id));
     id
 }
 
@@ -628,8 +628,7 @@ fn client_update<R>(id: ClientId, f: impl FnOnce(&mut client) -> R) -> Option<R>
 
 /// Lost a client. The steps are in the order of C; the descriptors are closed where C closes them.
 pub fn server_client_lost_id(id: ClientId) {
-    let c = client_ptr_any(id);
-    if c.is_null() {
+    if !client_exists_any(id) {
         return;
     }
     cfg_client_lost(id);
@@ -642,10 +641,10 @@ pub fn server_client_lost_id(id: ClientId) {
     file_lost_client(id, libc::EINTR);
 
     with_state(|s| s.clients.close(id));
-    log_debug!("lost client {:p}", c);
+    log_debug!("lost client {:p}", id_bits(id));
 
     // The entry is closed, not freed: the client holds a reference to itself until the unref at
-    // the end, so `c` is valid for all the calls below, and no scope is open.
+    // the end, so it is in the table for all the calls below, and no scope is open.
     cmd_wait_for_client_lost(id);
     cmdq_next_in(Some(id));
 
@@ -1781,7 +1780,7 @@ fn server_client_update_latest(c: ClientId) {
         return;
     };
 
-    let latest = (!client_ptr_any(c).is_null()).then_some(c);
+    let latest = client_exists_any(c).then_some(c);
     let changed = with_state(|st| {
         st.windows.with_mut_any(w, |w| {
             let changed = w.latest != latest;
@@ -3589,7 +3588,7 @@ fn server_client_dispatch_message(id: ClientId, msg: &mut Imsg) {
 
     log_debug!(
         "client {:p} invalid message type {}",
-        client_ptr_any(id),
+        id_bits(id),
         msg.hdr.type_
     );
     client_kill(id);
@@ -3994,7 +3993,7 @@ fn server_client_identify_done(id: ClientId) {
     // config has not been loaded - they might have been run from inside it
     if !with_client(id, |c| c.flags.intersects(client_flag::EXIT)).unwrap_or(true)
         && !CFG_FINISHED.load(atomic::Ordering::Acquire)
-        && with_state(|s| s.clients.next_live(None)).map(|(first, _)| first) == Some(id)
+        && with_state(|s| s.clients.next_live(None)) == Some(id)
     {
         start_cfg();
     }

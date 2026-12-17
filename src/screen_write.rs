@@ -265,7 +265,7 @@ impl tty_ctx {
 /// the ID of the window in the bits, see `id_bits`). A window that is gone does nothing.
 extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, arg: *mut c_void) {
     let w = id_from_bits::<WindowId>(arg);
-    if with_state(|st| st.windows.find(w)).is_none() {
+    if !window_exists(w) {
         return;
     }
     tty_update_window_offset(w);

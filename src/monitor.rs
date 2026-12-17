@@ -134,7 +134,7 @@ fn monitor_get_session(id: MonitorId) -> Option<(Option<ClientId>, Option<Sessio
         client_flags_and_session(c).and_then(|(_, s)| s)
     } else if let Some(s) = session {
         // The set holds a reference, so the session can be dead but not freed.
-        (!session_ptr(s).is_null()).then_some(s)
+        session_exists(s).then_some(s)
     } else {
         all_session_ids().next()
     };
@@ -357,7 +357,7 @@ fn monitor_check_window(id: MonitorId, name: &[u8]) {
     let Some(w) = monitor_item_id(id, name).map(WindowId) else {
         return;
     };
-    if window_ptr(w).is_null() {
+    if !window_exists(w) {
         return;
     }
 

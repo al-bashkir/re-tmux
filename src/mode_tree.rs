@@ -2117,7 +2117,7 @@ fn mode_tree_display_help(mode: ModeId) {
 /// Show a menu to a client at the place (`x`, `y`) of the pane of a tree: the menu of the line at
 /// that row, or the menu for a place outside the lines if `outside` is not 0.
 fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, outside: i32) {
-    if client_ptr_any(client).is_null() {
+    if !client_exists_any(client) {
         return;
     }
     let Some((line, items, title, pane)) = mode_tree_with_ref(mode, |t| {
@@ -2837,7 +2837,7 @@ pub fn mode_tree_run_command_bytes(
         return;
     }
     // A client that has no entry is no client.
-    let client = client.filter(|&c| !client_ptr_any(c).is_null());
+    let client = client.filter(|&c| client_exists_any(c));
 
     match cmd_parse_bytes(command, None) {
         Err(mut error) => {

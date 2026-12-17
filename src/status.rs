@@ -770,7 +770,7 @@ pub fn status_prompt_set(
     flags: prompt_flags,
     prompt_type: prompt_type,
 ) {
-    if client_ptr_any(c).is_null() {
+    if !client_exists_any(c) {
         return;
     }
     server_client_clear_overlay(c);

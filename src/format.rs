@@ -251,27 +251,27 @@ pub struct format_tree {
 impl format_tree {
     /// The client of the defaults, or none if it is not in the table any more.
     fn c_live(&self) -> Option<ClientId> {
-        self.c.filter(|&c| !client_ptr_any(c).is_null())
+        self.c.filter(|&c| client_exists_any(c))
     }
 
-    /// The session, or none if it is not in the table any more (`s_ptr` is not null).
+    /// The session, or none if it is not in the table any more.
     fn s_live(&self) -> Option<SessionId> {
-        self.s.filter(|&s| !session_ptr_any(s).is_null())
+        self.s.filter(|&s| session_exists_any(s))
     }
 
-    /// The winlink, or none if it is not live any more (`wl_ptr` is not null).
+    /// The winlink, or none if it is not live any more.
     fn wl_live(&self) -> Option<WinlinkId> {
-        self.wl.filter(|&wl| !winlink_ptr(wl).is_null())
+        self.wl.filter(|&wl| winlink_exists(wl))
     }
 
-    /// The window, or none if it is not in the table any more (`w_ptr` is not null).
+    /// The window, or none if it is not in the table any more.
     fn w_live(&self) -> Option<WindowId> {
-        self.w.filter(|&w| !window_ptr_any(w).is_null())
+        self.w.filter(|&w| window_exists_any(w))
     }
 
-    /// The pane, or none if it is not in the table any more (`wp_ptr` is not null).
+    /// The pane, or none if it is not in the table any more.
     fn wp_live(&self) -> Option<PaneId> {
-        self.wp.filter(|&wp| !pane_ptr_any(wp).is_null())
+        self.wp.filter(|&wp| pane_exists_any(wp))
     }
 
     /// The client that the tree holds a reference of, or none.
@@ -811,7 +811,7 @@ fn format_base_mode_flag(ft: &format_tree, flag: mode_flag) -> format_table_type
 fn format_mouse_pane(m: &mouse_event) -> Option<PaneId> {
     let (_, wl) = mouse_window(m)?;
     let wp = mouse_pane_in(wl?, m)??;
-    with_state(|st| st.panes.find(wp)).map(|_| wp)
+    pane_exists(wp).then_some(wp)
 }
 
 /// The pane of the mouse event of the tree and the place in it, if the event is valid and in a
@@ -3876,7 +3876,7 @@ impl FormatTree {
         let mut ft = Self {
             ft: format_create_ids(
                 item.and_then(cmdq_get_client_id)
-                    .filter(|&c| !client_ptr_any(c).is_null()),
+                    .filter(|&c| client_exists_any(c)),
                 item,
                 FORMAT_NONE,
                 format_flags::empty(),
@@ -5322,7 +5322,7 @@ fn format_cycle(es: &format_expand_state, frames: &[u8], count: u32) -> Vec<u8> 
     // Redraw the status line so the frames advance on their own; a single frame never changes
     // so there is nothing to redraw for.
     if n > 1
-        && let Some(c) = ft.client_id().filter(|&c| !client_ptr_any(c).is_null())
+        && let Some(c) = ft.client_id().filter(|&c| client_exists_any(c))
     {
         cycle_start_timer(c);
     }

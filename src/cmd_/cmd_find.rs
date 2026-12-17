@@ -150,7 +150,7 @@ fn cmd_find_session_better(s: SessionId, than: Option<SessionId>, flags: cmd_fin
 
 /// Can this session be usefully targeted?
 fn cmd_find_session_valid(s: SessionId) -> bool {
-    with_state(|st| st.sessions.find(s).is_some())
+    session_exists(s)
         && session_curw(s)
             .and_then(winlink_window)
             .and_then(window_active_pane)
@@ -329,7 +329,7 @@ impl cmd_find_state {
         if session.starts_with(b"$") {
             self.s = cmd_find_parse_id(session, b'$')
                 .map(SessionId)
-                .filter(|&s| with_state(|st| st.sessions.find(s).is_some()));
+                .filter(|&s| session_exists(s));
             return self.s.is_some();
         }
 
@@ -398,7 +398,7 @@ impl cmd_find_state {
         if window.starts_with(b"@") {
             self.w = cmd_find_parse_id(window, b'@')
                 .map(WindowId)
-                .filter(|&w| with_state(|st| st.windows.find(w).is_some()));
+                .filter(|&w| window_exists(w));
             if self.w.is_none() {
                 return false;
             }
@@ -442,7 +442,7 @@ impl cmd_find_state {
         if window.starts_with(b"@") {
             self.w = cmd_find_parse_id(window, b'@')
                 .map(WindowId)
-                .filter(|&w| with_state(|st| st.windows.find(w).is_some()));
+                .filter(|&w| window_exists(w));
             let Some(w) = self.w else {
                 return false;
             };
@@ -546,7 +546,7 @@ impl cmd_find_state {
         if pane.starts_with(b"%") {
             self.wp = cmd_find_parse_id(pane, b'%')
                 .map(PaneId)
-                .filter(|&wp| with_state(|st| st.panes.find(wp).is_some()));
+                .filter(|&wp| pane_exists(wp));
             let Some(wp) = self.wp else {
                 return false;
             };
@@ -578,7 +578,7 @@ impl cmd_find_state {
         if pane.starts_with(b"%") {
             self.wp = cmd_find_parse_id(pane, b'%')
                 .map(PaneId)
-                .filter(|&wp| with_state(|st| st.panes.find(wp).is_some()));
+                .filter(|&wp| pane_exists(wp));
             let Some(wp) = self.wp else {
                 return false;
             };
@@ -607,7 +607,7 @@ impl cmd_find_state {
         if pane.starts_with(b"%") {
             self.wp = cmd_find_parse_id(pane, b'%')
                 .map(PaneId)
-                .filter(|&wp| with_state(|st| st.panes.find(wp).is_some()));
+                .filter(|&wp| pane_exists(wp));
             return self.wp.is_some_and(|wp| pane_window_id(wp) == Some(w));
         }
 
@@ -713,7 +713,7 @@ impl cmd_find_state {
             return false;
         };
         let linked = with_state(|st| {
-            st.sessions.find(s).is_some()
+            st.sessions.contains(s)
                 && st
                     .winlinks
                     .with(wl, |x| {
@@ -1010,7 +1010,7 @@ impl cmd_find_state {
                     __func__,
                     String::from_utf8_lossy(target.unwrap_or(b"none")),
                     s,
-                    cmdq_item_log_addr(item),
+                    id_bits(item),
                     cmd_find_flags_names(flags),
                 );
             }

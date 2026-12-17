@@ -153,7 +153,7 @@ pub struct WindowSpec<'a> {
 
 /// Make a window in a session, or respawn one. An error is the text that the user sees.
 pub fn spawn_window_spec(spec: &WindowSpec) -> Result<WinlinkId, String> {
-    if session_ptr_any(spec.s).is_null() {
+    if !session_exists_any(spec.s) {
         // The session is gone: C would use the pointer that it freed.
         return Err(String::new());
     }
@@ -161,8 +161,8 @@ pub fn spawn_window_spec(spec: &WindowSpec) -> Result<WinlinkId, String> {
         // An item, a winlink or a client that is gone is none.
         item: spec.item.filter(|&item| cmdq_item_exists(item)),
         s: spec.s,
-        wl: spec.wl.filter(|&wl| !winlink_ptr(wl).is_null()),
-        tc: spec.tc.filter(|&tc| !client_ptr_any(tc).is_null()),
+        wl: spec.wl.filter(|&wl| winlink_exists(wl)),
+        tc: spec.tc.filter(|&tc| client_exists_any(tc)),
         wp0: None,
         cell: None,
         name: spec.name,
@@ -334,7 +334,7 @@ pub struct PaneSpec<'a> {
 
 /// Make a pane in a window, or respawn one. An error is the text that the user sees.
 pub fn spawn_pane_spec(spec: &PaneSpec) -> Result<PaneId, String> {
-    if session_ptr_any(spec.s).is_null() || winlink_ptr(spec.wl).is_null() {
+    if !session_exists_any(spec.s) || !winlink_exists(spec.wl) {
         // The session or the winlink is gone: C would use the pointer that it freed.
         return Err(String::new());
     }
@@ -343,8 +343,8 @@ pub fn spawn_pane_spec(spec: &PaneSpec) -> Result<PaneId, String> {
         item: spec.item.filter(|&item| cmdq_item_exists(item)),
         s: spec.s,
         wl: Some(spec.wl),
-        tc: spec.tc.filter(|&tc| !client_ptr_any(tc).is_null()),
-        wp0: spec.wp0.filter(|&wp| !pane_ptr_any(wp).is_null()),
+        tc: spec.tc.filter(|&tc| client_exists_any(tc)),
+        wp0: spec.wp0.filter(|&wp| pane_exists_any(wp)),
         cell: spec.cell,
         name: None,
         argv: &spec.argv,
@@ -479,8 +479,8 @@ fn spawn_pane_graph(g: &Spawn<'_>) -> Result<PaneId, String> {
         Some(item) => (
             cmdq_get_target_id(item)
                 .s
-                .filter(|&s| !session_ptr_any(s).is_null()),
-            cmdq_get_client_id(item).filter(|&c| !client_ptr_any(c).is_null()),
+                .filter(|&s| session_exists_any(s)),
+            cmdq_get_client_id(item).filter(|&c| client_exists_any(c)),
         ),
     };
     let (Some(wl), Some(w)) = (g.wl, g.wl.and_then(winlink_window)) else {

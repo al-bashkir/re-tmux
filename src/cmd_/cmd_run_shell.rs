@@ -139,7 +139,7 @@ fn cmd_run_shell_print(data: &RunShell, msg: &[u8]) {
     let Some(wp) = wp else {
         return;
     };
-    if pane_ptr_any(wp).is_null() {
+    if !pane_exists_any(wp) {
         return;
     }
 

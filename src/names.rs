@@ -21,7 +21,7 @@ use crate::*;
 /// bits, see `id_bits`). A window that is gone does nothing.
 extern "C-unwind" fn name_time_callback(_fd: c_int, _events: c_short, arg: *mut c_void) {
     let id: WindowId = id_from_bits(arg);
-    if with_state(|st| st.windows.find(id)).is_some() {
+    if window_exists(id) {
         log_debug!("@{} timer expired", id.0);
     }
 }
@@ -168,7 +168,7 @@ fn format_window_name(w: WindowId, active: PaneId) -> Option<Vec<u8>> {
     let fmt = options_read(&[OptionsOwner::Window(w)], |sets| {
         sets[0].string("automatic-rename-format")
     })?;
-    if !with_state(|st| st.windows.find(w).is_some() && st.panes.find(active).is_some()) {
+    if !(window_exists(w) && pane_exists(active)) {
         return None;
     }
 

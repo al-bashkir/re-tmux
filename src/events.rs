@@ -180,7 +180,7 @@ fn events_set_target_found(ep: &mut event_payload, found: Option<cmd_find_state>
 
 /// Set the target of a payload to a session. A session that is not live has no target.
 pub fn events_set_target_session(ep: &mut event_payload, s: SessionId) {
-    if with_state(|st| st.sessions.find(s).is_none()) {
+    if !session_exists(s) {
         return;
     }
     event_payload_set_target(
@@ -191,7 +191,7 @@ pub fn events_set_target_session(ep: &mut event_payload, s: SessionId) {
 
 /// Set the target of a payload to a window. A window that is gone has no target.
 pub fn events_set_target_window(ep: &mut event_payload, w: WindowId) {
-    if with_state(|st| st.windows.get(w).is_none()) {
+    if !window_exists_any(w) {
         return;
     }
     events_set_target_found(ep, cmd_find_state::from_window(w, cmd_find_flags::empty()));
@@ -199,7 +199,7 @@ pub fn events_set_target_window(ep: &mut event_payload, w: WindowId) {
 
 /// Set the target of a payload to a pane. A pane that is gone has no target.
 pub fn events_set_target_pane(ep: &mut event_payload, wp: PaneId) {
-    if with_state(|st| st.panes.get(wp).is_none()) {
+    if !pane_exists_any(wp) {
         return;
     }
     events_set_target_found(ep, cmd_find_state::from_pane(wp, cmd_find_flags::empty()));
@@ -215,8 +215,8 @@ pub fn events_set_target_winlink_pane(ep: &mut event_payload, wl: WinlinkId, wp:
 
 /// Set an item to the window of a pane. A pane that is gone, or has no window, sets nothing.
 pub fn events_set_window_of_pane(ep: &mut event_payload, name: &str, wp: PaneId) {
-    // The ID of the window of a pane is in its table: its mirror pointer is not null.
-    if let Some(w) = pane_window_id(wp).filter(|&w| with_state(|st| st.windows.get(w).is_some())) {
+    // The window of a pane is left out if it is not in its table.
+    if let Some(w) = pane_window_id(wp).filter(|&w| window_exists_any(w)) {
         event_payload_set_window_id(ep, name, w);
     }
 }
@@ -233,7 +233,7 @@ pub fn events_pane_payload(wp: PaneId) -> event_payload {
 
 /// Fire a client event.
 pub fn events_fire_client(name: &str, c: ClientId) {
-    if with_state(|st| st.clients.get(c).is_none()) {
+    if !client_exists_any(c) {
         return;
     }
     let mut ep = event_payload_create();
@@ -246,10 +246,10 @@ pub fn events_fire_client(name: &str, c: ClientId) {
     // An object of the state that is not in its table is left out (as its pointer was null).
     let (s, w, wl, wp) = with_state(|st| {
         (
-            fs.s.filter(|&s| st.sessions.get(s).is_some()),
-            fs.w.filter(|&w| st.windows.get(w).is_some()),
-            fs.wl.filter(|&wl| st.winlinks.find(wl).is_some()),
-            fs.wp.filter(|&wp| st.panes.get(wp).is_some()),
+            fs.s.filter(|&s| st.sessions.contains_any(s)),
+            fs.w.filter(|&w| st.windows.contains_any(w)),
+            fs.wl.filter(|&wl| st.winlinks.contains(wl)),
+            fs.wp.filter(|&wp| st.panes.contains_any(wp)),
         )
     });
     if let Some(s) = s {
@@ -294,7 +294,7 @@ pub fn events_fire_pane(name: &str, wp: PaneId) {
 
 /// Set the target of a payload to a winlink. A winlink that is gone has no target.
 pub fn events_set_target_winlink_id(ep: &mut event_payload, wl: WinlinkId) {
-    if with_state(|st| st.winlinks.find(wl).is_none()) {
+    if !winlink_exists(wl) {
         return;
     }
     event_payload_set_target(

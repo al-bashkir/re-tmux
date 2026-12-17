@@ -1284,7 +1284,7 @@ pub fn prompt_free(id: PromptId) {
 
 /// Is the prompt still in the table? A callback can free it.
 pub fn prompt_is_open(id: PromptId) -> bool {
-    with_state(|st| st.prompts.find(id)).is_some()
+    with_state(|st| st.prompts.contains(id))
 }
 
 /// Fire the input callback. Returns true if the prompt is finished or false if still open.

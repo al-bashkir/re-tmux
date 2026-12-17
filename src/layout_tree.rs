@@ -353,7 +353,7 @@ impl LayoutTree {
             lc as *const layout_cell,
             type_str,
             parent,
-            lc.wp.map_or(std::ptr::null_mut(), pane_ptr_any),
+            lc.wp.map_or(std::ptr::null_mut(), id_bits),
             lc.g.xoff,
             lc.g.yoff,
             lc.g.sx,

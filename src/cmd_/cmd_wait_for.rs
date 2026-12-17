@@ -382,19 +382,11 @@ fn cmd_wait_for_wait(item: CmdqItemId, name: &[u8]) -> cmd_retval {
         let wc = cmd_wait_for_add(channels, name);
 
         if wc.woken {
-            log_debug!(
-                "wait channel {} already woken ({:p})",
-                _b(name),
-                client_ptr_any(c)
-            );
+            log_debug!("wait channel {} already woken ({:p})", _b(name), id_bits(c));
             cmd_wait_for_remove(channels, name);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        log_debug!(
-            "wait channel {} not woken ({:p})",
-            _b(name),
-            client_ptr_any(c)
-        );
+        log_debug!("wait channel {} not woken ({:p})", _b(name), id_bits(c));
 
         wc.waiters.push_back(item);
         cmd_retval::CMD_RETURN_WAIT

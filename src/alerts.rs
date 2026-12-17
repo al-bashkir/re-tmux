@@ -29,7 +29,7 @@ pub(crate) enum alert_option {
 /// `id_bits`). A window that is gone does nothing.
 extern "C-unwind" fn alerts_timer(_fd: i32, _events: i16, arg: *mut c_void) {
     let id: WindowId = id_from_bits(arg);
-    if with_state(|st| st.windows.find(id)).is_none() {
+    if !window_exists(id) {
         return;
     }
     log_debug!("@{} alerts timer expired", id.0);

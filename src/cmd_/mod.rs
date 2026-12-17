@@ -645,13 +645,13 @@ pub fn mouse_window(m: &mouse_event) -> Option<(SessionId, Option<WinlinkId>)> {
         return None;
     }
     let s = SessionId(m.s as u32);
-    with_state(|st| st.sessions.find(s))?;
+    session_exists(s).then_some(())?;
 
     let wl = if m.w == -1 {
         session_curw(s)
     } else {
         let w = WindowId(m.w as u32);
-        with_state(|st| st.windows.find(w))?;
+        window_exists(w).then_some(())?;
         session_winlink_ids(s).find(|&wl| winlink_window(wl) == Some(w))
     };
     Some((s, wl))
@@ -668,7 +668,7 @@ pub fn mouse_pane_in(wl: WinlinkId, m: &mouse_event) -> Option<Option<PaneId>> {
         active
     } else {
         let wp = PaneId(m.wp as u32);
-        with_state(|st| st.panes.find(wp))?;
+        pane_exists(wp).then_some(())?;
         if !window_has_pane_id(w, wp) {
             return None;
         }

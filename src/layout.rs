@@ -280,7 +280,7 @@ fn layout_pane_env(w: WindowId, wp: PaneId) -> Option<LayoutEnv> {
 
 /// The setting `pane-border-lines` of a pane (adapter for the option code, which takes pointers).
 fn pane_lines_of(wp: PaneId) -> Option<pane_lines> {
-    with_state(|st| st.panes.get(wp))?;
+    pane_exists_any(wp).then_some(())?;
     Some(window_pane_get_pane_lines_id(wp))
 }
 
@@ -372,7 +372,7 @@ pub fn layout_add_horizontal_border(
 /// Update pane offsets and sizes based on their cells.
 pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) {
     assert_no_scope("layout_fix_panes");
-    if with_state(|st| st.windows.get(wid)).is_none() {
+    if !window_exists_any(wid) {
         return;
     }
     let root = layout_root(wid);
@@ -503,7 +503,7 @@ pub fn layout_free(w: WindowId, only_nodes: bool) {
 
 /// Move and resize floating panes so they stay inside the window.
 fn layout_clamp_floating_panes(wid: WindowId, sx: u32, sy: u32) {
-    if with_state(|st| st.windows.get(wid)).is_none() {
+    if !window_exists_any(wid) {
         return;
     }
     for wp in window_pane_ids_of(wid, PaneList::ZIndex) {

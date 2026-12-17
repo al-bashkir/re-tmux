@@ -443,11 +443,11 @@ struct PanesSource {
 
 /// The source of the preview, or None if its window is gone.
 fn window_panes_get_source(t: &PanesTarget) -> Option<PanesSource> {
-    if !with_state(|st| st.windows.find(t.source_window).is_some()) {
+    if !window_exists(t.source_window) {
         return None;
     }
 
-    let source_live = with_state(|st| st.sessions.find(t.source_session).is_some());
+    let source_live = session_exists(t.source_session);
     let winlink = source_live
         .then(|| session_winlink_for_window(t.source_session, t.source_window))
         .flatten();
@@ -1358,7 +1358,7 @@ fn window_panes_run_command(mode: ModeId, c: Option<ClientId>, wp: PaneId) {
 /// The pane that has the place (x, y) in the preview.
 fn window_panes_find_pane(mode: ModeId, x: u32, y: u32) -> Option<PaneId> {
     let id = with_data(mode, |data| window_panes_find_area(&data.areas, x, y)).flatten()?;
-    with_state(|st| st.panes.find(PaneId(id)).map(|_| PaneId(id)))
+    pane_exists(PaneId(id)).then_some(PaneId(id))
 }
 
 /// The pane that has the number of the key.

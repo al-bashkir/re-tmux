@@ -20,10 +20,7 @@ pub static CMD_SET_AGENT_STATE_ENTRY: cmd_entry = cmd_entry {
 fn cmd_set_agent_state_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     // The target pane is found: the target flag does not allow a missing pane.
-    let Some(wp) = cmdq_get_target_id(item)
-        .wp
-        .filter(|&wp| !pane_ptr(wp).is_null())
-    else {
+    let Some(wp) = cmdq_get_target_id(item).wp.filter(|&wp| pane_exists(wp)) else {
         return cmd_retval::CMD_RETURN_ERROR;
     };
 

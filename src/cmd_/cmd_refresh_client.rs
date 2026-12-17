@@ -115,7 +115,7 @@ fn cmd_refresh_client_pane_value(value: &[u8]) -> Option<(PaneId, &[u8])> {
     let colon = value.iter().position(|&b| b == b':')?;
     let pane = CString::new(&value[..colon]).ok()?;
     let wp = PaneId(sscanf_pane(&pane)?);
-    with_state(|st| st.panes.find(wp))?;
+    pane_exists(wp).then_some(())?;
     Some((wp, &value[colon + 1..]))
 }
 

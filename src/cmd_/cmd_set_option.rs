@@ -110,10 +110,10 @@ fn cmd_set_hook_event_exec(args: &args, item: CmdqItemId) -> cmd_retval {
     if let Some(c) = cmdq_get_client_id(item) {
         event_payload_set_client_id(&mut ep, "client", c);
     }
-    if let Some(s) = target.s.filter(|&s| !session_ptr_any(s).is_null()) {
+    if let Some(s) = target.s.filter(|&s| session_exists_any(s)) {
         event_payload_set_session_id(&mut ep, "session", s);
     }
-    if let Some(w) = target.w.filter(|&w| !window_ptr_any(w).is_null()) {
+    if let Some(w) = target.w.filter(|&w| window_exists_any(w)) {
         event_payload_set_window_id(&mut ep, "window", w);
     }
     if let Some(idx) = target.wl.and_then(winlink_idx) {
@@ -121,7 +121,7 @@ fn cmd_set_hook_event_exec(args: &args, item: CmdqItemId) -> cmd_retval {
     } else if target.idx != -1 {
         event_payload_set_int(&mut ep, "window_index", target.idx);
     }
-    if let Some(wp) = target.wp.filter(|&wp| !pane_ptr_any(wp).is_null()) {
+    if let Some(wp) = target.wp.filter(|&wp| pane_exists_any(wp)) {
         event_payload_set_pane_id(&mut ep, "pane", wp);
     }
     events_fire(&argument, ep);

@@ -300,7 +300,7 @@ pub fn cfg_show_causes_id(s: Option<SessionId>) {
         return;
     };
 
-    if pane_ptr_any(wp).is_null() {
+    if !pane_exists_any(wp) {
         return;
     }
     if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE {

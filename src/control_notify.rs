@@ -40,7 +40,7 @@ fn control_notify_client(id: ClientId, args: std::fmt::Arguments) {
 
 /// `control_notify_client` for a line of bytes (the line is not changed when it is not valid UTF-8).
 fn control_notify_client_bytes(id: ClientId, line: &[u8]) {
-    if with_state(|st| st.clients.find(id)).is_none() {
+    if !client_exists(id) {
         return;
     }
     control_notify_write_bytes(id, line);
@@ -73,11 +73,11 @@ fn control_write_layout(c: ClientId, s: SessionId, wl: WinlinkId) {
     const TEMPLATE: &[u8] =
         b"%layout-change #{window_id} #{window_layout} #{window_visible_layout} #{window_raw_flags}";
 
-    if with_state(|st| st.clients.find(c)).is_none() {
+    if !client_exists(c) {
         return;
     }
-    let s = with_state(|st| st.sessions.get(s)).map(|_| s);
-    let wl = with_state(|st| st.winlinks.find(wl)).map(|_| wl);
+    let s = session_exists_any(s).then_some(s);
+    let wl = winlink_exists(wl).then_some(wl);
     let mut ft = FormatTree::new(Some(c), None, FORMAT_NONE, format_flags::empty());
     ft.defaults(Some(c), s, wl, None);
     let line = ft.expand(TEMPLATE);

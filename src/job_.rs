@@ -87,7 +87,7 @@ pub struct JobSpec<'a> {
 fn job_ids_newest_first() -> Vec<JobId> {
     let mut ids = Vec::new();
     let mut after = None;
-    while let Some((id, _)) = with_state(|s| s.jobs.next_live(after)) {
+    while let Some(id) = with_state(|s| s.jobs.next_live(after)) {
         ids.push(id);
         after = Some(id);
     }
@@ -402,11 +402,16 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         event,
         handler,
     });
-    let job_addr: *const job = with_state(|s| s.jobs.insert(id, job, 0)).as_ptr();
+    with_state(|s| s.jobs.insert(id, job, 0));
 
     with_state(|s| {
         s.jobs.with(id, |job| {
-            log_debug!("run job {:p}: {} pid {}", job_addr, _b(&job.cmd), job.pid);
+            log_debug!(
+                "run job {:p}: {} pid {}",
+                id_bits(id),
+                _b(&job.cmd),
+                job.pid
+            );
         })
     });
     Some(id)
