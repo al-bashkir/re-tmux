@@ -222,6 +222,83 @@ impl format_entry {
     }
 }
 
+/// The key of an entry of a format tree. The name of a key that the code writes down is borrowed,
+/// so it costs no allocation; the name of any other key is shared, so a copy of the key (a merge)
+/// costs no allocation. The keys have the order of their bytes, as `strcmp` has. Like a C string,
+/// a key ends at its first NUL byte.
+#[derive(Clone)]
+pub enum FormatKey {
+    Static(&'static [u8]),
+    Shared(Rc<[u8]>),
+}
+
+impl FormatKey {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Static(key) => key,
+            Self::Shared(key) => key,
+        }
+    }
+}
+
+impl std::ops::Deref for FormatKey {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for FormatKey {
+    fn borrow(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for FormatKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for FormatKey {}
+
+impl PartialOrd for FormatKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FormatKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl From<&'static str> for FormatKey {
+    fn from(key: &'static str) -> Self {
+        Self::Static(until_nul(key.as_bytes()))
+    }
+}
+
+impl From<&[u8]> for FormatKey {
+    fn from(key: &[u8]) -> Self {
+        Self::Shared(Rc::from(until_nul(key)))
+    }
+}
+
+impl From<String> for FormatKey {
+    fn from(key: String) -> Self {
+        Self::from(key.as_bytes())
+    }
+}
+
+impl From<Vec<u8>> for FormatKey {
+    fn from(key: Vec<u8>) -> Self {
+        Self::from(key.as_slice())
+    }
+}
+
 /// The objects of a tree are IDs, so a tree that outlives an object finds that the object is gone
 /// (C reads freed memory then). `client` is the reference that `format_create` holds on a client
 /// until the tree is dropped: the drop gives it back, so a tree must not drop inside a scope of
@@ -245,7 +322,7 @@ pub struct format_tree {
     pub m: mouse_event,
 
     /// The entries by key. The order of the keys is the order of `strcmp` (`format_each`).
-    pub tree: BTreeMap<Vec<u8>, format_entry>,
+    pub tree: BTreeMap<FormatKey, format_entry>,
 }
 
 impl format_tree {
@@ -3214,11 +3291,8 @@ impl format_tree {
     }
 
     /// Add a key with a value (`format_add`). The key and the value end at their first NUL byte.
-    pub fn add_value(&mut self, key: &str, value: Vec<u8>) {
-        self.tree.insert(
-            until_nul(key.as_bytes()).to_vec(),
-            format_entry::from_vec(value),
-        );
+    pub fn add_value(&mut self, key: &'static str, value: Vec<u8>) {
+        self.set_entry(key.into(), format_entry::from_vec(value));
     }
 }
 
@@ -3279,7 +3353,7 @@ impl format_tree {
 
         // Each step looks for the key after the last one, so a function or a callback that adds
         // keys cannot leave the walk on an entry that is gone (C: RB_FOREACH).
-        let mut after: Option<Vec<u8>> = None;
+        let mut after: Option<FormatKey> = None;
         loop {
             let from = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
             let Some((key, fe)) = self
@@ -3305,10 +3379,9 @@ impl format_tree {
         }
     }
 
-    /// Put an entry in the tree. A key that is there takes the new entry, as in C. The key ends at
-    /// its first NUL byte.
-    pub(crate) fn set_entry(&mut self, key: &[u8], fe: format_entry) {
-        self.tree.insert(until_nul(key).to_vec(), fe);
+    /// Put an entry in the tree. A key that is there takes the new entry, as in C.
+    pub(crate) fn set_entry(&mut self, key: FormatKey, fe: format_entry) {
+        self.tree.insert(key, fe);
     }
 }
 
@@ -3327,9 +3400,9 @@ fn format_entry_value(ft: &format_tree, key: &[u8], value: format_table_type) ->
 
 /// Add a key with a value that a format string makes (`format_add`; see the macro `format_add!`).
 /// The key ends at its first NUL byte.
-pub fn format_add_(ft: &mut format_tree, key: &str, args: std::fmt::Arguments) {
+pub fn format_add_(ft: &mut format_tree, key: &'static str, args: std::fmt::Arguments) {
     let value = args.to_string().into_bytes();
-    ft.set_entry(key.as_bytes(), format_entry::from_vec(value));
+    ft.set_entry(key.into(), format_entry::from_vec(value));
 }
 
 macro_rules! format_add {
@@ -3907,30 +3980,35 @@ impl FormatTree {
     }
 
     /// Add a key with a value (`format_add`).
-    pub fn add(&mut self, key: &str, value: impl std::fmt::Display) {
+    pub fn add(&mut self, key: impl Into<FormatKey>, value: impl std::fmt::Display) {
         let value = format!("{value}").into_bytes();
         self.tree_mut()
-            .set_entry(key.as_bytes(), format_entry::from_vec(value));
+            .set_entry(key.into(), format_entry::from_vec(value));
     }
 
     /// Add a key of bytes with a value of bytes: the key can have bytes that are not UTF-8 (the
     /// name of a user option). The key and the value end at their first NUL byte.
-    pub(crate) fn put(&mut self, key: &[u8], value: &[u8]) {
-        let value = until_nul(value).to_vec();
+    pub(crate) fn put(&mut self, key: impl Into<FormatKey>, value: &[u8]) {
+        self.put_vec(key, until_nul(value).to_vec());
+    }
+
+    /// Add a key of bytes with a value that the tree takes (`put` copies it). The key and the
+    /// value end at their first NUL byte.
+    pub(crate) fn put_vec(&mut self, key: impl Into<FormatKey>, value: Vec<u8>) {
         self.tree_mut()
-            .set_entry(key, format_entry::from_vec(value));
+            .set_entry(key.into(), format_entry::from_vec(value));
     }
 
     /// Add a key with a value of bytes (`format_add_cstr`): the bytes that are not UTF-8 stay as
     /// they are. The value ends at its first NUL byte.
-    pub fn add_bytes(&mut self, key: &str, value: &[u8]) {
-        self.put(key.as_bytes(), value);
+    pub fn add_bytes(&mut self, key: impl Into<FormatKey>, value: &[u8]) {
+        self.put(key, value);
     }
 
     /// Add a key with a time (`format_add_tv`).
-    pub fn add_tv(&mut self, key: &str, tv: &timeval) {
+    pub fn add_tv(&mut self, key: impl Into<FormatKey>, tv: &timeval) {
         self.tree_mut()
-            .set_entry(key.as_bytes(), format_entry::from_time(tv.tv_sec));
+            .set_entry(key.into(), format_entry::from_time(tv.tv_sec));
     }
 
     /// Call `cb` with each key and its value (`format_each`).
@@ -4826,11 +4904,11 @@ fn format_window_name(es: &mut format_expand_state, fmt: &[u8]) -> Option<Vec<u8
 /// window, and its user options, with the prefix in front of each name.
 fn format_add_window_neighbour(nft: &mut FormatTree, wl: WinlinkId, s: SessionId, prefix: &str) {
     nft.add(
-        &format!("{prefix}_window_index"),
+        format!("{prefix}_window_index"),
         winlink_idx(wl).unwrap_or_default(),
     );
     nft.add(
-        &format!("{prefix}_window_active"),
+        format!("{prefix}_window_active"),
         (session_curw(s) == Some(wl)) as i32,
     );
 
@@ -4838,7 +4916,7 @@ fn format_add_window_neighbour(nft: &mut FormatTree, wl: WinlinkId, s: SessionId
         return;
     };
     for (oname, oval) in window_user_options(w) {
-        nft.put(&[prefix.as_bytes(), b"_", &oname].concat(), &oval);
+        nft.put([prefix.as_bytes(), b"_", &oname].concat(), &oval);
     }
 }
 
@@ -6723,8 +6801,10 @@ mod format_tree_tests {
 
     /// Add a key whose value `test_cb` gives when the key is first read.
     fn add_cb_fn(ft: &mut FormatTree, key: &str, cb: fn(&format_tree) -> format_table_type) {
-        ft.tree_mut()
-            .set_entry(key.as_bytes(), format_entry::from_cb(FormatCb::Safe(cb)));
+        ft.tree_mut().set_entry(
+            key.as_bytes().into(),
+            format_entry::from_cb(FormatCb::Safe(cb)),
+        );
     }
 
     /// The value of a key (a table key too), in the order that `format_each` gives.
@@ -6903,6 +6983,28 @@ mod format_tree_tests {
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v2"[..]));
         add_cb_fn(&mut ft, "k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v3"[..]));
+    }
+
+    /// A key that is written down and a key that is copied are the same key when their bytes are
+    /// the same, they have the order of `strcmp`, and they end at their first NUL byte.
+    #[test]
+    fn keys_compare_by_their_bytes() {
+        let borrowed = FormatKey::from("window_name");
+        let shared = FormatKey::from(b"window_name".as_slice());
+        assert!(borrowed == shared);
+        assert!(FormatKey::from("window") < shared);
+        assert!(FormatKey::from("window_names") > shared);
+        assert!(FormatKey::from(String::from("a\0z")) == FormatKey::from("a"));
+        assert!(FormatKey::from("b\0") == FormatKey::from(b"b".to_vec()));
+        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        ft.add("b", 1);
+        ft.add(String::from("a"), 2);
+        ft.add("c", 3);
+        ft.add(b"b".as_slice(), 4);
+        let keys: Vec<Vec<u8>> = ft.tree().tree.keys().map(|k| k.to_vec()).collect();
+        assert_eq!(keys, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        let b = ft.tree().tree.get(b"b".as_slice()).unwrap();
+        assert_eq!(b.value.get().unwrap(), b"4");
     }
 
     /// An object that is gone adds no keys, and a state with no object adds none either.

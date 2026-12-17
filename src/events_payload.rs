@@ -326,25 +326,32 @@ pub fn event_payload_texts(ep: &event_payload) -> Vec<(&str, Vec<u8>)> {
 /// private to the code and are left out; a session or window also adds its name.
 pub fn event_payload_add_formats(ep: &event_payload, ft: &mut FormatTree, prefix: Option<&str>) {
     let prefix = prefix.unwrap_or("");
+    // The key is built in one buffer, and the tree copies it once.
+    let mut name_key = String::new();
     for (key, value) in &ep.items {
         if key.starts_with('_') {
             continue;
         }
 
-        ft.add_bytes(&format!("{prefix}{key}"), &event_payload_item_print(value));
+        name_key.clear();
+        name_key.push_str(prefix);
+        name_key.push_str(key);
+        ft.put_vec(name_key.as_bytes(), event_payload_item_print(value));
 
         // The value holds a reference, so the session or window is in its table.
         match value {
             event_payload_value::Session(s) => {
                 let name = with_state(|st| st.sessions.with_any(s.id(), |s| s.name.clone()));
                 if let Some(name) = name {
-                    ft.add(&format!("{prefix}{key}_name"), name);
+                    name_key.push_str("_name");
+                    ft.add(name_key.as_bytes(), name);
                 }
             }
             event_payload_value::Window(w) => {
                 let name = with_state(|st| st.windows.with_any(w.id(), |w| w.name.clone()));
                 if let Some(name) = name {
-                    ft.add_bytes(&format!("{prefix}{key}_name"), name.to_bytes());
+                    name_key.push_str("_name");
+                    ft.add_bytes(name_key.as_bytes(), name.to_bytes());
                 }
             }
             _ => (),

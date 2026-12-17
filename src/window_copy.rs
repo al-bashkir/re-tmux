@@ -2100,23 +2100,23 @@ fn window_copy_mode_formats(id: ModeId, tree: &mut format_tree) {
         return;
     }
 
-    let callbacks: [(&[u8], FormatCb); 4] = [
-        (b"search_match", FormatCb::Safe(window_copy_search_match_cb)),
+    let callbacks: [(&'static str, FormatCb); 4] = [
+        ("search_match", FormatCb::Safe(window_copy_search_match_cb)),
         (
-            b"copy_cursor_word",
+            "copy_cursor_word",
             FormatCb::Safe(window_copy_cursor_word_cb),
         ),
         (
-            b"copy_cursor_line",
+            "copy_cursor_line",
             FormatCb::Safe(window_copy_cursor_line_cb),
         ),
         (
-            b"copy_cursor_hyperlink",
+            "copy_cursor_hyperlink",
             FormatCb::Safe(window_copy_cursor_hyperlink_cb),
         ),
     ];
     for (key, cb) in callbacks {
-        tree.set_entry(key, format_entry::from_cb(cb));
+        tree.set_entry(key.into(), format_entry::from_cb(cb));
     }
 }
 

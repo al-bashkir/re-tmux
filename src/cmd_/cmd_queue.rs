@@ -344,7 +344,7 @@ impl cmdq_state {
     }
 
     /// Add a format with a value of bytes (they stay as they are).
-    pub fn add_format_bytes(&mut self, key: &str, value: &[u8]) {
+    pub fn add_format_bytes(&mut self, key: &'static str, value: &[u8]) {
         self.formats_mut().add_bytes(key, value);
     }
 

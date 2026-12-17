@@ -187,7 +187,7 @@ fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             let mut ft = FormatTree::from_target(item);
             for i in 1..args.count() {
                 let arg = args.string(i).map_or(&b"(null)"[..], CStr::to_bytes);
-                ft.add_bytes(&i.to_string(), arg);
+                ft.add_bytes(i.to_string(), arg);
             }
             cmd = Some(ft.expand(text.to_bytes()));
         }
