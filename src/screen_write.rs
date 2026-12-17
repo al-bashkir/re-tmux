@@ -4241,6 +4241,7 @@ mod tests {
 
     #[test]
     fn the_width_of_a_string_counts_its_cells() {
+        crate::libc::set_utf8_locale();
         let width = |text: &[u8]| screen_write_text_width(text);
         assert_eq!(width(b"abc"), 3);
         // A tab takes one cell, other control bytes none.
@@ -4260,6 +4261,7 @@ mod tests {
 
     #[test]
     fn a_utf8_character_is_read_with_the_position_after_it() {
+        crate::libc::set_utf8_locale();
         assert!(matches!(
             screen_write_read_utf8("é!".as_bytes(), 0),
             (screen_write_utf8::Char(ud), 2) if ud.size == 2 && ud.width == 1

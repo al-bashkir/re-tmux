@@ -8424,6 +8424,7 @@ mod tests {
 
     #[test]
     fn the_text_of_a_search_keeps_a_character_that_is_not_valid_utf8() {
+        crate::libc::set_utf8_locale();
         // The bytes of a code point above U+10FFFF are one character of tmux 3.8.
         let parts = window_copy_search_parts(b"a\xf4\x90\x80\x80b");
         assert_eq!(parts.len(), 3);
