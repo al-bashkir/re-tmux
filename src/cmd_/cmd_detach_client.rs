@@ -53,7 +53,7 @@ fn cmd_detach_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let tc = cmdq_get_target_client_id(item);
     let cmd = args.flag_values(b'E').last().and_then(args_value::as_c_str);
 
-    if std::ptr::eq(self_.entry, &CMD_SUSPEND_CLIENT_ENTRY) {
+    if std::ptr::eq(self_.entry, &raw const CMD_SUSPEND_CLIENT_ENTRY) {
         if let Some(tc) = tc {
             server_client_suspend_id(tc);
         }

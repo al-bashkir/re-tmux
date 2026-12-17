@@ -225,7 +225,7 @@ fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
     let zflag = args.has(b'Z');
 
-    if std::ptr::eq(self_.entry, &CMD_LAST_PANE_ENTRY) || args.has(b'l') {
+    if std::ptr::eq(self_.entry, &raw const CMD_LAST_PANE_ENTRY) || args.has(b'l') {
         // Check for no last pane found in case the other pane was
         // spawned without being visited (for example split-window -d).
         let mut lastwp = pane_list_first(w, PaneList::LastPanes).map(|i| i.id);

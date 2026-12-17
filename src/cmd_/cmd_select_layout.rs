@@ -91,8 +91,9 @@ fn cmd_select_layout_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     server_unzoom_window_id(w);
 
-    let next = std::ptr::eq(self_.entry, &CMD_NEXT_LAYOUT_ENTRY) || args.has(b'n');
-    let previous = std::ptr::eq(self_.entry, &CMD_PREVIOUS_LAYOUT_ENTRY) || args.has(b'p');
+    let next = std::ptr::eq(self_.entry, &raw const CMD_NEXT_LAYOUT_ENTRY) || args.has(b'n');
+    let previous =
+        std::ptr::eq(self_.entry, &raw const CMD_PREVIOUS_LAYOUT_ENTRY) || args.has(b'p');
 
     let oldlayout = take_old_layout(w);
     set_old_layout(

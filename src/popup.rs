@@ -681,7 +681,7 @@ fn popup_id_of(c: ClientId) -> Option<PopupId> {
     with_client(c, |cl| {
         cl.tty
             .overlay
-            .filter(|(ops, _)| std::ptr::eq(*ops, &POPUP_OVERLAY))
+            .filter(|(ops, _)| std::ptr::eq(*ops, &raw const POPUP_OVERLAY))
             .map(|(_, id)| id)
     })
     .flatten()

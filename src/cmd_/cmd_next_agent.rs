@@ -41,7 +41,7 @@ fn cmd_next_agent_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cmdq_error_id!(item, "no current session");
         return cmd_retval::CMD_RETURN_ERROR;
     }
-    let forward = std::ptr::eq(self_.entry, &CMD_NEXT_AGENT_ENTRY);
+    let forward = std::ptr::eq(self_.entry, &raw const CMD_NEXT_AGENT_ENTRY);
     let result = agent_sidebar_cycle(tc, self_.args.has(b'a'), forward);
     if let Err(error) = result {
         cmdq_error_id!(item, "{}", error);

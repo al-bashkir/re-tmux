@@ -137,7 +137,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     let mut flags = spawn_flags::empty();
     let mut restore_zoom = window_active_pane_is_over_zoom_id(w);
-    let is_floating = if std::ptr::eq(self_.entry, &CMD_NEW_PANE_ENTRY) {
+    let is_floating = if std::ptr::eq(self_.entry, &raw const CMD_NEW_PANE_ENTRY) {
         !args.has(b'L')
     } else {
         if !window_pane_is_visible_id(wp) {

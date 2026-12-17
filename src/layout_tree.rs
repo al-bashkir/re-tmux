@@ -345,12 +345,12 @@ impl LayoutTree {
         let parent = lc
             .parent
             .and_then(|p| self.get(p))
-            .map_or(std::ptr::null(), |p| p as *const layout_cell);
+            .map_or(std::ptr::null(), std::ptr::from_ref::<layout_cell>);
         log_debug!(
             "{}:{}{:p} type {} [parent {:p}] wp={:p} [{},{} {}x{}]",
             hdr,
             if n == 0 { "" } else { " " },
-            lc as *const layout_cell,
+            std::ptr::from_ref(lc),
             type_str,
             parent,
             lc.wp.map_or(std::ptr::null_mut(), id_bits),

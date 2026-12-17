@@ -80,7 +80,7 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         }
     }
 
-    if std::ptr::eq(self_.entry, &CMD_CLOCK_MODE_ENTRY) {
+    if std::ptr::eq(self_.entry, &raw const CMD_CLOCK_MODE_ENTRY) {
         window_pane_set_mode_id(wp, None, &WINDOW_CLOCK_MODE, Some(item), None, None);
         return cmd_retval::CMD_RETURN_NORMAL;
     }

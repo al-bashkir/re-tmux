@@ -60,9 +60,9 @@ pub static CMD_LOCK_CLIENT_ENTRY: cmd_entry = cmd_entry {
 };
 
 fn cmd_lock_server_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
-    if std::ptr::eq(self_.entry, &CMD_LOCK_SERVER_ENTRY) {
+    if std::ptr::eq(self_.entry, &raw const CMD_LOCK_SERVER_ENTRY) {
         server_lock();
-    } else if std::ptr::eq(self_.entry, &CMD_LOCK_SESSION_ENTRY) {
+    } else if std::ptr::eq(self_.entry, &raw const CMD_LOCK_SESSION_ENTRY) {
         if let Some(s) = cmdq_get_target_id(item).s {
             server_lock_session_id(s);
         }

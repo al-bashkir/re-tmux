@@ -174,7 +174,7 @@ pub(crate) fn getloadavg() -> Option<[f64; 3]> {
 pub(crate) fn ipv4_addresses() -> Vec<(Vec<u8>, std::net::Ipv4Addr)> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `list` is the place where the call puts the head of its list; it is freed below.
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+    if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
         return Vec::new();
     }
     let mut out = Vec::new();

@@ -90,8 +90,8 @@ fn cmd_show_options_template(args: &args) -> Option<&[u8]> {
 fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     let target = cmdq_get_target_id(item);
-    let window = std::ptr::eq(self_.entry, &CMD_SHOW_WINDOW_OPTIONS_ENTRY);
-    let hooks = std::ptr::eq(self_.entry, &CMD_SHOW_HOOKS_ENTRY);
+    let window = std::ptr::eq(self_.entry, &raw const CMD_SHOW_WINDOW_OPTIONS_ENTRY);
+    let hooks = std::ptr::eq(self_.entry, &raw const CMD_SHOW_HOOKS_ENTRY);
     let flags = OptionsScopeFlags::from_args(args);
 
     if args.count() == 0 {

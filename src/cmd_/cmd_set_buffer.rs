@@ -49,7 +49,7 @@ fn cmd_set_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     let bufname_bytes = args.flag_values(b'b').last().and_then(args_value::as_bytes);
 
-    let is_delete = std::ptr::eq(self_.entry, &CMD_DELETE_BUFFER_ENTRY);
+    let is_delete = std::ptr::eq(self_.entry, &raw const CMD_DELETE_BUFFER_ENTRY);
     if is_delete || args.has(b'n') {
         // The buffer that -b names, or the newest automatic buffer when there is no -b.
         let name = match bufname_bytes {

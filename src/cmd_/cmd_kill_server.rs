@@ -41,7 +41,7 @@ pub static CMD_START_SERVER_ENTRY: cmd_entry = cmd_entry {
 };
 
 fn cmd_kill_server_exec(self_: &cmd, _: CmdqItemId) -> cmd_retval {
-    if std::ptr::eq(self_.entry, &CMD_KILL_SERVER_ENTRY) {
+    if std::ptr::eq(self_.entry, &raw const CMD_KILL_SERVER_ENTRY) {
         // The signal goes to this process, and C ignores the result.
         let _ = sys::kill(std::process::id() as pid_t, SIGTERM);
     }

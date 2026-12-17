@@ -541,7 +541,7 @@ impl Regex {
         // SAFETY: regex_t is plain data, and regcomp fills it.
         let mut re: regex_t = unsafe { std::mem::zeroed() };
         // SAFETY: re is valid and the pattern is a C string.
-        if unsafe { ::libc::regcomp(&mut re, pattern.as_ptr(), flags) } != 0 {
+        if unsafe { ::libc::regcomp(&raw mut re, pattern.as_ptr(), flags) } != 0 {
             return None;
         }
         Some(Self { re })
@@ -567,7 +567,7 @@ impl Regex {
         // SAFETY: self.re was compiled, the text ends with a NUL, and m has room for the matches.
         let result = unsafe {
             ::libc::regexec(
-                &self.re,
+                &raw const self.re,
                 text.as_ptr().cast(),
                 REGEX_MATCHES,
                 m.as_mut_ptr(),
@@ -581,7 +581,7 @@ impl Regex {
 impl Drop for Regex {
     fn drop(&mut self) {
         // SAFETY: self.re was compiled and nothing frees it again.
-        unsafe { ::libc::regfree(&mut self.re) }
+        unsafe { ::libc::regfree(&raw mut self.re) }
     }
 }
 
@@ -692,7 +692,7 @@ pub fn tm_zeroed() -> tm {
 pub fn local_time(t: time_t) -> Option<tm> {
     let mut out = tm_zeroed();
     // SAFETY: both pointers are valid for the call, which writes `out` and gives null on failure.
-    let done = unsafe { ::libc::localtime_r(&t, &mut out) };
+    let done = unsafe { ::libc::localtime_r(&raw const t, &raw mut out) };
     (!done.is_null()).then_some(out)
 }
 
@@ -717,7 +717,7 @@ pub fn ctime_bytes(t: time_t) -> Option<Vec<u8>> {
     // The text of `ctime_r` is at most 26 bytes.
     let mut out = [0u8; 32];
     // SAFETY: the buffer has more than the 26 bytes that `ctime_r` writes.
-    let done = unsafe { ::libc::ctime_r(&t, out.as_mut_ptr().cast()) };
+    let done = unsafe { ::libc::ctime_r(&raw const t, out.as_mut_ptr().cast()) };
     if done.is_null() {
         return None;
     }

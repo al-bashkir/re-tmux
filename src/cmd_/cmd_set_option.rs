@@ -205,8 +205,8 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     let append = args.has(b'a');
     let target = cmdq_get_target_id(item);
-    let hook = std::ptr::eq(self_.entry, &CMD_SET_HOOK_ENTRY);
-    let window = std::ptr::eq(self_.entry, &CMD_SET_WINDOW_OPTION_ENTRY);
+    let hook = std::ptr::eq(self_.entry, &raw const CMD_SET_HOOK_ENTRY);
+    let window = std::ptr::eq(self_.entry, &raw const CMD_SET_WINDOW_OPTION_ENTRY);
 
     if hook && args.has(b'E') {
         return cmd_set_hook_event_exec(args, item);

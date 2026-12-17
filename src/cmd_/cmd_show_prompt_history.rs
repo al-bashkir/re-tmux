@@ -58,7 +58,7 @@ fn cmd_show_prompt_history_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         .flag_values(b'T')
         .last()
         .and_then(args_value::as_bytes);
-    let clear = std::ptr::eq(self_.entry, &CMD_CLEAR_PROMPT_HISTORY_ENTRY);
+    let clear = std::ptr::eq(self_.entry, &raw const CMD_CLEAR_PROMPT_HISTORY_ENTRY);
 
     let Some(typestr) = typestr else {
         for t in 0..PROMPT_NTYPES {

@@ -69,7 +69,7 @@ fn cmd_kill_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_ERROR;
     }
 
-    if std::ptr::eq(self_.entry, &CMD_UNLINK_WINDOW_ENTRY) {
+    if std::ptr::eq(self_.entry, &raw const CMD_UNLINK_WINDOW_ENTRY) {
         if !args.has(b'k') && !session_is_linked(s, w) {
             cmdq_error_id!(item, "window only linked to one session");
             return cmd_retval::CMD_RETURN_ERROR;

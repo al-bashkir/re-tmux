@@ -106,7 +106,7 @@ fn cmd_move_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cmdq_error_bytes_id(item, &cause);
         return cmd_retval::CMD_RETURN_ERROR;
     }
-    if std::ptr::eq(self_.entry, &CMD_MOVE_WINDOW_ENTRY) {
+    if std::ptr::eq(self_.entry, &raw const CMD_MOVE_WINDOW_ENTRY) {
         server_unlink_window_id(src, wl);
     }
 

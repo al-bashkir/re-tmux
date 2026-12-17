@@ -125,21 +125,21 @@ fn cmd_choose_tree_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     let entry = self_.entry;
-    let mode = if std::ptr::eq(entry, &CMD_CHOOSE_BUFFER_ENTRY) {
+    let mode = if std::ptr::eq(entry, &raw const CMD_CHOOSE_BUFFER_ENTRY) {
         if paste_is_empty() {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         &WINDOW_BUFFER_MODE
-    } else if std::ptr::eq(entry, &CMD_CHOOSE_CLIENT_ENTRY) {
+    } else if std::ptr::eq(entry, &raw const CMD_CHOOSE_CLIENT_ENTRY) {
         if window_client_how_many() == 0 {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         &WINDOW_CLIENT_MODE
-    } else if std::ptr::eq(entry, &CMD_CUSTOMIZE_MODE_ENTRY) {
+    } else if std::ptr::eq(entry, &raw const CMD_CUSTOMIZE_MODE_ENTRY) {
         &WINDOW_CUSTOMIZE_MODE
-    } else if std::ptr::eq(entry, &CMD_SWITCH_MODE_ENTRY) {
+    } else if std::ptr::eq(entry, &raw const CMD_SWITCH_MODE_ENTRY) {
         &WINDOW_SWITCH_MODE
-    } else if std::ptr::eq(entry, &CMD_DISPLAY_PANES_ENTRY) {
+    } else if std::ptr::eq(entry, &raw const CMD_DISPLAY_PANES_ENTRY) {
         &WINDOW_PANES_MODE
     } else {
         &WINDOW_TREE_MODE

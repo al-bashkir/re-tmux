@@ -95,9 +95,10 @@ fn cmd_select_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
 
-    let next = std::ptr::eq(self_.entry, &CMD_NEXT_WINDOW_ENTRY) || args.has(b'n');
-    let previous = std::ptr::eq(self_.entry, &CMD_PREVIOUS_WINDOW_ENTRY) || args.has(b'p');
-    let last = std::ptr::eq(self_.entry, &CMD_LAST_WINDOW_ENTRY) || args.has(b'l');
+    let next = std::ptr::eq(self_.entry, &raw const CMD_NEXT_WINDOW_ENTRY) || args.has(b'n');
+    let previous =
+        std::ptr::eq(self_.entry, &raw const CMD_PREVIOUS_WINDOW_ENTRY) || args.has(b'p');
+    let last = std::ptr::eq(self_.entry, &raw const CMD_LAST_WINDOW_ENTRY) || args.has(b'l');
 
     // The session of the command is the current state for the commands after it, and for the hook.
     let from_session = || {

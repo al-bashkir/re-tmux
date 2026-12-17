@@ -368,7 +368,7 @@ fn cmd_capture_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
 
-    if std::ptr::eq(self_.entry, &CMD_CLEAR_HISTORY_ENTRY) {
+    if std::ptr::eq(self_.entry, &raw const CMD_CLEAR_HISTORY_ENTRY) {
         window_pane_reset_mode_all_id(wp);
         let hyperlinks = args.has(b'H');
         with_state(|st| {

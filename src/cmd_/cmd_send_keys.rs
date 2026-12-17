@@ -250,7 +250,7 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
-    if std::ptr::eq(self_.entry, &CMD_SEND_PREFIX_ENTRY) {
+    if std::ptr::eq(self_.entry, &raw const CMD_SEND_PREFIX_ENTRY) {
         let name = if args.has(b'2') { "prefix2" } else { "prefix" };
         let key =
             u64::try_from(session_number(target.s, name).unwrap_or_default()).unwrap_or_default();

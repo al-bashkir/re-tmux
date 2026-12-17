@@ -427,7 +427,7 @@ fn cmd_join_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
 
-    let is_move = std::ptr::eq(self_.entry, &CMD_MOVE_PANE_ENTRY);
+    let is_move = std::ptr::eq(self_.entry, &raw const CMD_MOVE_PANE_ENTRY);
     if is_move && args.has(b'M') {
         return cmd_join_pane_mouse_update(item);
     }
