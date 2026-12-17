@@ -11,12 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: the mode code of the pane takes raw pointers (`window_pane_mode_first`,
-// `window_pane_mode_has_command`, `window_pane_mode_key_table`, `window_pane_mode_command`, and the
-// write of the prefix of a mode entry), `window_pane_key_id` and `window_pane_key` take the raw
-// session, winlink and client, and `key_bindings_get` gives the raw pointer of a binding.
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![forbid(unsafe_code)]
 
 use crate::libc::strtol_prefix;
 use crate::*;
@@ -53,58 +48,9 @@ pub static CMD_SEND_PREFIX_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-/// The first mode of a pane (adapter for the mode code, which keeps its entries as raw pointers).
-fn pane_first_mode(wp: PaneId) -> Option<NonNull<window_mode_entry>> {
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
-        return None;
-    }
-    // SAFETY: `wp` is the pointer of a pane that the table holds, so it stays valid while this
-    // runs. An entry is valid until it leaves the list of modes.
-    unsafe { NonNull::new(window_pane_mode_first(wp)) }
-}
-
-/// True if the mode of the entry takes commands (send-keys -X).
-fn mode_has_command(wme: NonNull<window_mode_entry>) -> bool {
-    // SAFETY: the caller gives an entry of the list of modes.
-    unsafe { window_pane_mode_has_command(wme) }
-}
-
-/// The name of the key table of the mode of the entry, or none if the mode has no key table.
-fn mode_key_table(wme: NonNull<window_mode_entry>) -> Option<Vec<u8>> {
-    // SAFETY: the caller gives an entry of the list of modes. The function of the mode gives a C
-    // string that stays valid, and the bytes are copied here.
-    unsafe {
-        let name = window_pane_mode_key_table(wme)?;
-        Some(CStr::from_ptr(name.cast()).to_bytes().to_vec())
-    }
-}
-
-/// The pointer of a client, or null.
-fn client_ptr(c: Option<ClientId>) -> *mut client {
-    c.map_or(null_mut(), client_ptr_any)
-}
-
-/// Send a key to a pane (adapter for the pane code, which takes raw pointers).
-fn pane_key(
-    wp: PaneId,
-    tc: Option<ClientId>,
-    target: &cmd_find_state,
-    key: key_code,
-    m: Option<&mut mouse_event>,
-) -> i32 {
-    // SAFETY: the pointers are the ones that the tables give just now, and the pane code uses
-    // them for this call only. The mouse event is null or a valid event.
-    unsafe {
-        window_pane_key_id(
-            wp,
-            client_ptr(tc),
-            target.s_ptr(),
-            target.wl_ptr(),
-            key,
-            m.map_or(null_mut(), std::ptr::from_mut),
-        )
-    }
+/// Send a key to a pane, with the session and the winlink of the target.
+fn pane_key(wp: PaneId, tc: Option<ClientId>, target: &cmd_find_state, key: key_code) -> i32 {
+    window_pane_key_ids(wp, tc, target.s, target.wl, key, None)
 }
 
 /// The number option `name` of a session.
@@ -157,29 +103,26 @@ pub fn cmd_send_keys_inject_key(
         return Some(item);
     }
 
-    let Some(wme) = pane_first_mode(wp) else {
-        if pane_key(wp, tc, &target, key, None) != 0 {
+    let Some(mode) = window_pane_mode_first_id(wp) else {
+        if pane_key(wp, tc, &target, key) != 0 {
             return None;
         }
         return Some(item);
     };
-    let Some(table_name) = mode_key_table(wme) else {
-        if pane_key(wp, tc, &target, key, None) != 0 {
+    let Some(table_name) = window_mode_key_table_id(mode) else {
+        if pane_key(wp, tc, &target, key) != 0 {
             return None;
         }
         return Some(item);
     };
 
     // The table is made if it is not there (as the mode needs it).
-    if let Some(table) = key_tables_get(&table_name, true) {
-        let bd = key_bindings_get(table, key & !KEYC_MASK_FLAGS);
-        if !bd.is_null() {
-            // The reference keeps the table (and so the binding `bd`, which only a remove of the
-            // key or of the table frees) while the binding runs, and it is given back after.
+    if let Some(table) = key_tables_get(table_name.to_bytes(), true) {
+        // The binding is a copy (it shares its commands), so the dispatch needs no borrow of the
+        // table. The reference keeps the table while the binding runs, and it is given back after.
+        if let Some(bd) = key_bindings_get_copy(table, key & !KEYC_MASK_FLAGS) {
             key_tables_ref(table);
-            // SAFETY: `bd` is the pointer of a binding of the table, which the reference above
-            // keeps. The dispatch queues the commands and does not change a table.
-            after = unsafe { key_bindings_dispatch(&*bd, after, tc, None, Some(&target)) };
+            after = key_bindings_dispatch(&bd, after, tc, None, Some(&target));
             key_tables_unref(table);
         }
     }
@@ -242,8 +185,8 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let Some(event) = cmdq_get_event_id(item) else {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
-    let mut m = event.m;
-    let wme = pane_first_mode(wp);
+    let m = event.m;
+    let mode = window_pane_mode_first_id(wp);
     let mut after = Some(item);
     let mut np: u32 = 1;
     let count = args.count();
@@ -269,40 +212,26 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
-        if let Some(wme) = wme
+        if let Some(mode) = mode
             && (args.has(b'X') || count == 0)
         {
-            if !mode_has_command(wme) {
+            if !window_mode_has_command_id(mode) {
                 cmdq_error_id!(item, "not in a mode");
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            // SAFETY: `wme` is an entry of the list of modes of the pane, valid until the mode
-            // leaves, and nothing here runs mode code.
-            unsafe { (*wme.as_ptr()).prefix = np };
+            window_mode_set_prefix(mode, np);
         }
     }
 
     if args.has(b'X') {
-        let Some(wme) = wme.filter(|&wme| mode_has_command(wme)) else {
+        let Some(mode) = mode.filter(|&mode| window_mode_has_command_id(mode)) else {
             cmdq_error_id!(item, "not in a mode");
             return cmd_retval::CMD_RETURN_ERROR;
         };
         // The mode refuses the copy commands for a read-only client: give it the issuer then.
-        let c = client_ptr(if issuer_readonly { issuer } else { tc });
-        // SAFETY: `wme` is an entry of the list of modes of the pane, and the mode has a command
-        // function (checked above). The pointers are the ones that the tables give just now, `args`
-        // is only read by the mode, and the mouse event is null or the local copy, which the mode
-        // reads for this call only.
-        unsafe {
-            window_pane_mode_command(
-                wme,
-                c,
-                target.s_ptr(),
-                target.wl_ptr(),
-                std::ptr::from_ref(args).cast_mut(),
-                if m.valid { &raw mut m } else { null_mut() },
-            );
-        }
+        let c = if issuer_readonly { issuer } else { tc };
+        // The mouse event is the local copy, which the mode reads for this call only.
+        window_mode_command_id(mode, c, target.s, target.wl, args, m.valid.then_some(&m));
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
@@ -316,21 +245,8 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             cmdq_error_id!(item, "no mouse target");
             return cmd_retval::CMD_RETURN_ERROR;
         };
-        let (s, mouse_wp) = (session_ptr(session), pane_ptr(mouse_wp));
-        let key = m.key;
-        // SAFETY: the pointers are the ones that the tables give just now, and the pane code uses
-        // them for this call only (the session is the one of the mouse; the winlink is the one of
-        // the target, as in tmux).
-        unsafe {
-            window_pane_key(
-                mouse_wp,
-                client_ptr(tc),
-                s,
-                target.wl_ptr(),
-                key,
-                &raw mut m,
-            );
-        }
+        // The session is the one of the mouse; the winlink is the one of the target, as in tmux.
+        window_pane_key_ids(mouse_wp, tc, Some(session), target.wl, m.key, Some(&m));
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 

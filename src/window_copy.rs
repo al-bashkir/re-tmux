@@ -1552,8 +1552,7 @@ pub fn window_copy_add_bytes(pane: PaneId, text: &[u8]) {
 }
 
 fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
-    let Some(id) =
-        window_pane_mode_first_id(pane).filter(|&id| window_mode_entry_find(id).is_some())
+    let Some(id) = window_pane_mode_first_id(pane).filter(|&id| window_mode_entry_exists(id))
     else {
         return;
     };
@@ -1859,9 +1858,7 @@ fn window_copy_first_mode(wp: PaneId) -> Option<ModeId> {
     if window_pane_mode_id(wp) == WINDOW_PANE_NO_MODE {
         return None;
     }
-    let id = window_pane_mode_first_id(wp)?;
-    window_mode_entry_find(id)?;
-    Some(id)
+    window_pane_mode_first_id(wp).filter(|&id| window_mode_entry_exists(id))
 }
 
 /// Scroll the pane to the mouse in its scrollbar. `my` is the line of the mouse on the terminal
@@ -3707,7 +3704,7 @@ fn window_copy_refresh_arm(id: ModeId) {
 /// The timer of the refresh of the copy of the pane. A mode that is gone does nothing.
 extern "C-unwind" fn window_copy_refresh_timer(_fd: c_int, _events: c_short, arg: *mut c_void) {
     let id = id_from_bits(arg);
-    if window_mode_entry_find(id).is_none() {
+    if !window_mode_entry_exists(id) {
         return;
     }
     let Some(pane) = window_copy_pane_id(id) else {
@@ -4548,7 +4545,7 @@ fn window_copy_mode_command(
     args: &args,
     m: Option<&mouse_event>,
 ) {
-    if window_mode_entry_find(id).is_none() {
+    if !window_mode_entry_exists(id) {
         return;
     }
     let Some(command) = args.string(0) else {
@@ -6262,8 +6259,7 @@ pub fn window_copy_set_line_numbers(wp: PaneId, enabled: bool) {
     if window_pane_mode_id(wp) != WINDOW_PANE_COPY_MODE {
         return;
     }
-    let Some(id) = window_pane_mode_first_id(wp).filter(|&id| window_mode_entry_find(id).is_some())
-    else {
+    let Some(id) = window_pane_mode_first_id(wp).filter(|&id| window_mode_entry_exists(id)) else {
         return;
     };
     window_copy_set_line_numbers1(id, enabled, false);
@@ -7343,8 +7339,7 @@ fn window_copy_mouse_mode(m: &mouse_event) -> Option<(PaneId, ModeId)> {
     if window_pane_mode_id(wp) == WINDOW_PANE_NO_MODE {
         return None;
     }
-    let id = window_pane_mode_first_id(wp)?;
-    window_mode_entry_find(id)?;
+    let id = window_pane_mode_first_id(wp).filter(|&id| window_mode_entry_exists(id))?;
     Some((wp, id))
 }
 

@@ -1866,7 +1866,12 @@ const WINLINK_ALERTFLAGS: winlink_flags = winlink_flags::WINLINK_BELL
 /// A window in a session. The table of winlinks owns it as a `Box`, so a pointer to it stays valid
 /// until `session_winlink_remove`, as the pointer of a C winlink does until it is freed.
 struct winlink {
-    /// The ID in the table of winlinks (never repeats). The index of the session has it.
+    /// The ID in the table of winlinks (never repeats). The index of the session has it. Only the
+    /// tests read it through the pointer (`winlink_id_of`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read through the pointer in tests only")
+    )]
     id: WinlinkId,
     idx: i32,
     /// The session of the winlink, or none until `winlink_set_session_id` runs. Read it as a
@@ -2506,12 +2511,6 @@ impl cmd_find_state {
         wp: None,
         idx: 0,
     };
-
-    /// The pointer of the session of the state, or null if it has none or the session is gone
-    /// (adapter for old code that reads a pointer). It dereferences nothing.
-    fn s_ptr(&self) -> *mut session {
-        self.s.map_or(null_mut(), session_ptr_any)
-    }
 
     /// The pointer of the winlink of the state, or null if it has none or the winlink is gone
     /// (adapter for old code that reads a pointer).

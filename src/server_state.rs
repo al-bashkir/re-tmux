@@ -1362,6 +1362,7 @@ pub fn all_session_ids() -> impl Iterator<Item = SessionId> {
 ///
 /// # Safety
 /// `s` points to a live or closed session.
+#[cfg(test)]
 #[expect(
     unsafe_code,
     reason = "reads the ID through a raw pointer for old code that holds one"
@@ -1402,6 +1403,7 @@ pub unsafe fn pane_id_of(wp: *const window_pane) -> PaneId {
 ///
 /// # Safety
 /// `wl` points to a live winlink.
+#[cfg(test)]
 #[expect(
     unsafe_code,
     reason = "reads the ID through a raw pointer for old code that holds one"
@@ -1415,6 +1417,7 @@ pub unsafe fn winlink_id_of(wl: *const winlink) -> WinlinkId {
 ///
 /// # Safety
 /// `c` points to a live or closed client.
+#[cfg(test)]
 #[expect(
     unsafe_code,
     reason = "reads the ID through a raw pointer for old code that holds one"

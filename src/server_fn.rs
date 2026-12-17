@@ -522,15 +522,6 @@ pub fn server_kill_pane_id(wp: PaneId) {
     }
 }
 
-/// Kill a pane (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` points to a live or closed pane.
-pub unsafe fn server_kill_pane(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    server_kill_pane_id(unsafe { pane_id_of(wp) });
-}
-
 /// Kill a window: take it out of every session. A session that has only this window is
 /// destroyed, with its group. The sessions are renumbered if `renumber` is set.
 pub fn server_kill_window_id(w: WindowId, renumber: bool) {
