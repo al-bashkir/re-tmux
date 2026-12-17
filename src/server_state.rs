@@ -472,6 +472,17 @@ impl<K: Ord + Copy, T> Table<K, T> {
         Some(f(&mut e.obj.borrow_mut()))
     }
 
+    /// Is there a live entry with this ID?
+    pub fn contains(&self, id: K) -> bool {
+        let v = self.entries.borrow();
+        entry(&v, &id).is_some_and(|e| e.life == Life::Live)
+    }
+
+    /// Is there an entry with this ID, live or closed?
+    pub fn contains_any(&self, id: K) -> bool {
+        entry(&self.entries.borrow(), &id).is_some()
+    }
+
     /// The live entry with this ID.
     pub fn find(&self, id: K) -> Option<NonNull<T>> {
         let v = self.entries.borrow();
@@ -1397,20 +1408,6 @@ pub unsafe fn window_id_of(w: *const window) -> WindowId {
 pub unsafe fn pane_id_of(wp: *const window_pane) -> PaneId {
     // SAFETY: the caller gives a valid pane.
     PaneId(unsafe { (*wp).id })
-}
-
-/// The ID of a winlink (adapter for old code that has a winlink pointer).
-///
-/// # Safety
-/// `wl` points to a live winlink.
-#[cfg(test)]
-#[expect(
-    unsafe_code,
-    reason = "reads the ID through a raw pointer for old code that holds one"
-)]
-pub unsafe fn winlink_id_of(wl: *const winlink) -> WinlinkId {
-    // SAFETY: the caller gives a valid winlink.
-    unsafe { (*wl).id }
 }
 
 /// The ID of a client (adapter for old code that has a client pointer).

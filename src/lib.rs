@@ -1685,15 +1685,6 @@ impl window_pane {
         })
     }
 
-    /// The text of the last search as a C string, or null if the pane has none (for the tests that
-    /// read it as C does). The pointer is valid until the next `set_searchstr`.
-    #[cfg(test)]
-    fn searchstr_ptr(&self) -> *const u8 {
-        self.searchstr
-            .as_ref()
-            .map_or(std::ptr::null(), |s| s.as_ptr().cast())
-    }
-
     /// Set the text of the last search. It ends at its first NUL byte, as a C string does.
     fn set_searchstr(&mut self, s: &[u8]) {
         let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
@@ -1821,13 +1812,6 @@ impl window {
         self.active_id.map_or(null_mut(), pane_ptr_any)
     }
 
-    /// The pointer of the modal pane, or null if there is none (for the tests that hold panes as
-    /// pointers). It dereferences nothing.
-    #[cfg(test)]
-    fn modal_ptr(&self) -> *mut window_pane {
-        self.modal_id.map_or(null_mut(), pane_ptr_any)
-    }
-
     /// The name of the window.
     fn name_bytes(&self) -> &[u8] {
         self.name.to_bytes()
@@ -1866,16 +1850,8 @@ const WINLINK_ALERTFLAGS: winlink_flags = winlink_flags::WINLINK_BELL
 /// A window in a session. The table of winlinks owns it as a `Box`, so a pointer to it stays valid
 /// until `session_winlink_remove`, as the pointer of a C winlink does until it is freed.
 struct winlink {
-    /// The ID in the table of winlinks (never repeats). The index of the session has it. Only the
-    /// tests read it through the pointer (`winlink_id_of`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read through the pointer in tests only")
-    )]
-    id: WinlinkId,
     idx: i32,
-    /// The session of the winlink, or none until `winlink_set_session_id` runs. Read it as a
-    /// pointer with `session_ptr`.
+    /// The session of the winlink, or none until `winlink_set_session_id` runs.
     session_id: Option<SessionId>,
     /// The window that `window_ref` holds, and it stays when the reference goes (as the pointer
     /// of C does) until the winlink is freed: the code that sees a winlink while its window is
@@ -2051,13 +2027,6 @@ impl session {
     /// reads it through a raw pointer). It dereferences nothing.
     fn curw_ptr(&self) -> *mut winlink {
         self.curw_id.map_or(null_mut(), winlink_ptr)
-    }
-
-    /// The working directory as a C string, or null after `session_destroy`. Only the tests of the
-    /// session read it like this.
-    #[cfg(test)]
-    fn cwd_ptr(&self) -> *const u8 {
-        self.cwd.as_ref().map_or(null(), |c| c.as_ptr().cast())
     }
 }
 

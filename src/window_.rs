@@ -29,9 +29,8 @@ pub const DEFAULT_YPIXEL: u32 = 32;
 
 impl winlink {
     /// A winlink with an index and no session or window, in no index and in no list.
-    fn new(id: WinlinkId, idx: i32) -> Self {
+    fn new(idx: i32) -> Self {
         Self {
-            id,
             idx,
             session_id: None,
             window_id: None,
@@ -44,15 +43,6 @@ impl winlink {
     /// old code that reads it through a raw pointer). It dereferences nothing.
     pub fn window_ptr(&self) -> *mut window {
         self.window_id.map_or(null_mut(), window_ptr_any)
-    }
-}
-
-#[cfg(test)]
-impl winlink {
-    /// The pointer of the session of the winlink, or null if it has none (for the tests, which
-    /// have pointers). It dereferences nothing.
-    pub fn session_ptr(&self) -> *mut session {
-        self.session_id.map_or(null_mut(), session_ptr_any)
     }
 }
 
@@ -116,7 +106,7 @@ fn index_add(index: &mut winlinks, idx: i32) -> Option<WinlinkId> {
         id
     });
     // The table owns the winlink until winlink_remove takes it back.
-    with_state(|st| st.winlinks.insert(id, Box::new(winlink::new(id, idx)), 0));
+    with_state(|st| st.winlinks.insert(id, Box::new(winlink::new(idx)), 0));
     index.insert(idx, id);
 
     Some(id)
@@ -463,23 +453,6 @@ pub fn window_winlink_ids(w: WindowId) -> impl Iterator<Item = WinlinkId> {
 /// same walk as `window_winlink_ids`.
 pub fn session_lastw_ids(s: SessionId) -> impl Iterator<Item = WinlinkId> {
     IdWalk::new(WinlinkList(WinlinkListOwner::Session(s)))
-}
-
-/// The winlink on the top of the stack of the last windows of a session, or null if the stack is
-/// empty (for the tests, which have pointers).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-#[cfg(test)]
-pub unsafe fn session_lastw_first(s: *const session) -> *mut winlink {
-    // SAFETY: the caller gives a valid session.
-    unsafe { (*s).lastw.first() }.map_or(null_mut(), |&id| winlink_ptr(id))
-}
-
-/// The live window with this number, as a pointer (for the tests that hold windows as pointers).
-#[cfg(test)]
-pub fn window_find_by_id(id: u32) -> *mut window {
-    window_find_id(id).map_or(null_mut(), window_ptr)
 }
 
 /// The live window with this number, as an ID (none if there is no such window).
@@ -2336,7 +2309,7 @@ fn window_pane_free_modes(id: PaneId) {
 
 /// Is the mode in the table? False if the mode is gone.
 pub fn window_mode_entry_exists(mode: ModeId) -> bool {
-    with_state(|st| st.modes.find(mode)).is_some()
+    with_state(|st| st.modes.contains(mode))
 }
 
 /// The mode static of a mode, or none if the mode is gone.
@@ -2358,7 +2331,7 @@ pub fn window_mode_set_prefix(mode: ModeId, prefix: u32) {
 
 /// Does the pane exist in the table, live or closed?
 fn window_pane_exists_any(id: PaneId) -> bool {
-    with_state(|st| st.panes.get(id)).is_some()
+    with_state(|st| st.panes.contains_any(id))
 }
 
 /// The ID of the first mode of a pane (the one that shows), or none if the pane has no mode or is
@@ -4272,94 +4245,9 @@ pub fn window_z_pane_ids(w: WindowId) -> PaneIdWalk {
     }))
 }
 
-/// The panes of a window in list order (for the tests that hold panes as pointers).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-#[cfg(test)]
-pub unsafe fn window_panes(w: *mut window) -> PaneWalk {
-    PaneWalk::new(PaneIds {
-        // SAFETY: the caller gives a valid window.
-        w: unsafe { window_id_of(w) },
-        list: PaneList::Panes,
-        rev: false,
-    })
-}
-
-/// The panes of a window in z order, the top pane first (for the tests, which have pointers).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-#[cfg(test)]
-pub unsafe fn window_z_panes(w: *mut window) -> PaneWalk {
-    PaneWalk::new(PaneIds {
-        // SAFETY: the caller gives a valid window.
-        w: unsafe { window_id_of(w) },
-        list: PaneList::ZIndex,
-        rev: false,
-    })
-}
-
-/// The first pane of a window in list order, or null (for the tests, which have pointers).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-#[cfg(test)]
-pub unsafe fn window_pane_first(w: *mut window) -> *mut window_pane {
-    // SAFETY: the caller gives a valid window.
-    pane_list_first(unsafe { window_id_of(w) }, PaneList::Panes).map_or(null_mut(), item_ptr)
-}
-
-/// The pane over a pane in the z order of its window `w`, or null (adapter for the old code that
-/// reads the z entry).
-///
-/// # Safety
-/// `w` points to a live or closed window and `wp` to a live or closed pane.
-#[cfg(test)]
-pub unsafe fn window_pane_z_prev(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
-    if wp.is_null() {
-        return null_mut();
-    }
-    // SAFETY: the caller gives a valid window and pane.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
-    window_pane_z_prev_id(w, wp).map_or(null_mut(), pane_ptr_any)
-}
-
 /// The pane over a pane in the z order of its window `w`, if there is one.
 pub fn window_pane_z_prev_id(w: WindowId, wp: PaneId) -> Option<PaneId> {
     pane_list_neighbour(w, PaneList::ZIndex, wp, false).map(|i| i.id)
-}
-
-#[cfg(test)]
-fn item_ptr(item: PaneItem) -> *mut window_pane {
-    item.ptr.as_ptr()
-}
-
-/// Insert a pane in a list of a window (for the tests, which have pointers).
-///
-/// # Safety
-/// `w` points to a live or closed window and `wp` to a live or closed pane.
-#[cfg(test)]
-pub unsafe fn window_pane_list_insert(
-    w: *mut window,
-    list: PaneList,
-    wp: *mut window_pane,
-    pos: PaneListPos,
-) {
-    // SAFETY: the caller gives a valid window and pane.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
-    pane_list_insert(w, list, pos, wp);
-}
-
-/// Take a pane out of a list of a window (for the tests, which have pointers).
-///
-/// # Safety
-/// `w` points to a live or closed window and `wp` to a live or closed pane.
-#[cfg(test)]
-pub unsafe fn window_pane_list_remove(w: *mut window, list: PaneList, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid window and pane.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
-    pane_list_remove(w, list, wp);
 }
 
 /// Put a pane on the top of the stack of the last panes of a window, and mark it as visited.
@@ -5253,27 +5141,6 @@ mod tests {
 
     use std::cell::RefCell;
 
-    /// The winlinks of a session in index order (the same walk as `session_winlink_ids`).
-    ///
-    /// # Safety
-    /// `s` points to a live or closed session.
-    unsafe fn session_winlinks(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
-        // SAFETY: the caller gives a valid session. The walk asks the table for the session and
-        // the winlinks, so it does not keep the pointer.
-        session_winlink_ids(SessionId(unsafe { (*s).id }))
-            .filter_map(|id| with_state(|st| st.winlinks.find(id)))
-    }
-
-    /// The winlinks in the stack of the last windows of a session, the top first.
-    ///
-    /// # Safety
-    /// `s` points to a live or closed session.
-    unsafe fn session_lastw(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
-        // SAFETY: the caller gives a valid session.
-        session_lastw_ids(SessionId(unsafe { (*s).id }))
-            .filter_map(|id| with_state(|st| st.winlinks.find(id)))
-    }
-
     thread_local! {
         static SEEN: RefCell<Vec<String>>= const { RefCell::new(Vec::new()) };
     }
@@ -5314,7 +5181,7 @@ mod tests {
         );
         // The count went to 0 and the window is destroyed now.
         assert_eq!(window_references(WindowId(900)), 0);
-        assert!(with_state(|s| s.windows.get(WindowId(900))).is_none());
+        assert!(!with_state(|s| s.windows.contains_any(WindowId(900))));
     }
 
     #[test]
@@ -5324,7 +5191,7 @@ mod tests {
         window_remove_ref_id(WindowId(901), "test");
         assert!(SEEN.with_borrow(std::vec::Vec::is_empty));
         assert_eq!(window_references(WindowId(901)), 1);
-        assert!(with_state(|s| s.windows.find(WindowId(901))).is_some());
+        assert!(with_state(|s| s.windows.contains(WindowId(901))));
         // The last one fires the event and destroys the window.
         window_remove_ref_id(WindowId(901), "test");
         events_remove_sink(sink);
@@ -5332,7 +5199,7 @@ mod tests {
             SEEN.with_borrow_mut(std::mem::take),
             ["window-closed refs=2"]
         );
-        assert!(with_state(|s| s.windows.get(WindowId(901))).is_none());
+        assert!(!with_state(|s| s.windows.contains_any(WindowId(901))));
     }
 
     #[test]
@@ -5345,7 +5212,7 @@ mod tests {
         // takes the entry out.
         window_remove_ref_id(WindowId(902), "test");
         assert_eq!(window_references(WindowId(902)), 0);
-        assert!(with_state(|s| s.windows.get(WindowId(902))).is_none());
+        assert!(!with_state(|s| s.windows.contains_any(WindowId(902))));
     }
 
     thread_local! {
@@ -5379,7 +5246,7 @@ mod tests {
         events_remove_sink(sink);
         assert_eq!(CLOSED.with_borrow_mut(std::mem::take), [910, 911, 912]);
         for id in [910, 911, 912] {
-            assert!(with_state(|s| s.windows.get(WindowId(id))).is_none());
+            assert!(!with_state(|s| s.windows.contains_any(WindowId(id))));
         }
     }
 
@@ -5406,7 +5273,7 @@ mod tests {
 
     /// A session with ID 0 that is in the table and has no winlink. Each test runs in its own
     /// thread, so it has its own table.
-    fn new_session() -> *mut session {
+    fn new_session() -> SessionId {
         let zero = timeval {
             tv_sec: 0,
             tv_usec: 0,
@@ -5430,93 +5297,80 @@ mod tests {
             attached: 0,
             tio: None,
             environ: None,
-        }))
-        .as_ptr()
+        }));
+        SessionId(0)
     }
 
     /// Link a new winlink with index `idx` in `s` to the window `id` (made with `new_window`).
-    unsafe fn link(s: *mut session, idx: i32, id: u32) -> *mut winlink {
-        // SAFETY: the callers give a session from `new_session` and a window from `new_window`.
-        unsafe {
-            let wl = index_add(&mut (*s).windows, idx).map_or(null_mut(), winlink_ptr);
-            assert!(!wl.is_null(), "index {idx} is in use");
-            winlink_set_session_id((*wl).id, SessionId((*s).id));
-            winlink_set_window_id((*wl).id, WindowId(id));
-            wl
-        }
+    fn link(s: SessionId, idx: i32, id: u32) -> WinlinkId {
+        let wl = session_winlink_add(s, idx).unwrap_or_else(|| panic!("index {idx} is in use"));
+        winlink_set_window_id(wl, WindowId(id));
+        wl
+    }
+
+    /// A winlink with index `idx` in the index of `s`, with no session and no window.
+    fn add_unlinked(s: SessionId, idx: i32) -> WinlinkId {
+        with_state(|st| {
+            st.sessions
+                .with_mut_any(s, |s| index_add(&mut s.windows, idx))
+        })
+        .flatten()
+        .unwrap_or_else(|| panic!("index {idx} is in use"))
     }
 
     /// The window indexes of the winlinks of a session, in the order of a walk.
-    unsafe fn indexes(s: *mut session) -> Vec<i32> {
-        // SAFETY: the callers give a session from `new_session`, and the walk is read only.
-        unsafe { session_winlinks(s).map(|wl| (*wl.as_ptr()).idx).collect() }
+    fn indexes(s: SessionId) -> Vec<i32> {
+        session_winlink_ids(s).filter_map(winlink_idx).collect()
     }
 
-    /// The winlink at a window index of an index, or null (the tests look winlinks up in the index
-    /// of a session that they hold as a pointer).
-    unsafe fn winlink_find_by_index(wwl: *mut winlinks, idx: i32) -> *mut winlink {
-        // SAFETY: the callers give the index of a session from `new_session`.
-        index_at(unsafe { &*wwl }, idx).map_or(null_mut(), winlink_ptr)
-    }
-
-    /// The number of winlinks in an index.
-    unsafe fn winlink_count(wwl: *mut winlinks) -> u32 {
-        // SAFETY: the callers give the index of a session from `new_session`.
-        unsafe { (*wwl).len() as u32 }
+    /// The winlinks that show a window, in the order of its list.
+    fn window_winlinks(w: u32) -> Vec<WinlinkId> {
+        with_state(|st| st.windows.with_any(WindowId(w), |w| w.winlinks.clone()))
+            .unwrap_or_default()
     }
 
     #[test]
     fn winlinks_are_in_index_order_and_an_index_in_use_is_refused() {
         new_window(920, 1);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            for idx in [2, 0, 1] {
-                link(s, idx, 920);
-            }
-            assert_eq!(indexes(s), [0, 1, 2]);
-            assert_eq!(winlink_count(&raw mut (*s).windows), 3);
-            assert!(index_add(&mut (*s).windows, 1).is_none());
-            // A negative index asks for the first free index at or above `!idx`.
-            let wl = index_add(&mut (*s).windows, -1).map_or(null_mut(), winlink_ptr);
-            assert_eq!((*wl).idx, 3);
-            let wl = index_add(&mut (*s).windows, -3).map_or(null_mut(), winlink_ptr);
-            assert_eq!((*wl).idx, 4);
-            assert_eq!(indexes(s), [0, 1, 2, 3, 4]);
-            assert!(winlink_find_by_index(&raw mut (*s).windows, 7).is_null());
-            let wl = winlink_find_by_index(&raw mut (*s).windows, 2);
-            assert_eq!((*wl).idx, 2);
-            assert_eq!((*s).windows.first().map(|(idx, _)| idx), Some(0));
-            assert_eq!((*s).windows.last().map(|(idx, _)| idx), Some(4));
-            assert_eq!(session_winlink_count(SessionId((*s).id)), 5);
-            // The two that index_add made last have no window yet.
-            assert_eq!(
-                index_find(&(*s).windows, |wl| wl.window_ptr()
-                    == window_find_by_id(920))
-                .map(|wl| (*winlink_ptr(wl)).idx),
-                Some(0)
-            );
+        for idx in [2, 0, 1] {
+            link(s, idx, 920);
         }
+        assert_eq!(indexes(s), [0, 1, 2]);
+        assert_eq!(session_winlink_count(s), 3);
+        assert!(session_winlink_add(s, 1).is_none());
+        // A negative index asks for the first free index at or above `!idx`.
+        let wl = add_unlinked(s, -1);
+        assert_eq!(winlink_idx(wl), Some(3));
+        let wl = add_unlinked(s, -3);
+        assert_eq!(winlink_idx(wl), Some(4));
+        assert_eq!(indexes(s), [0, 1, 2, 3, 4]);
+        assert!(session_winlink_at(s, 7).is_none());
+        let wl = session_winlink_at(s, 2);
+        assert_eq!(wl.and_then(winlink_idx), Some(2));
+        assert_eq!(session_first_winlink(s).and_then(winlink_idx), Some(0));
+        assert_eq!(session_last_winlink(s).and_then(winlink_idx), Some(4));
+        assert_eq!(session_winlink_count(s), 5);
+        // The two that index_add made last have no window yet.
+        assert_eq!(
+            session_winlink_for_window(s, WindowId(920)).and_then(winlink_idx),
+            Some(0)
+        );
     }
 
     #[test]
     fn next_and_previous_follow_the_index_and_wrap_by_number() {
         new_window(921, 1);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let wls: Vec<*mut winlink> = [0, 2, 5].iter().map(|&i| link(s, i, 921)).collect();
-            let ids: Vec<WinlinkId> = wls.iter().map(|&wl| winlink_id_of(wl)).collect();
-            assert_eq!(winlink_next_id(ids[0]), Some(ids[1]));
-            assert_eq!(winlink_next_id(ids[1]), Some(ids[2]));
-            assert!(winlink_next_id(ids[2]).is_none());
-            assert!(winlink_previous_id(ids[0]).is_none());
-            assert_eq!(winlink_previous_id(ids[2]), Some(ids[1]));
-            let sid = session_id_of(s);
-            assert_eq!(winlink_next_by_number_id(ids[1], sid, 2), Some(ids[0]));
-            assert_eq!(winlink_previous_by_number_id(ids[1], sid, 2), Some(ids[2]));
-            assert_eq!(winlink_next_by_number_id(ids[0], sid, 0), Some(ids[0]));
-        }
+        let ids: Vec<WinlinkId> = [0, 2, 5].iter().map(|&i| link(s, i, 921)).collect();
+        assert_eq!(winlink_next_id(ids[0]), Some(ids[1]));
+        assert_eq!(winlink_next_id(ids[1]), Some(ids[2]));
+        assert!(winlink_next_id(ids[2]).is_none());
+        assert!(winlink_previous_id(ids[0]).is_none());
+        assert_eq!(winlink_previous_id(ids[2]), Some(ids[1]));
+        assert_eq!(winlink_next_by_number_id(ids[1], s, 2), Some(ids[0]));
+        assert_eq!(winlink_previous_by_number_id(ids[1], s, 2), Some(ids[2]));
+        assert_eq!(winlink_next_by_number_id(ids[0], s, 0), Some(ids[0]));
     }
 
     /// A walk in which the body removes the current winlink sees all the winlinks, in order.
@@ -5524,21 +5378,18 @@ mod tests {
     fn a_walk_can_remove_the_current_winlink() {
         new_window(922, 1);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            for idx in 0..4 {
-                link(s, idx, 922);
-            }
-            let mut seen = Vec::new();
-            for wl in session_winlinks(s).map(NonNull::as_ptr) {
-                seen.push((*wl).idx);
-                session_winlink_remove(SessionId((*s).id), (*wl).id);
-            }
-            assert_eq!(seen, [0, 1, 2, 3]);
-            assert_eq!(session_winlink_count(SessionId((*s).id)), 0);
-            // The window has only the reference of the test: the winlinks gave theirs back.
-            assert_eq!(window_references(WindowId(922)), 1);
+        for idx in 0..4 {
+            link(s, idx, 922);
         }
+        let mut seen = Vec::new();
+        for wl in session_winlink_ids(s) {
+            seen.extend(winlink_idx(wl));
+            session_winlink_remove(s, wl);
+        }
+        assert_eq!(seen, [0, 1, 2, 3]);
+        assert_eq!(session_winlink_count(s), 0);
+        // The window has only the reference of the test: the winlinks gave theirs back.
+        assert_eq!(window_references(WindowId(922)), 1);
     }
 
     /// A walk in which the body removes the next winlink goes on after the current one (C reads
@@ -5547,24 +5398,19 @@ mod tests {
     fn a_walk_goes_on_when_the_body_removes_the_next_winlink() {
         new_window(923, 1);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            for idx in [0, 1, 2, 4] {
-                link(s, idx, 923);
-            }
-            let mut seen = Vec::new();
-            for wl in session_winlinks(s).map(NonNull::as_ptr) {
-                seen.push((*wl).idx);
-                if (*wl).idx == 0 {
-                    session_winlink_remove(
-                        SessionId((*s).id),
-                        winlink_id_of(winlink_find_by_index(&raw mut (*s).windows, 1)),
-                    );
-                }
-            }
-            assert_eq!(seen, [0, 2, 4]);
-            assert_eq!(indexes(s), [0, 2, 4]);
+        for idx in [0, 1, 2, 4] {
+            link(s, idx, 923);
         }
+        let mut seen = Vec::new();
+        for wl in session_winlink_ids(s) {
+            let idx = winlink_idx(wl);
+            seen.extend(idx);
+            if idx == Some(0) {
+                session_winlink_remove(s, session_winlink_at(s, 1).expect("index 1 is linked"));
+            }
+        }
+        assert_eq!(seen, [0, 2, 4]);
+        assert_eq!(indexes(s), [0, 2, 4]);
     }
 
     /// The next winlink is read before the body runs: a winlink that the body adds right after the
@@ -5573,24 +5419,22 @@ mod tests {
     fn a_walk_does_not_see_a_winlink_added_right_after_the_current_one() {
         new_window(928, 1);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            for idx in [0, 2, 5] {
-                link(s, idx, 928);
-            }
-            let mut seen = Vec::new();
-            for wl in session_winlinks(s).map(NonNull::as_ptr) {
-                seen.push((*wl).idx);
-                if (*wl).idx == 0 {
-                    link(s, 1, 928);
-                } else if (*wl).idx == 2 {
-                    link(s, 3, 928);
-                    link(s, 6, 928);
-                }
-            }
-            assert_eq!(seen, [0, 2, 5, 6]);
-            assert_eq!(indexes(s), [0, 1, 2, 3, 5, 6]);
+        for idx in [0, 2, 5] {
+            link(s, idx, 928);
         }
+        let mut seen = Vec::new();
+        for wl in session_winlink_ids(s) {
+            let idx = winlink_idx(wl);
+            seen.extend(idx);
+            if idx == Some(0) {
+                link(s, 1, 928);
+            } else if idx == Some(2) {
+                link(s, 3, 928);
+                link(s, 6, 928);
+            }
+        }
+        assert_eq!(seen, [0, 2, 5, 6]);
+        assert_eq!(indexes(s), [0, 1, 2, 3, 5, 6]);
     }
 
     /// `winlink_shuffle_up_id` moves the winlinks up by one to make room, and the index follows.
@@ -5598,21 +5442,16 @@ mod tests {
     fn shuffle_up_moves_the_winlinks_in_the_index() {
         new_window(924, 1);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let wls: Vec<*mut winlink> = [0, 1, 2, 4].iter().map(|&i| link(s, i, 924)).collect();
-            let sid = SessionId((*s).id);
-            let ids: Vec<WinlinkId> = wls.iter().map(|&wl| winlink_id_of(wl)).collect();
-            assert_eq!(winlink_shuffle_up_id(sid, Some(ids[1]), false), 2);
-            assert_eq!(indexes(s), [0, 1, 3, 4]);
-            assert_eq!(winlink_find_by_index(&raw mut (*s).windows, 3), wls[2]);
-            assert_eq!(winlink_next_id(ids[1]), Some(ids[2]));
-            assert_eq!(winlink_previous_id(ids[3]), Some(ids[2]));
-            // The room before an index.
-            assert_eq!(winlink_shuffle_up_id(sid, Some(ids[0]), true), 0);
-            assert_eq!(indexes(s), [1, 2, 3, 4]);
-            assert_eq!(winlink_find_by_index(&raw mut (*s).windows, 1), wls[0]);
-        }
+        let ids: Vec<WinlinkId> = [0, 1, 2, 4].iter().map(|&i| link(s, i, 924)).collect();
+        assert_eq!(winlink_shuffle_up_id(s, Some(ids[1]), false), 2);
+        assert_eq!(indexes(s), [0, 1, 3, 4]);
+        assert_eq!(session_winlink_at(s, 3), Some(ids[2]));
+        assert_eq!(winlink_next_id(ids[1]), Some(ids[2]));
+        assert_eq!(winlink_previous_id(ids[3]), Some(ids[2]));
+        // The room before an index.
+        assert_eq!(winlink_shuffle_up_id(s, Some(ids[0]), true), 0);
+        assert_eq!(indexes(s), [1, 2, 3, 4]);
+        assert_eq!(session_winlink_at(s, 1), Some(ids[0]));
     }
 
     thread_local! {
@@ -5633,26 +5472,21 @@ mod tests {
     fn remove_gives_back_the_window_before_the_winlink_leaves_the_index() {
         new_window(925, 0);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let wl = link(s, 0, 925);
-            let id = (*wl).id;
-            assert_eq!(window_references(WindowId(925)), 1);
-            assert!(!(*wl).window_ptr().is_null());
-            let w = window_find_by_id(925);
-            assert_eq!((*w).winlinks, [id]);
+        let wl = link(s, 0, 925);
+        assert_eq!(window_references(WindowId(925)), 1);
+        assert_eq!(winlink_window(wl), Some(WindowId(925)));
+        assert_eq!(window_winlinks(925), [wl]);
 
-            let sink = add_sink("window-closed", cb_at_close, id_bits(SessionId((*s).id)));
-            session_winlink_remove(SessionId((*s).id), (*wl).id);
-            events_remove_sink(sink);
+        let sink = add_sink("window-closed", cb_at_close, id_bits(s));
+        session_winlink_remove(s, wl);
+        events_remove_sink(sink);
 
-            // The event had the winlink in the index, and the payload held a second reference.
-            assert_eq!(AT_CLOSE.with_borrow_mut(std::mem::take), [(1, 2)]);
-            assert_eq!(session_winlink_count(SessionId((*s).id)), 0);
-            assert!(with_state(|st| st.winlinks.get(id)).is_none());
-            // The last reference destroyed the window.
-            assert!(with_state(|st| st.windows.get(WindowId(925))).is_none());
-        }
+        // The event had the winlink in the index, and the payload held a second reference.
+        assert_eq!(AT_CLOSE.with_borrow_mut(std::mem::take), [(1, 2)]);
+        assert_eq!(session_winlink_count(s), 0);
+        assert!(!with_state(|st| st.winlinks.contains_any(wl)));
+        // The last reference destroyed the window.
+        assert!(!with_state(|st| st.windows.contains_any(WindowId(925))));
     }
 
     #[test]
@@ -5660,22 +5494,18 @@ mod tests {
         new_window(926, 0);
         new_window(927, 5);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let wl = link(s, 0, 927);
-            assert_eq!(window_references(WindowId(927)), 6);
-            let wl2 = link(s, 1, 927);
-            assert_eq!(window_references(WindowId(927)), 7);
-            // A second window: the first one gives its reference back.
-            winlink_set_window_id((*wl).id, WindowId(926));
-            assert_eq!(window_references(WindowId(927)), 6);
-            assert_eq!(window_references(WindowId(926)), 1);
-            assert_eq!((*(*wl).window_ptr()).id, 926);
-            let w927 = window_find_by_id(927);
-            assert_eq!((*w927).winlinks, [(*wl2).id]);
-            session_winlink_remove(SessionId((*s).id), (*wl2).id);
-            assert_eq!(window_references(WindowId(927)), 5);
-        }
+        let wl = link(s, 0, 927);
+        assert_eq!(window_references(WindowId(927)), 6);
+        let wl2 = link(s, 1, 927);
+        assert_eq!(window_references(WindowId(927)), 7);
+        // A second window: the first one gives its reference back.
+        winlink_set_window_id(wl, WindowId(926));
+        assert_eq!(window_references(WindowId(927)), 6);
+        assert_eq!(window_references(WindowId(926)), 1);
+        assert_eq!(winlink_window(wl), Some(WindowId(926)));
+        assert_eq!(window_winlinks(927), [wl2]);
+        session_winlink_remove(s, wl2);
+        assert_eq!(window_references(WindowId(927)), 5);
     }
 
     /// A swap gives each winlink the window of the other one, at the end of the list of that
@@ -5685,22 +5515,22 @@ mod tests {
         new_window(930, 0);
         new_window(931, 0);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let (wa, wb) = (window_find_by_id(930), window_find_by_id(931));
-            let (a1, b1, a2) = (link(s, 0, 930), link(s, 1, 931), link(s, 2, 930));
-            assert_eq!((*wa).winlinks, [(*a1).id, (*a2).id]);
-            winlink_swap_windows_id((*a1).id, (*b1).id);
-            assert_eq!(((*a1).window_ptr(), (*b1).window_ptr()), (wb, wa));
-            assert_eq!((*wa).winlinks, [(*a2).id, (*b1).id]);
-            assert_eq!((*wb).winlinks, [(*a1).id]);
-            assert_eq!(window_references(WindowId(930)), 2);
-            assert_eq!(window_references(WindowId(931)), 1);
-            // A winlink that goes away gives back the reference of the window that it shows.
-            session_winlink_remove(SessionId((*s).id), (*a1).id);
-            assert_eq!(window_references(WindowId(931)), 0);
-            assert_eq!(window_references(WindowId(930)), 2);
-        }
+        let (wa, wb) = (WindowId(930), WindowId(931));
+        let (a1, b1, a2) = (link(s, 0, 930), link(s, 1, 931), link(s, 2, 930));
+        assert_eq!(window_winlinks(930), [a1, a2]);
+        winlink_swap_windows_id(a1, b1);
+        assert_eq!(
+            (winlink_window(a1), winlink_window(b1)),
+            (Some(wb), Some(wa))
+        );
+        assert_eq!(window_winlinks(930), [a2, b1]);
+        assert_eq!(window_winlinks(931), [a1]);
+        assert_eq!(window_references(WindowId(930)), 2);
+        assert_eq!(window_references(WindowId(931)), 1);
+        // A winlink that goes away gives back the reference of the window that it shows.
+        session_winlink_remove(s, a1);
+        assert_eq!(window_references(WindowId(931)), 0);
+        assert_eq!(window_references(WindowId(930)), 2);
     }
 
     /// The functions on IDs give the same results as the adapters, and a winlink without a
@@ -5709,31 +5539,27 @@ mod tests {
     fn the_functions_on_ids_follow_the_index_and_the_stack() {
         new_window(940, 1);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let ids: Vec<WinlinkId> = [1, 3, 6].iter().map(|&i| (*link(s, i, 940)).id).collect();
-            let sid = SessionId((*s).id);
-            assert_eq!(winlink_next_id(ids[0]), Some(ids[1]));
-            assert_eq!(winlink_previous_id(ids[0]), None);
-            assert_eq!(winlink_next_by_number_id(ids[2], sid, 1), Some(ids[0]));
-            assert_eq!(winlink_previous_by_number_id(ids[0], sid, 2), Some(ids[1]));
-            assert_eq!(session_first_winlink(sid), Some(ids[0]));
-            assert_eq!(session_last_winlink(sid), Some(ids[2]));
-            // A winlink that has no session is in no index.
-            let orphan = index_add(&mut (*s).windows, 9).map_or(null_mut(), winlink_ptr);
-            assert_eq!(winlink_next_id((*orphan).id), None);
+        let ids: Vec<WinlinkId> = [1, 3, 6].iter().map(|&i| link(s, i, 940)).collect();
+        assert_eq!(winlink_next_id(ids[0]), Some(ids[1]));
+        assert_eq!(winlink_previous_id(ids[0]), None);
+        assert_eq!(winlink_next_by_number_id(ids[2], s, 1), Some(ids[0]));
+        assert_eq!(winlink_previous_by_number_id(ids[0], s, 2), Some(ids[1]));
+        assert_eq!(session_first_winlink(s), Some(ids[0]));
+        assert_eq!(session_last_winlink(s), Some(ids[2]));
+        // A winlink that has no session is in no index.
+        let orphan = add_unlinked(s, 9);
+        assert_eq!(winlink_next_id(orphan), None);
 
-            winlink_stack_push_id(sid, ids[0]);
-            winlink_stack_push_id(sid, ids[1]);
-            assert_eq!(session_lastw_ids(sid).collect::<Vec<_>>(), [ids[1], ids[0]]);
-            winlink_stack_remove_id(sid, ids[1]);
-            assert_eq!(session_lastw_ids(sid).collect::<Vec<_>>(), [ids[0]]);
+        winlink_stack_push_id(s, ids[0]);
+        winlink_stack_push_id(s, ids[1]);
+        assert_eq!(session_lastw_ids(s).collect::<Vec<_>>(), [ids[1], ids[0]]);
+        winlink_stack_remove_id(s, ids[1]);
+        assert_eq!(session_lastw_ids(s).collect::<Vec<_>>(), [ids[0]]);
 
-            assert_eq!(winlink_shuffle_up_id(sid, None, true), -1);
-            assert_eq!(winlink_shuffle_up_id(sid, Some(ids[0]), false), 2);
-            assert_eq!(winlink_shuffle_up_id(sid, Some(ids[1]), true), 3);
-            assert_eq!(indexes(s), [1, 4, 6, 9]);
-        }
+        assert_eq!(winlink_shuffle_up_id(s, None, true), -1);
+        assert_eq!(winlink_shuffle_up_id(s, Some(ids[0]), false), 2);
+        assert_eq!(winlink_shuffle_up_id(s, Some(ids[1]), true), 3);
+        assert_eq!(indexes(s), [1, 4, 6, 9]);
     }
 
     /// The window functions of a session that do not move the current window.
@@ -5742,44 +5568,37 @@ mod tests {
         new_window(942, 1);
         new_window(943, 1);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let sid = SessionId((*s).id);
-            let ids: Vec<WinlinkId> = [0, 1, 2, 3]
-                .iter()
-                .map(|&i| (*link(s, i, 942)).id)
-                .collect();
-            // A window that is in the session, and one that is not.
-            assert!(session_has_window(sid, WindowId(942)));
-            assert!(!session_has_window(sid, WindowId(943)));
-            assert!(!session_has_window(SessionId(7), WindowId(942)));
-            // A window with one reference is not linked outside the session (the C quirk: the
-            // count of the references decides). The other has 5.
-            assert!(session_is_linked(sid, WindowId(942)));
-            assert!(!session_is_linked(sid, WindowId(943)));
+        let ids: Vec<WinlinkId> = [0, 1, 2, 3].iter().map(|&i| link(s, i, 942)).collect();
+        // A window that is in the session, and one that is not.
+        assert!(session_has_window(s, WindowId(942)));
+        assert!(!session_has_window(s, WindowId(943)));
+        assert!(!session_has_window(SessionId(7), WindowId(942)));
+        // A window with one reference is not linked outside the session (the C quirk: the
+        // count of the references decides). The other has 5.
+        assert!(session_is_linked(s, WindowId(942)));
+        assert!(!session_is_linked(s, WindowId(943)));
 
-            // The alert functions skip the winlinks that have no alert.
-            assert_eq!(session_next_alert(Some(ids[0])), None);
-            assert_eq!(session_previous_alert(Some(ids[3])), None);
-            let flag = |id: WinlinkId| {
-                with_state(|st| {
-                    st.winlinks
-                        .with_mut(id, |x| x.flags |= winlink_flags::WINLINK_BELL)
-                });
-            };
-            flag(ids[1]);
-            flag(ids[3]);
-            assert_eq!(session_next_alert(Some(ids[0])), Some(ids[1]));
-            assert_eq!(session_next_alert(Some(ids[2])), Some(ids[3]));
-            assert_eq!(session_previous_alert(Some(ids[2])), Some(ids[1]));
-            assert_eq!(session_next_alert(None), None);
+        // The alert functions skip the winlinks that have no alert.
+        assert_eq!(session_next_alert(Some(ids[0])), None);
+        assert_eq!(session_previous_alert(Some(ids[3])), None);
+        let flag = |id: WinlinkId| {
+            with_state(|st| {
+                st.winlinks
+                    .with_mut(id, |x| x.flags |= winlink_flags::WINLINK_BELL)
+            });
+        };
+        flag(ids[1]);
+        flag(ids[3]);
+        assert_eq!(session_next_alert(Some(ids[0])), Some(ids[1]));
+        assert_eq!(session_next_alert(Some(ids[2])), Some(ids[3]));
+        assert_eq!(session_previous_alert(Some(ids[2])), Some(ids[1]));
+        assert_eq!(session_next_alert(None), None);
 
-            // An index in use is refused with the text that the user sees.
-            assert_eq!(
-                session_attach(sid, WindowId(943), 2),
-                Err(b"index in use: 2".to_vec())
-            );
-        }
+        // An index in use is refused with the text that the user sees.
+        assert_eq!(
+            session_attach(s, WindowId(943), 2),
+            Err(b"index in use: 2".to_vec())
+        );
     }
 
     /// The only window of a session is not detached: the caller destroys the session.
@@ -5787,13 +5606,10 @@ mod tests {
     fn the_only_window_of_a_session_is_not_detached() {
         new_window(944, 0);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlink is made here.
-        unsafe {
-            let wl = link(s, 5, 944);
-            assert!(!session_detach(SessionId((*s).id), (*wl).id));
-            assert_eq!(indexes(s), [5]);
-            assert_eq!(window_references(WindowId(944)), 1);
-        }
+        let wl = link(s, 5, 944);
+        assert!(!session_detach(s, wl));
+        assert_eq!(indexes(s), [5]);
+        assert_eq!(window_references(WindowId(944)), 1);
     }
 
     /// The flags of a window and of all its winlinks go together.
@@ -5801,43 +5617,38 @@ mod tests {
     fn clearing_the_flags_of_a_winlink_clears_the_window_and_all_its_winlinks() {
         new_window(941, 0);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let (a, b) = (link(s, 0, 941), link(s, 1, 941));
-            let w = window_find_by_id(941);
-            (*w).flags |= WINDOW_ALERTFLAGS;
-            (*a).flags |= WINLINK_ALERTFLAGS | winlink_flags::WINLINK_VISITED;
-            (*b).flags |= winlink_flags::WINLINK_BELL;
-            winlink_clear_flags_id((*a).id);
-            assert!(!(*w).flags.intersects(WINDOW_ALERTFLAGS));
-            assert!(!(*a).flags.intersects(WINLINK_ALERTFLAGS));
-            assert!((*a).flags.intersects(winlink_flags::WINLINK_VISITED));
-            assert!((*b).flags.is_empty());
-            assert_eq!(window_winlink_ids(WindowId(941)).count(), 2);
-            assert_eq!(window_winlink_ids(WindowId(999)).count(), 0);
-        }
+        let (a, b) = (link(s, 0, 941), link(s, 1, 941));
+        let w = WindowId(941);
+        let window_flags = || with_state(|st| st.windows.with_any(w, |w| w.flags)).unwrap();
+        with_state(|st| st.windows.with_mut_any(w, |w| w.flags |= WINDOW_ALERTFLAGS));
+        winlink_update_flags(a, |f| {
+            *f |= WINLINK_ALERTFLAGS | winlink_flags::WINLINK_VISITED;
+        });
+        winlink_update_flags(b, |f| *f |= winlink_flags::WINLINK_BELL);
+        winlink_clear_flags_id(a);
+        assert!(!window_flags().intersects(WINDOW_ALERTFLAGS));
+        assert!(!winlink_flags_of(a).intersects(WINLINK_ALERTFLAGS));
+        assert!(winlink_flags_of(a).intersects(winlink_flags::WINLINK_VISITED));
+        assert!(winlink_flags_of(b).is_empty());
+        assert_eq!(window_winlink_ids(WindowId(941)).count(), 2);
+        assert_eq!(window_winlink_ids(WindowId(999)).count(), 0);
     }
 
-    /// The setters write the ID, and the accessors give the pointer of the object.
+    /// The setters write the ID.
     #[test]
     fn the_setters_of_the_links_write_the_ids() {
         new_window(933, 0);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let wl = index_add(&mut (*s).windows, 0).map_or(null_mut(), winlink_ptr);
-            assert!((*wl).session_ptr().is_null() && (*wl).session_id.is_none());
-            winlink_set_session_id((*wl).id, SessionId((*s).id));
-            assert_eq!(
-                ((*wl).session_ptr(), (*wl).session_id),
-                (s, Some(SessionId(0)))
-            );
-            assert!((*s).curw_ptr().is_null() && (*s).curw_id.is_none());
-            session_set_curw_id(SessionId((*s).id), Some((*wl).id));
-            assert_eq!(((*s).curw_ptr(), (*s).curw_id), (wl, Some((*wl).id)));
-            session_set_curw_id(SessionId((*s).id), None);
-            assert!((*s).curw_ptr().is_null() && (*s).curw_id.is_none());
-        }
+        let wl = add_unlinked(s, 0);
+        let session_of = || with_state(|st| st.winlinks.with(wl, |x| x.session_id)).unwrap();
+        assert!(session_of().is_none());
+        winlink_set_session_id(wl, s);
+        assert_eq!(session_of(), Some(SessionId(0)));
+        assert!(session_curw(s).is_none());
+        session_set_curw_id(s, Some(wl));
+        assert_eq!(session_curw(s), Some(wl));
+        session_set_curw_id(s, None);
+        assert!(session_curw(s).is_none());
     }
 
     /// The stack of the last windows has the last pushed winlink first, and a winlink is in it
@@ -5846,20 +5657,15 @@ mod tests {
     fn the_stack_of_last_windows_has_the_newest_first() {
         new_window(932, 0);
         let s = new_session();
-        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
-        unsafe {
-            let (a, b) = (link(s, 0, 932), link(s, 1, 932));
-            let sid = SessionId((*s).id);
-            winlink_stack_push_id(sid, (*a).id);
-            winlink_stack_push_id(sid, (*b).id);
-            assert_eq!(session_lastw_first(s), b);
-            winlink_stack_push_id(sid, (*a).id);
-            assert_eq!((*s).lastw, [(*a).id, (*b).id]);
-            assert_eq!(session_lastw(s).count(), 2);
-            winlink_stack_remove_id(sid, (*a).id);
-            assert_eq!((*s).lastw, [(*b).id]);
-            assert!(!(*a).flags.intersects(winlink_flags::WINLINK_VISITED));
-        }
+        let (a, b) = (link(s, 0, 932), link(s, 1, 932));
+        winlink_stack_push_id(s, a);
+        winlink_stack_push_id(s, b);
+        assert_eq!(session_lastw_ids(s).next(), Some(b));
+        winlink_stack_push_id(s, a);
+        assert_eq!(session_lastw_ids(s).collect::<Vec<_>>(), [a, b]);
+        winlink_stack_remove_id(s, a);
+        assert_eq!(session_lastw_ids(s).collect::<Vec<_>>(), [b]);
+        assert!(!winlink_flags_of(a).intersects(winlink_flags::WINLINK_VISITED));
     }
 
     /// Each new window gets the next ID, and the counter wraps like the C `u_int`.
@@ -6013,7 +5819,7 @@ mod tests {
     /// The queue of resizes of a pane clears whole, or keeps the last resize.
     #[test]
     fn the_resize_queue_clears_whole_or_keeps_the_last_resize() {
-        let (_w, p) = window_with_panes(920, 1);
+        window_with_panes(920, 1);
         let id = PaneId(0);
         let fill = || {
             with_state(|st| {
@@ -6046,23 +5852,20 @@ mod tests {
         assert!(queue().is_empty());
         // A pane that is gone does nothing.
         window_pane_clear_resizes_id(PaneId(99), true);
-        let _ = p;
     }
 
     /// The text of the last search is owned bytes: it ends at a NUL byte, and a pane that never
     /// searched has none.
     #[test]
     fn the_search_text_of_a_pane_is_owned_bytes() {
-        let (_w, _p) = window_with_panes(921, 1);
+        window_with_panes(921, 1);
         with_state(|st| {
             st.panes.with_mut_any(PaneId(0), |wp| {
-                assert!(wp.searchstr_ptr().is_null());
+                assert!(wp.searchstr.is_none());
                 wp.set_searchstr(b"abc\0def");
-                // SAFETY: the pointer is the C string of the field.
-                assert_eq!(unsafe { CStr::from_ptr(wp.searchstr_ptr().cast()) }, c"abc");
+                assert_eq!(wp.searchstr.as_deref(), Some(c"abc"));
                 wp.set_searchstr(b"");
-                // SAFETY: the pointer is the C string of the field (empty, not null).
-                assert_eq!(unsafe { CStr::from_ptr(wp.searchstr_ptr().cast()) }, c"");
+                assert_eq!(wp.searchstr.as_deref(), Some(c""));
             })
         });
     }
@@ -6076,16 +5879,12 @@ mod tests {
         assert_eq!(take_next_session_id(), 1);
         assert_eq!(peek_next_session_id(), 2);
 
-        let s = new_session();
-        // SAFETY: `s` is a session from `new_session`.
-        let id = unsafe { SessionId((*s).id) };
-        // SAFETY: `s` is the session from `new_session`, which nothing frees in this test.
-        assert!(unsafe { (*s).cwd_ptr() }.is_null());
+        let id = new_session();
+        let cwd = || with_state(|st| st.sessions.with_any(id, |s| s.cwd.clone())).flatten();
+        assert!(cwd().is_none());
         session_set_cwd(id, c"/tmp/one");
         session_set_cwd(id, c"/tmp/two");
-        // SAFETY: as above, and the pointer is a C string that the session owns.
-        let cwd = unsafe { CStr::from_ptr((*s).cwd_ptr().cast()) };
-        assert_eq!(cwd.to_bytes(), b"/tmp/two");
+        assert_eq!(cwd().as_deref().map(CStr::to_bytes), Some(&b"/tmp/two"[..]));
     }
 
     /// A group lists its sessions in the order that they joined, a session is in one group, the
@@ -6130,109 +5929,112 @@ mod tests {
 
     /// A window with no panes in the table, and `n` panes (IDs 0 to n-1) in the pane table that
     /// are in no list. Gives the window and the panes.
-    fn window_with_panes(id: u32, n: u32) -> (*mut window, Vec<*mut window_pane>) {
+    fn window_with_panes(id: u32, n: u32) -> WindowId {
         new_window(id, 1);
-        let panes = (0..n)
-            .map(|i| {
-                let b = Box::new(window_pane::new(i, None, None, 0, 0));
-                with_state(|s| s.panes.insert(PaneId(i), b, 1)).as_ptr()
-            })
-            .collect();
-        (window_ptr(WindowId(id)), panes)
+        for i in 0..n {
+            let b = Box::new(window_pane::new(i, None, None, 0, 0));
+            with_state(|s| s.panes.insert(PaneId(i), b, 1));
+        }
+        WindowId(id)
     }
 
-    fn ptrs(it: impl Iterator<Item = NonNull<window_pane>>) -> Vec<*mut window_pane> {
-        it.map(NonNull::as_ptr).collect()
-    }
-
-    fn id_ptrs(it: impl Iterator<Item = PaneId>) -> Vec<*mut window_pane> {
-        it.map(pane_ptr_any).collect()
+    /// The flags of a pane in the table.
+    fn pane_flags(id: PaneId) -> window_pane_flags {
+        with_state(|st| st.panes.with_any(id, |p| p.flags)).expect("the pane is in the table")
     }
 
     #[test]
     fn the_pane_walks_keep_the_list_order_and_read_the_next_pane_first() {
-        let (w, p) = window_with_panes(910, 3);
-        let wid = WindowId(910);
+        let wid = window_with_panes(910, 3);
+        let p = [PaneId(0), PaneId(1), PaneId(2)];
         let last_panes = || {
-            PaneWalk::new(PaneIds {
+            PaneIdWalk(PaneWalk::new(PaneIds {
                 w: wid,
                 list: PaneList::LastPanes,
                 rev: false,
-            })
+            }))
         };
-        // SAFETY: the window and the panes are in the tables.
-        unsafe {
-            let near = |list, wp, forward| {
-                pane_list_neighbour(wid, list, pane_id_of(wp), forward).map_or(null_mut(), item_ptr)
-            };
-            assert!(pane_list_is_empty(wid, PaneList::Panes));
-            assert!(window_pane_first(w).is_null());
-            assert!(pane_list_last(wid, PaneList::Panes).is_none());
-            assert!(pane_list_first(wid, PaneList::LastPanes).is_none());
-            assert!(ptrs(window_panes(w)).is_empty());
+        let near =
+            |list, wp, forward| pane_list_neighbour(wid, list, wp, forward).map(|item| item.id);
+        assert!(pane_list_is_empty(wid, PaneList::Panes));
+        assert!(pane_list_first(wid, PaneList::Panes).is_none());
+        assert!(pane_list_last(wid, PaneList::Panes).is_none());
+        assert!(pane_list_first(wid, PaneList::LastPanes).is_none());
+        assert!(window_pane_ids(wid).next().is_none());
 
-            // List order p0 p1 p2, z order p2 p0 p1, stack of last panes p1 p0.
-            for &wp in &p {
-                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
-            }
-            for wp in [p[2], p[0], p[1]] {
-                window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
-            }
-            window_pane_stack_push_id(window_id_of(w), pane_id_of(p[0]));
-            window_pane_stack_push_id(window_id_of(w), pane_id_of(p[1]));
-
-            assert!(!pane_list_is_empty(wid, PaneList::Panes));
-            assert_eq!(ptrs(window_panes(w)), [p[0], p[1], p[2]]);
-            assert_eq!(id_ptrs(window_pane_ids(wid).rev()), [p[2], p[1], p[0]]);
-            assert_eq!(ptrs(window_z_panes(w)), [p[2], p[0], p[1]]);
-            assert_eq!(id_ptrs(window_z_pane_ids(wid).rev()), [p[1], p[0], p[2]]);
-            assert_eq!(ptrs(last_panes()), [p[1], p[0]]);
-            assert_eq!(window_pane_first(w), p[0]);
-            assert_eq!(
-                pane_list_last(wid, PaneList::Panes).map_or(null_mut(), item_ptr),
-                p[2]
-            );
-            assert_eq!(
-                pane_list_first(wid, PaneList::LastPanes).map_or(null_mut(), item_ptr),
-                p[1]
-            );
-            assert_eq!(near(PaneList::Panes, p[0], true), p[1]);
-            assert!(near(PaneList::Panes, p[2], true).is_null());
-            assert_eq!(near(PaneList::Panes, p[2], false), p[1]);
-            assert!(near(PaneList::Panes, p[0], false).is_null());
-            assert_eq!(near(PaneList::ZIndex, p[2], true), p[0]);
-            assert!(near(PaneList::ZIndex, p[1], true).is_null());
-            assert_eq!(window_pane_z_prev(w, p[1]), p[0]);
-            assert!(window_pane_z_prev(w, p[2]).is_null());
-            assert!((*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
-
-            // A body that removes the current pane still reaches the others.
-            let mut seen = Vec::new();
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                seen.push(wp);
-                window_pane_list_remove(w, PaneList::Panes, wp);
-            }
-            assert_eq!(seen, [p[0], p[1], p[2]]);
-            assert!(pane_list_is_empty(wid, PaneList::Panes));
-
-            // A body that removes the next pane: the walk goes on after the current pane.
-            for &wp in &p {
-                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
-            }
-            let mut seen = Vec::new();
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                seen.push(wp);
-                window_pane_list_remove(w, PaneList::Panes, p[1]);
-            }
-            assert_eq!(seen, [p[0], p[2]]);
-
-            // Take the stack apart as `window_destroy_panes` does.
-            while let Some(item) = pane_list_first(wid, PaneList::LastPanes) {
-                window_pane_stack_remove_id(wid, item.id);
-            }
-            assert!(ptrs(last_panes()).is_empty());
-            assert!(!(*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
+        // List order p0 p1 p2, z order p2 p0 p1, stack of last panes p1 p0.
+        for wp in p {
+            pane_list_insert(wid, PaneList::Panes, PaneListPos::Tail, wp);
         }
+        for wp in [p[2], p[0], p[1]] {
+            pane_list_insert(wid, PaneList::ZIndex, PaneListPos::Tail, wp);
+        }
+        window_pane_stack_push_id(wid, p[0]);
+        window_pane_stack_push_id(wid, p[1]);
+
+        assert!(!pane_list_is_empty(wid, PaneList::Panes));
+        assert_eq!(window_pane_ids(wid).collect::<Vec<_>>(), [p[0], p[1], p[2]]);
+        assert_eq!(
+            window_pane_ids(wid).rev().collect::<Vec<_>>(),
+            [p[2], p[1], p[0]]
+        );
+        assert_eq!(
+            window_z_pane_ids(wid).collect::<Vec<_>>(),
+            [p[2], p[0], p[1]]
+        );
+        assert_eq!(
+            window_z_pane_ids(wid).rev().collect::<Vec<_>>(),
+            [p[1], p[0], p[2]]
+        );
+        assert_eq!(last_panes().collect::<Vec<_>>(), [p[1], p[0]]);
+        assert_eq!(
+            pane_list_first(wid, PaneList::Panes).map(|i| i.id),
+            Some(p[0])
+        );
+        assert_eq!(
+            pane_list_last(wid, PaneList::Panes).map(|i| i.id),
+            Some(p[2])
+        );
+        assert_eq!(
+            pane_list_first(wid, PaneList::LastPanes).map(|i| i.id),
+            Some(p[1])
+        );
+        assert_eq!(near(PaneList::Panes, p[0], true), Some(p[1]));
+        assert!(near(PaneList::Panes, p[2], true).is_none());
+        assert_eq!(near(PaneList::Panes, p[2], false), Some(p[1]));
+        assert!(near(PaneList::Panes, p[0], false).is_none());
+        assert_eq!(near(PaneList::ZIndex, p[2], true), Some(p[0]));
+        assert!(near(PaneList::ZIndex, p[1], true).is_none());
+        assert_eq!(window_pane_z_prev_id(wid, p[1]), Some(p[0]));
+        assert!(window_pane_z_prev_id(wid, p[2]).is_none());
+        assert!(pane_flags(p[0]).intersects(window_pane_flags::PANE_VISITED));
+
+        // A body that removes the current pane still reaches the others.
+        let mut seen = Vec::new();
+        for wp in window_pane_ids(wid) {
+            seen.push(wp);
+            pane_list_remove(wid, PaneList::Panes, wp);
+        }
+        assert_eq!(seen, [p[0], p[1], p[2]]);
+        assert!(pane_list_is_empty(wid, PaneList::Panes));
+
+        // A body that removes the next pane: the walk goes on after the current pane.
+        for wp in p {
+            pane_list_insert(wid, PaneList::Panes, PaneListPos::Tail, wp);
+        }
+        let mut seen = Vec::new();
+        for wp in window_pane_ids(wid) {
+            seen.push(wp);
+            pane_list_remove(wid, PaneList::Panes, p[1]);
+        }
+        assert_eq!(seen, [p[0], p[2]]);
+
+        // Take the stack apart as `window_destroy_panes` does.
+        while let Some(item) = pane_list_first(wid, PaneList::LastPanes) {
+            window_pane_stack_remove_id(wid, item.id);
+        }
+        assert!(last_panes().next().is_none());
+        assert!(!pane_flags(p[0]).intersects(window_pane_flags::PANE_VISITED));
         assert_eq!(
             pane_list_first(wid, PaneList::Panes).map(|i| i.id),
             Some(PaneId(0))
@@ -6241,8 +6043,7 @@ mod tests {
 
     #[test]
     fn the_insert_positions_and_the_replace_keep_the_tailq_results() {
-        let (w, _) = window_with_panes(911, 10);
-        let wid = WindowId(911);
+        let wid = window_with_panes(911, 10);
         let list = || {
             with_pane_list(wid, PaneList::Panes, |v| {
                 v.iter().map(|p| p.id.0).collect::<Vec<_>>()
@@ -6283,13 +6084,11 @@ mod tests {
                 next: Some(PaneId(3))
             }
         );
-        assert!(!w.is_null());
     }
 
     #[test]
     fn the_id_walks_and_the_find_forms_give_what_the_pointer_forms_give() {
-        let (_, p) = window_with_panes(912, 3);
-        let wid = WindowId(912);
+        let wid = window_with_panes(912, 3);
         for wp in 0..3 {
             pane_list_insert(wid, PaneList::Panes, PaneListPos::Tail, PaneId(wp));
         }
@@ -6322,12 +6121,11 @@ mod tests {
         assert_eq!(window_find_id(912), Some(wid));
         assert_eq!(window_find_id(913), None);
         assert_eq!(window_pane_screen_ptr_id(PaneId(7)), null_mut());
-        // SAFETY: the pane is in the table.
-        let base = unsafe {
-            let wp = p[1];
-            &raw mut (*wp).base
-        };
-        assert_eq!(window_pane_screen_ptr_id(PaneId(1)), base);
+        let base = with_state(|st| {
+            st.panes
+                .with_any(PaneId(1), |p| (&raw const p.base).cast_mut())
+        });
+        assert_eq!(Some(window_pane_screen_ptr_id(PaneId(1))), base);
 
         // A pane with no event has no data, and its offset does not move.
         let offset = window_pane_offset { used: 0 };
@@ -6359,74 +6157,64 @@ mod tests {
     #[test]
     fn a_long_list_is_walked_in_order_and_a_change_in_the_body_is_seen() {
         let n = WALK_COPY as u32 + 3;
-        let (w, p) = window_with_panes(914, n);
-        // SAFETY: the window and the panes are in the tables.
-        unsafe {
-            for &wp in &p {
-                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
-            }
-            assert_eq!(ptrs(window_panes(w)), p);
-            let back: Vec<_> = p.iter().rev().copied().collect();
-            assert_eq!(id_ptrs(window_pane_ids(WindowId(914)).rev()), back);
-            // The body takes out the next pane: the walk skips it (a long list asks at each step).
-            let mut seen = Vec::new();
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                seen.push(wp);
-                if wp == p[0] {
-                    window_pane_list_remove(w, PaneList::Panes, p[1]);
-                }
-            }
-            assert_eq!(seen.len(), p.len() - 1);
-            assert!(!seen.contains(&p[1]));
-            // A short list does the same after a change: take out the pane after the next one.
-            window_pane_list_insert(
-                w,
-                PaneList::Panes,
-                p[1],
-                PaneListPos::After(pane_id_of(p[0])),
-            );
-            for &wp in &p[5..] {
-                window_pane_list_remove(w, PaneList::Panes, wp);
-            }
-            let mut seen = Vec::new();
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                seen.push(wp);
-                if wp == p[0] {
-                    window_pane_list_remove(w, PaneList::Panes, p[2]);
-                }
-            }
-            assert_eq!(seen, [p[0], p[1], p[3], p[4]]);
-            // A pane added in the body is not in the walk, and a walk that is over stays over.
-            let mut walk = window_panes(w);
-            while walk.next().is_some() {}
-            window_pane_list_insert(w, PaneList::Panes, p[9], PaneListPos::Tail);
-            assert!(walk.next().is_none());
+        let w = window_with_panes(914, n);
+        let p: Vec<PaneId> = (0..n).map(PaneId).collect();
+        for &wp in &p {
+            pane_list_insert(w, PaneList::Panes, PaneListPos::Tail, wp);
         }
+        assert_eq!(window_pane_ids(w).collect::<Vec<_>>(), p);
+        let back: Vec<_> = p.iter().rev().copied().collect();
+        assert_eq!(window_pane_ids(w).rev().collect::<Vec<_>>(), back);
+        // The body takes out the next pane: the walk skips it (a long list asks at each step).
+        let mut seen = Vec::new();
+        for wp in window_pane_ids(w) {
+            seen.push(wp);
+            if wp == p[0] {
+                pane_list_remove(w, PaneList::Panes, p[1]);
+            }
+        }
+        assert_eq!(seen.len(), p.len() - 1);
+        assert!(!seen.contains(&p[1]));
+        // A short list does the same after a change: take out the pane after the next one.
+        pane_list_insert(w, PaneList::Panes, PaneListPos::After(p[0]), p[1]);
+        for &wp in &p[5..] {
+            pane_list_remove(w, PaneList::Panes, wp);
+        }
+        let mut seen = Vec::new();
+        for wp in window_pane_ids(w) {
+            seen.push(wp);
+            if wp == p[0] {
+                pane_list_remove(w, PaneList::Panes, p[2]);
+            }
+        }
+        assert_eq!(seen, [p[0], p[1], p[3], p[4]]);
+        // A pane added in the body is not in the walk, and a walk that is over stays over.
+        let mut walk = window_pane_ids(w);
+        while walk.next().is_some() {}
+        pane_list_insert(w, PaneList::Panes, PaneListPos::Tail, p[9]);
+        assert!(walk.next().is_none());
     }
 
     #[test]
     fn the_pointer_of_a_list_item_is_the_table_pointer_of_its_id() {
-        let (w, p) = window_with_panes(915, 2);
-        // SAFETY: the window and the panes are in the tables.
-        unsafe {
-            window_pane_list_insert(w, PaneList::Panes, p[0], PaneListPos::Tail);
-            window_pane_list_insert(w, PaneList::ZIndex, p[0], PaneListPos::Tail);
-            window_pane_stack_push_id(window_id_of(w), pane_id_of(p[1]));
-            assert_eq!(
-                with_pane_list(WindowId(915), PaneList::Panes, |v| v[0].ptr.as_ptr()),
-                Some(p[0])
-            );
-            #[cfg(debug_assertions)]
-            {
-                graph_check();
-                // The mirror of an item that is not the table pointer.
-                with_state(|st| {
-                    st.windows.with_mut_any(WindowId(915), |w| {
-                        w.panes[0].ptr = NonNull::dangling();
-                    })
-                });
-                assert!(std::panic::catch_unwind(graph_check).is_err());
-            }
+        let w = window_with_panes(915, 2);
+        pane_list_insert(w, PaneList::Panes, PaneListPos::Tail, PaneId(0));
+        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, PaneId(0));
+        window_pane_stack_push_id(w, PaneId(1));
+        assert_eq!(
+            with_pane_list(w, PaneList::Panes, |v| v[0].ptr.as_ptr()),
+            Some(pane_ptr_any(PaneId(0)))
+        );
+        #[cfg(debug_assertions)]
+        {
+            graph_check();
+            // The mirror of an item that is not the table pointer.
+            with_state(|st| {
+                st.windows.with_mut_any(w, |w| {
+                    w.panes[0].ptr = NonNull::dangling();
+                })
+            });
+            assert!(std::panic::catch_unwind(graph_check).is_err());
         }
     }
 
@@ -6488,55 +6276,44 @@ mod tests {
 
     #[test]
     fn the_setters_of_the_pane_links_write_the_ids() {
-        let (w, p) = window_with_panes(916, 2);
-        let (wid, pid) = (WindowId(916), PaneId(1));
-        // SAFETY: the window and the panes are in the tables.
-        unsafe {
-            window_pane_link_window_id(PaneId(0), Some(wid));
-            window_link_active_id(wid, Some(PaneId(0)));
-            window_link_modal_id(wid, Some(pid));
-            assert_eq!((*p[0]).window_id, Some(wid));
-            assert_eq!((*p[0]).window_ptr(), w);
-            assert_eq!(((*w).active_id, (*w).active_ptr()), (Some(PaneId(0)), p[0]));
-            assert_eq!(((*w).modal_id, (*w).modal_ptr()), (Some(pid), p[1]));
-            #[cfg(debug_assertions)]
-            graph_check();
+        let wid = window_with_panes(916, 2);
+        let pid = PaneId(1);
+        window_pane_link_window_id(PaneId(0), Some(wid));
+        window_link_active_id(wid, Some(PaneId(0)));
+        window_link_modal_id(wid, Some(pid));
+        assert_eq!(pane_window_id(PaneId(0)), Some(wid));
+        assert_eq!(window_links(wid), Some((Some(PaneId(0)), Some(pid))));
+        #[cfg(debug_assertions)]
+        graph_check();
 
-            window_link_active_id(wid, None);
-            window_link_modal_id(wid, None);
-            window_pane_link_window_id(PaneId(0), None);
-            assert_eq!(((*w).active_id, (*w).active_ptr()), (None, null_mut()));
-            assert_eq!(((*w).modal_id, (*w).modal_ptr()), (None, null_mut()));
-            assert_eq!(
-                ((*p[0]).window_id, (*p[0]).window_ptr()),
-                (None, null_mut())
-            );
-            #[cfg(debug_assertions)]
-            graph_check();
-        }
+        window_link_active_id(wid, None);
+        window_link_modal_id(wid, None);
+        window_pane_link_window_id(PaneId(0), None);
+        assert_eq!(window_links(wid), Some((None, None)));
+        assert_eq!(pane_window_id(PaneId(0)), None);
+        #[cfg(debug_assertions)]
+        graph_check();
     }
 
     #[test]
     fn the_stack_remove_takes_a_visited_pane_out_of_the_stack_that_holds_it() {
-        let (a, p) = window_with_panes(912, 1);
+        let a = window_with_panes(912, 1);
+        let p = PaneId(0);
         new_window(913, 1);
-        let b = window_ptr(WindowId(913));
-        // SAFETY: the windows and the pane are in the tables.
-        unsafe {
-            // swap-pane between windows leaves a pane in the stack of its old window, and asks
-            // for the remove with the other window.
-            window_pane_stack_push_id(window_id_of(a), pane_id_of(p[0]));
-            window_pane_stack_remove_id(window_id_of(b), pane_id_of(p[0]));
-            assert!(pane_list_first(window_id_of(a), PaneList::LastPanes).is_none());
-            assert!(!(*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
-            // A pane that is not marked is left as it is.
-            window_pane_list_insert(a, PaneList::LastPanes, p[0], PaneListPos::Head);
-            window_pane_stack_remove_id(window_id_of(a), pane_id_of(p[0]));
-            assert_eq!(
-                pane_list_first(window_id_of(a), PaneList::LastPanes).map_or(null_mut(), item_ptr),
-                p[0]
-            );
-        }
+        let b = WindowId(913);
+        // swap-pane between windows leaves a pane in the stack of its old window, and asks
+        // for the remove with the other window.
+        window_pane_stack_push_id(a, p);
+        window_pane_stack_remove_id(b, p);
+        assert!(pane_list_first(a, PaneList::LastPanes).is_none());
+        assert!(!pane_flags(p).intersects(window_pane_flags::PANE_VISITED));
+        // A pane that is not marked is left as it is.
+        pane_list_insert(a, PaneList::LastPanes, PaneListPos::Head, p);
+        window_pane_stack_remove_id(a, p);
+        assert_eq!(
+            pane_list_first(a, PaneList::LastPanes).map(|i| i.id),
+            Some(p)
+        );
     }
 
     thread_local! {
@@ -6682,7 +6459,7 @@ mod tests {
             take_mode_log(),
             ["free (modes in the list: 1)", "resize 80x24"]
         );
-        assert!(with_state(|st| st.modes.find(b)).is_none());
+        assert!(!with_state(|st| st.modes.contains(b)));
         assert_eq!(shown(id), Some(ShownScreen::Mode(a)));
 
         window_pane_reset_mode_id(id);
@@ -6738,7 +6515,7 @@ mod tests {
         assert!(
             modes
                 .iter()
-                .all(|&m| with_state(|st| st.modes.find(m)).is_none())
+                .all(|&m| !with_state(|st| st.modes.contains(m)))
         );
         assert_eq!(shown(id), Some(ShownScreen::Base));
     }
