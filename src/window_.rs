@@ -6687,4 +6687,208 @@ mod tests {
             );
         }
     }
+
+    thread_local! {
+        static MODE_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn mode_log(line: impl Into<String>) {
+        MODE_LOG.with_borrow_mut(|log| log.push(line.into()));
+    }
+
+    fn take_mode_log() -> Vec<String> {
+        MODE_LOG.with_borrow_mut(std::mem::take)
+    }
+
+    /// Change the entry of a mode in a scope of the table of the modes, as the real modes do.
+    fn touch_mode(mode: ModeId) {
+        with_state(|st| st.modes.with_mut_any(mode, |wme| wme.prefix += 1));
+    }
+
+    // The functions of a test mode change the entry of their mode. They panic if the code that
+    // calls them keeps a scope of the table of the modes open: this is the check of the tests
+    // below.
+    fn test_mode_init(
+        mode: ModeId,
+        _item: Option<CmdqItemId>,
+        _fs: Option<cmd_find_state>,
+        _args: Option<&args>,
+    ) -> bool {
+        touch_mode(mode);
+        mode_log("init");
+        true
+    }
+
+    fn test_mode_refuse(
+        _mode: ModeId,
+        _item: Option<CmdqItemId>,
+        _fs: Option<cmd_find_state>,
+        _args: Option<&args>,
+    ) -> bool {
+        mode_log("refuse");
+        false
+    }
+
+    fn test_mode_free(mode: ModeId) {
+        touch_mode(mode);
+        let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane)).unwrap();
+        mode_log(format!(
+            "free (modes in the list: {})",
+            window_pane_mode_ids(pane).len()
+        ));
+    }
+
+    fn test_mode_resize(mode: ModeId, sx: u32, sy: u32) {
+        touch_mode(mode);
+        mode_log(format!("resize {sx}x{sy}"));
+    }
+
+    fn test_mode_with_screen(_mode: ModeId, _f: &mut dyn FnMut(&mut screen)) {}
+
+    const fn test_ops(
+        init: fn(ModeId, Option<CmdqItemId>, Option<cmd_find_state>, Option<&args>) -> bool,
+    ) -> ModeOps {
+        ModeOps {
+            init,
+            free: test_mode_free,
+            resize: test_mode_resize,
+            update: None,
+            style_changed: None,
+            key: None,
+            key_table: None,
+            command: None,
+            formats: None,
+            get_screen: None,
+            with_screen: test_mode_with_screen,
+        }
+    }
+
+    static TEST_MODE_A: window_mode = window_mode {
+        name: "test-a",
+        default_format: None,
+        flags: 0,
+        ops: test_ops(test_mode_init),
+    };
+
+    static TEST_MODE_NO_STACK: window_mode = window_mode {
+        name: "test-no-stack",
+        default_format: None,
+        flags: WINDOW_MODE_NO_STACK,
+        ops: test_ops(test_mode_init),
+    };
+
+    static TEST_MODE_REFUSE: window_mode = window_mode {
+        name: "test-refuse",
+        default_format: None,
+        flags: 0,
+        ops: test_ops(test_mode_refuse),
+    };
+
+    /// A pane with no window, in the table.
+    fn mode_pane() -> PaneId {
+        let b = Box::new(window_pane::new(0, None, None, 80, 24));
+        with_state(|s| s.panes.insert(PaneId(0), b, 1));
+        PaneId(0)
+    }
+
+    fn set_mode(id: PaneId, mode: &'static window_mode) -> i32 {
+        window_pane_set_mode_id(id, None, mode, None, None, None)
+    }
+
+    fn shown(id: PaneId) -> Option<ShownScreen> {
+        with_state(|st| st.panes.with_any(id, |p| p.screen))
+    }
+
+    #[test]
+    fn a_mode_starts_stacks_and_ends_in_the_order_of_the_modes() {
+        let id = mode_pane();
+        assert_eq!(set_mode(id, &TEST_MODE_A), 0);
+        assert_eq!(take_mode_log(), ["init"]);
+        let a = window_pane_mode_first_id(id).unwrap();
+        assert_eq!(shown(id), Some(ShownScreen::Mode(a)));
+
+        // The same mode again is refused and does not start twice.
+        assert_eq!(set_mode(id, &TEST_MODE_A), 1);
+        assert!(take_mode_log().is_empty());
+
+        // A mode that cannot start leaves the list as it was.
+        assert_eq!(set_mode(id, &TEST_MODE_REFUSE), 1);
+        assert_eq!(take_mode_log(), ["refuse"]);
+        assert_eq!(window_pane_mode_ids(id), [a]);
+        assert_eq!(shown(id), Some(ShownScreen::Mode(a)));
+
+        // Another mode stacks on the first one, and it shows.
+        assert_eq!(set_mode(id, &TEST_MODE_NO_STACK), 0);
+        take_mode_log();
+        let b = window_pane_mode_first_id(id).unwrap();
+        assert_eq!(window_pane_mode_ids(id), [b, a]);
+        assert_eq!(shown(id), Some(ShownScreen::Mode(b)));
+
+        // The mode that ends is out of the list when it is freed. The mode below shows, with the
+        // size of the pane.
+        window_pane_reset_mode_id(id);
+        assert_eq!(
+            take_mode_log(),
+            ["free (modes in the list: 1)", "resize 80x24"]
+        );
+        assert!(with_state(|st| st.modes.find(b)).is_none());
+        assert_eq!(shown(id), Some(ShownScreen::Mode(a)));
+
+        window_pane_reset_mode_id(id);
+        assert_eq!(take_mode_log(), ["free (modes in the list: 0)"]);
+        assert_eq!(shown(id), Some(ShownScreen::Base));
+        assert!(window_pane_mode_ids(id).is_empty());
+
+        // A pane with no mode does nothing.
+        window_pane_reset_mode_id(id);
+        assert!(take_mode_log().is_empty());
+    }
+
+    #[test]
+    fn a_mode_that_cannot_start_leaves_no_entry() {
+        let id = mode_pane();
+        assert_eq!(set_mode(id, &TEST_MODE_REFUSE), 1);
+        assert_eq!(take_mode_log(), ["refuse"]);
+        assert!(window_pane_mode_ids(id).is_empty());
+        assert_eq!(shown(id), Some(ShownScreen::Base));
+        // A pane that is gone takes no mode.
+        assert_eq!(set_mode(PaneId(99), &TEST_MODE_A), 1);
+        assert!(take_mode_log().is_empty());
+    }
+
+    #[test]
+    fn a_mode_that_does_not_stack_leaves_before_the_next_one_starts() {
+        let id = mode_pane();
+        assert_eq!(set_mode(id, &TEST_MODE_NO_STACK), 0);
+        assert_eq!(set_mode(id, &TEST_MODE_A), 0);
+        assert_eq!(
+            take_mode_log(),
+            ["init", "free (modes in the list: 0)", "init"]
+        );
+        assert_eq!(window_pane_mode_ids(id).len(), 1);
+    }
+
+    #[test]
+    fn all_the_modes_of_a_pane_end_and_the_pane_shows_its_screen() {
+        let id = mode_pane();
+        set_mode(id, &TEST_MODE_A);
+        set_mode(id, &TEST_MODE_NO_STACK);
+        take_mode_log();
+        let modes = window_pane_mode_ids(id);
+        window_pane_reset_mode_all_id(id);
+        assert_eq!(
+            take_mode_log(),
+            [
+                "free (modes in the list: 1)",
+                "resize 80x24",
+                "free (modes in the list: 0)"
+            ]
+        );
+        assert!(
+            modes
+                .iter()
+                .all(|&m| with_state(|st| st.modes.find(m)).is_none())
+        );
+        assert_eq!(shown(id), Some(ShownScreen::Base));
+    }
 }
