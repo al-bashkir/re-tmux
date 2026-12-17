@@ -199,6 +199,7 @@ impl Default for tty_ctx {
     fn default() -> Self {
         Self {
             target: TtyTarget::None,
+            pane: None,
             flags: tty_ctx_flags::empty(),
             data: tty_ctx_data::None,
             ocx: 0,
@@ -232,6 +233,7 @@ impl tty_ctx {
     #[inline]
     fn reset(&mut self) {
         self.target = TtyTarget::None;
+        self.pane = None;
         self.flags = tty_ctx_flags::empty();
         self.data = tty_ctx_data::None;
         self.ocx = 0;
@@ -274,22 +276,32 @@ extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, arg: *mut
 /// if the client shows the pane (the context is set for it), 0 if it does not (or the pane is
 /// gone), and -1 to stop the walk over the clients. The client has a session.
 ///
-/// The pane is read in one scope of the table of panes, and the table is borrowed again to mark
-/// the pane for a redraw: no pane may be in a scope of its table when this runs.
+/// The pane is read in one scope of the table of panes (or the context has the facts of the
+/// pane, see `PaneFacts`), and the table is borrowed again to mark the pane for a redraw: no pane
+/// may be in a scope of its table when this runs.
 pub fn screen_write_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
     // One scope of the state for the whole walk: this runs for each client of each write.
     with_state(|st| {
-        let Some((window, has_layout, flags, xoff, yoff)) = st.panes.with_any(id, |wp| {
-            (
-                wp.window_id,
-                wp.layout_cell.is_some(),
-                wp.flags,
-                wp.xoff,
-                wp.yoff,
-            )
-        }) else {
-            return 0;
+        // What does not depend on the client is in the context (read once for the write) while the
+        // tables have not changed; else the pane is read now.
+        let generation = (st.panes.generation(), st.windows.generation());
+        let facts = match ttyctx.pane {
+            Some(facts) if facts.generation == generation => facts,
+            _ => {
+                let Some(facts) = st.panes.with_any(id, |wp| PaneFacts::of(wp, generation)) else {
+                    return 0;
+                };
+                facts
+            }
         };
+        let PaneFacts {
+            window,
+            has_layout,
+            flags,
+            xoff,
+            yoff,
+            ..
+        } = facts;
 
         if ttyctx
             .flags
@@ -302,11 +314,15 @@ pub fn screen_write_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> 
             );
         }
 
+        // The session is read once: the current winlink, and the status line (position and size).
+        let session = c.session.and_then(|s| {
+            st.sessions
+                .with_any(s, |s| (s.curw_id, s.statusat, s.statuslines))
+        });
         // The window of the current winlink of the client against the window of the pane, by ID.
-        let shown = c.session.and_then(|s| {
-            let wl = st.sessions.with_any(s, |s| s.curw_id).flatten()?;
+        let shown = session.and_then(|(curw, _, _)| {
             st.winlinks
-                .with(wl, |x| x.window_ref.as_ref().map(Held::id))
+                .with(curw?, |x| x.window_ref.as_ref().map(Held::id))
                 .flatten()
         });
         if shown.is_none() || shown != window {
@@ -346,9 +362,22 @@ pub fn screen_write_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> 
         ttyctx.ryoff = yoff as u32;
         ttyctx.yoff = yoff as u32;
 
-        // The status line is at the top only when it is on: the size is read for that case only.
-        if status_at_line_in(st, c) == 0 {
-            ttyctx.yoff += status_line_size_in(st, c);
+        // The status line is at the top only when it is on (a client with no status or a control
+        // client has none): this is `status_at_line_in` and `status_line_size_in`, with the
+        // values of the session that is read above.
+        if let Some((_, statusat, lines)) = session
+            && !c
+                .flags
+                .intersects(client_flag::STATUSOFF | client_flag::CONTROL)
+        {
+            let at = if statusat == 1 {
+                c.tty.sy as i32 - lines as i32
+            } else {
+                statusat
+            };
+            if at == 0 {
+                ttyctx.yoff += lines;
+            }
         }
 
         1
@@ -931,10 +960,26 @@ impl screen_write_ctx<'_> {
     }
 }
 
+impl PaneFacts {
+    /// Read the facts of the pane `wp`, for the tables that have the generations `generation`.
+    fn of(wp: &window_pane, generation: (u32, u32)) -> Self {
+        Self {
+            generation,
+            window: wp.window_id,
+            has_layout: wp.layout_cell.is_some(),
+            flags: wp.flags,
+            xoff: wp.xoff,
+            yoff: wp.yoff,
+        }
+    }
+}
+
 impl PaneView {
     /// Has the style of the pane changed (the colours are not cached)?
     fn style_changed(&self) -> bool {
-        self.flags.intersects(window_pane_flags::PANE_STYLECHANGED)
+        self.facts
+            .flags
+            .intersects(window_pane_flags::PANE_STYLECHANGED)
     }
 
     /// Must a write to the pane use synchronized updates? Yes for a pane that is not the active
@@ -1010,8 +1055,7 @@ impl screen_write_ctx<'_> {
                 .and_then(|w| st.windows.with_any(w, |w| w.active_id == Some(id)))
                 .unwrap_or(false);
             st.panes.with_any(id, |wp| PaneView {
-                generation,
-                flags: wp.flags,
+                facts: PaneFacts::of(wp, generation),
                 active,
                 shown_base: wp.screen == ShownScreen::Base,
                 colours: tty_cached_colours(wp, active),
@@ -1033,7 +1077,7 @@ impl screen_write_ctx<'_> {
         self.pane?;
         let generation = with_state(|st| (st.panes.generation(), st.windows.generation()));
         if let Some(view) = self.view_memo.borrow().as_ref()
-            && view.generation == generation
+            && view.facts.generation == generation
         {
             return Some(f(view));
         }
@@ -1058,6 +1102,7 @@ impl screen_write_ctx<'_> {
         let Some((needs_sync, active, style_changed, cached)) = self.view_with(|v| {
             // The context is new, so the old value is none: the drop is only for the other case.
             ttyctx.style_ctx.palette = Some(v.palette.clone());
+            ttyctx.pane = Some(v.facts);
             (v.needs_sync(), v.active, v.style_changed(), v.colours)
         }) else {
             return false;
@@ -1170,7 +1215,7 @@ impl screen_write_ctx<'_> {
     /// Does the pane of the context have one of the flags `flags`? False if the context has no
     /// pane.
     fn pane_has_flags(&self, flags: window_pane_flags) -> bool {
-        self.view_with(|v| v.flags.intersects(flags)) == Some(true)
+        self.view_with(|v| v.facts.flags.intersects(flags)) == Some(true)
     }
 
     /// Ask for the scrollbar of the pane to be redrawn (nothing happens if the context has no

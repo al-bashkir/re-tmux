@@ -1243,17 +1243,34 @@ struct WriteGeometry {
     known: u32,
 }
 
+/// What the walk over the clients (`screen_write_set_client`) reads of a pane, and that does not
+/// depend on the client. The walk uses it only while the tables of panes and of windows have the
+/// generation of the read (`generation`), and reads the pane again after a change.
+#[derive(Clone, Copy)]
+struct PaneFacts {
+    /// The generations of the tables of panes and of windows when the facts were read (see
+    /// `Table::generation`): the facts are old if a table has another one now. Every change of a
+    /// pane or a window is in a scope with a mutable reference of its table, so they cannot miss
+    /// one.
+    generation: (u32, u32),
+    /// The window of the pane.
+    window: Option<WindowId>,
+    /// Is the pane in the layout?
+    has_layout: bool,
+    /// The flags of the pane.
+    flags: window_pane_flags,
+    /// The offset of the pane in the window.
+    xoff: i32,
+    yoff: i32,
+}
+
 /// What a write to the terminals reads of the pane of a write context, in one read of the tables
 /// (`screen_write_ctx::pane_view`).
 #[derive(Clone)]
 struct PaneView {
-    /// The generations of the tables of panes and of windows when the view was read (see
-    /// `Table::generation`): the view is old if a table has another one now. Every change of a
-    /// pane or a window is in a scope with a mutable reference of its table, so the view cannot
-    /// miss one.
-    generation: (u32, u32),
-    /// The flags of the pane.
-    flags: window_pane_flags,
+    /// What the walk over the clients reads of the pane (and the generations of the read: the view
+    /// is old if a table has another generation now).
+    facts: PaneFacts,
     /// Is the pane the active pane of its window?
     active: bool,
     /// Does the pane show its base screen (no mode)?
@@ -2343,6 +2360,10 @@ struct tty_src<'a> {
 #[repr(C)]
 struct tty_ctx {
     target: TtyTarget,
+
+    /// What the walk over the clients reads of the pane of the target, when the screen writer has
+    /// it (see `PaneFacts`: it is used only while it is not old, and read again if it is none).
+    pane: Option<PaneFacts>,
 
     flags: tty_ctx_flags,
 
