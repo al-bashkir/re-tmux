@@ -94,28 +94,42 @@ fn cover_at(base: PaneId, at: usize) -> Option<Cover> {
     })
 }
 
+/// The range of a line of a window of the size `(sx, sy)` before the panes in front of the base
+/// pane cut it: the whole width, cut to the window (C wraps when px is beyond it). A line below
+/// the window or a column after it has no visible cells: none. The result is also the result for a
+/// pane that has no pane in front of it, and it makes no Vec.
+pub fn window_visible_whole(
+    (sx, sy): (u32, u32),
+    px: u32,
+    py: u32,
+    width: u32,
+) -> Option<visible_range> {
+    if py >= sy || px >= sx {
+        return None;
+    }
+    Some(visible_range {
+        px,
+        nx: width.min(sx.saturating_sub(px)),
+    })
+}
+
 /// The ranges of a line of a window of the size `(sx, sy)` before the panes in front of the base
 /// pane cut them: the whole width, cut to the window, or the ranges `r` that the caller gives. The
 /// result is also the result for a pane that has no pane in front of it.
 pub fn window_visible_start(
-    (sx, sy): (u32, u32),
+    size: (u32, u32),
     px: u32,
     py: u32,
     width: u32,
     r: Option<&visible_ranges>,
 ) -> visible_ranges {
-    // Cut the width to the window (C wraps when px is beyond it).
-    // A line below the window or a column after it has no visible cells.
-    if py >= sy || px >= sx {
-        return visible_ranges { ranges: Vec::new() };
-    }
-    match r {
-        Some(r) => r.clone(),
-        None => visible_ranges {
-            ranges: vec![visible_range {
-                px,
-                nx: width.min(sx.saturating_sub(px)),
-            }],
+    let whole = window_visible_whole(size, px, py, width);
+    match (r, whole) {
+        // A line below the window or a column after it has no visible cells.
+        (_, None) => visible_ranges { ranges: Vec::new() },
+        (Some(r), Some(_)) => r.clone(),
+        (None, Some(range)) => visible_ranges {
+            ranges: vec![range],
         },
     }
 }

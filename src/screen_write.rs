@@ -467,7 +467,7 @@ impl screen_write_ctx<'_> {
         // The selected cell is written to it before it is read.
         let mut ngc = GRID_DEFAULT_CELL;
 
-        for (cx, nx) in self.visible_ranges(0, yy, sx) {
+        for &(cx, nx) in self.visible_ranges(0, yy, sx).iter() {
             if cx >= sx {
                 continue;
             }
@@ -989,6 +989,24 @@ impl PaneView {
     }
 }
 
+/// The result of `visible_ranges`: (first column in the pane, width) pairs. One range (the common
+/// case) is kept in place, so that a write makes no Vec for it.
+enum VisibleParts {
+    One((u32, u32)),
+    Many(Vec<(u32, u32)>),
+}
+
+impl std::ops::Deref for VisibleParts {
+    type Target = [(u32, u32)];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::One(part) => std::slice::from_ref(part),
+            Self::Many(parts) => parts,
+        }
+    }
+}
+
 /// What the writes ask of the pane, the collected cells and the terminals of a context. The pane
 /// is found in the table by its ID. A scope of the table never holds a call of another part of the
 /// server: the values go out of the scope first.
@@ -1296,13 +1314,13 @@ impl screen_write_ctx<'_> {
     /// of the context pane from column `cx`: (first column in the pane, width) pairs, never empty.
     /// C computes this with window positions in the callers; the sums are done here in 64 bits so
     /// a pane partly outside the window cannot overflow.
-    fn visible_ranges(&self, cx: u32, yy: u32, nx: u32) -> Vec<(u32, u32)> {
+    fn visible_ranges(&self, cx: u32, yy: u32, nx: u32) -> VisibleParts {
         let Some(id) = self.pane else {
-            return vec![(cx, nx)];
+            return VisibleParts::One((cx, nx));
         };
         // A pane that is gone shows nothing.
         let Some(g) = self.geometry() else {
-            return Vec::new();
+            return VisibleParts::Many(Vec::new());
         };
 
         // Cells left of the window, above it or below it cannot be seen.
@@ -1313,29 +1331,33 @@ impl screen_write_ctx<'_> {
         );
         let start = wx.max(0);
         if wy >= g.wsy as i64 {
-            return Vec::new();
+            return VisibleParts::Many(Vec::new());
         }
         let (Ok(px), Ok(py), Ok(width)) = (
             u32::try_from(start),
             u32::try_from(wy),
             u32::try_from(wx + nx as i64 - start),
         ) else {
-            return Vec::new();
+            return VisibleParts::Many(Vec::new());
         };
 
-        // This runs for each line of output of a pane, so the common case has no lookup: a pane
-        // that is the top pane of its window has no pane in front of it.
-        let ranges = if g.top != 0 {
-            window_visible_start((g.wsx, g.wsy), px, py, width, None)
-        } else {
+        // This runs for each line of output of a pane, so the common case has no lookup and no
+        // Vec: a pane that is the top pane of its window has no pane in front of it.
+        if g.top != 0 {
+            return match window_visible_whole((g.wsx, g.wsy), px, py, width) {
+                Some(ri) if ri.nx != 0 => VisibleParts::One(((ri.px as i64 - xoff) as u32, ri.nx)),
+                _ => VisibleParts::Many(Vec::new()),
+            };
+        }
+        // The Vec of the ranges is reused for the result (same size of item).
+        VisibleParts::Many(
             window_visible_ranges_id(id, px, py, width, None)
-        };
-        ranges
-            .ranges
-            .iter()
-            .filter(|ri| ri.nx != 0)
-            .map(|ri| ((ri.px as i64 - xoff) as u32, ri.nx))
-            .collect()
+                .ranges
+                .into_iter()
+                .filter(|ri| ri.nx != 0)
+                .map(|ri| ((ri.px as i64 - xoff) as u32, ri.nx))
+                .collect(),
+        )
     }
 
     /// Does the option `scroll-on-clear` of the pane say that a clear goes to the history? False
@@ -3056,7 +3078,7 @@ impl screen_write_ctx<'_> {
             } // fatalx("collect list not in order: %u <= %u", ci.x, last);
 
             let (c_start, c_end) = (ci.x, ci.x + ci.used);
-            for &(rx, rn) in &ranges {
+            for &(rx, rn) in ranges.iter() {
                 let (w_start, w_end) = (c_start.max(rx), c_end.min(rx + rn));
                 if w_end <= w_start {
                     continue;
@@ -3179,7 +3201,7 @@ impl screen_write_ctx<'_> {
     /// column `cx`. The clears are collected, so they are written at the next flush.
     fn clear_visible(&mut self, cx: u32, y: u32, nx: u32, bg: u32) {
         self.set_cursor(-1, y as i32);
-        for (px, n) in self.visible_ranges(cx, y, nx) {
+        for &(px, n) in self.visible_ranges(cx, y, nx).iter() {
             self.collect_insert_clear(px, n, bg);
         }
     }
@@ -3551,7 +3573,7 @@ impl screen_write_ctx<'_> {
         // Otherwise this is a wide character or tab partly obscured. Write spaces in the visible
         // regions.
         utf8_set(&mut tmp_gc.data, b' ');
-        for (cx, nx) in ranges {
+        for &(cx, nx) in ranges.iter() {
             for n in 0..nx {
                 ttyctx.ocx = cx + n;
                 self.tty_send_cell(tty_cmd_cell, &mut ttyctx, &tmp_gc);
@@ -3983,6 +4005,31 @@ mod tests {
         };
         let ctx = screen_write_start_screen(&mut s, WriteTarget::None);
         assert!(ctx.view_with(|_| ()).is_none() && !ctx.has_pane());
+    }
+
+    #[test]
+    fn the_visible_ranges_of_a_pane_are_the_same_for_the_top_pane_and_for_one_in_the_list() {
+        let id = table_pane(6, true);
+        let ctx = screen_write_start_base_id(id).expect("the pane is in the table");
+        let parts = |cx, yy, nx| ctx.visible_ranges(cx, yy, nx).to_vec();
+        // The pane (at 3, 1) is not the top pane of its window: nothing is in front of it.
+        assert_eq!(parts(0, 0, 4), [(0, 4)]);
+        // A line below the window and a range past its right edge (x 3 + 9 = 12 of 10).
+        assert_eq!(parts(0, 4, 4), []);
+        assert_eq!(parts(0, 0, 9), [(0, 7)]);
+        assert_eq!(parts(7, 0, 1), []);
+
+        // The same pane as the top pane (the first of the list in z order).
+        with_state(|st| {
+            st.windows.with_mut_any(WindowId(6), |w| {
+                w.z_index.push(PaneItem { id });
+            })
+        });
+        ctx.geometry.set(WriteGeometry::default());
+        assert_eq!(parts(0, 0, 4), [(0, 4)]);
+        assert_eq!(parts(0, 4, 4), []);
+        assert_eq!(parts(0, 0, 9), [(0, 7)]);
+        assert_eq!(parts(7, 0, 1), []);
     }
 
     #[test]
