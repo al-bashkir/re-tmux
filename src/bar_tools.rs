@@ -319,14 +319,31 @@ fn counted_state(branch: &[u8], dirty: bool, counts: &[u32], letters: &[char]) -
     }
 }
 
+/// The shell code before the hg word that ends the run (the word shows no repository) unless hg
+/// is 5.3 or later, the first release that knows `HGRCSKIPREPO`. `hg version` runs in `/`, out of
+/// any repository (hg reads the config of the repository of its directory for any command), and
+/// `HGPLAIN` keeps its text in English. A text that is not a version ends the run too.
+const HG_SKIPS_REPO_HGRC: &str = concat!(
+    "v=$(HGPLAIN=1 hg --cwd / version -q) || exit 1; v=${v##*version }; m=${v%%.*};",
+    " n=${v#*.}; n=${n%%[!0-9]*}; { [ \"$m\" -gt 5 ] || { [ \"$m\" -eq 5 ] && [ \"$n\" -ge 3 ]; }; }",
+    " 2>/dev/null || exit 1; ",
+);
+
 /// The command of the hg word for the directory (`--cwd`, not `-R`: hg finds the root from a
 /// subdirectory). `status` shows added, deleted, modified and removed files, and unknown ones
 /// unless `no_untracked`. `HGRCSKIPREPO` keeps hg from reading the `.hg/hgrc` of the repository:
 /// its hooks, aliases and extensions would run code in a directory that can come from another
-/// person.
+/// person. An hg before 5.3 does not know it, so the run ends first (`HG_SKIPS_REPO_HGRC`).
 pub fn hg_command(dir: &[u8], no_untracked: bool) -> Vec<u8> {
     let hg = [&b"HGRCSKIPREPO=1 hg --cwd "[..], &sh_quote(dir)].concat();
-    let mut command = [&hg[..], b" branch && ", &hg[..], b" status -admr"].concat();
+    let mut command = [
+        HG_SKIPS_REPO_HGRC.as_bytes(),
+        &hg,
+        b" branch && ",
+        &hg,
+        b" status -admr",
+    ]
+    .concat();
     if !no_untracked {
         command.push(b'u');
     }
@@ -1575,16 +1592,16 @@ mod tests {
     fn hg_command_quotes_the_dir() {
         assert_eq!(
             hg_command(b"/r", false),
-            b"HGRCSKIPREPO=1 hg --cwd '/r' branch && HGRCSKIPREPO=1 hg --cwd '/r' status -admru"
-                .to_vec()
+            [
+                HG_SKIPS_REPO_HGRC.as_bytes(),
+                b"HGRCSKIPREPO=1 hg --cwd '/r' branch && HGRCSKIPREPO=1 hg --cwd '/r' status -admru"
+            ]
+            .concat()
         );
-        assert_eq!(
-            hg_command(b"/r", true),
-            b"HGRCSKIPREPO=1 hg --cwd '/r' branch && HGRCSKIPREPO=1 hg --cwd '/r' status -admr"
-                .to_vec()
-        );
+        assert!(hg_command(b"/r", true).ends_with(b" status -admr"));
         assert!(
-            hg_command(b"/it's", false).starts_with(b"HGRCSKIPREPO=1 hg --cwd '/it'\\''s' branch")
+            hg_command(b"/it's", false)[HG_SKIPS_REPO_HGRC.len()..]
+                .starts_with(b"HGRCSKIPREPO=1 hg --cwd '/it'\\''s' branch")
         );
     }
 

@@ -9,7 +9,8 @@
 # object runs no ssh command; the word then shows the no repository message). A filter of the
 # global config of the user still runs. A filter name with a = (git cannot take it in -c) also
 # gives the no repository message. hg does not read the .hg/hgrc of the repository (hooks,
-# aliases). In each case the word still shows the repository.
+# aliases); an hg before 5.3, which would read it, does not run (no repository message). In each
+# other case the word still shows the repository.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -178,6 +179,24 @@ if command -v hg >/dev/null 2>&1; then
 else
 	echo "hg is not installed: the part of hg is skipped"
 fi
+
+# An hg before 5.3 does not know HGRCSKIPREPO and would read .hg/hgrc: the word runs nothing in
+# the repository and shows the no repository message. The fake hg (first on the PATH of the
+# server) gives its version and touches the marker for any other command.
+mkdir "$D/fake" || exit 1
+cat >"$D/fake/hg" <<EOF
+#!/bin/sh
+[ "\$*" = "--cwd / version -q" ] && { echo "Mercurial Distributed SCM (version 5.2.2)"; exit 0; }
+touch '$M'
+echo default
+EOF
+chmod +x "$D/fake/hg" || exit 1
+$TMUX set-environment -g PATH "$D/fake:$PATH" || fail "set-environment failed"
+$TMUX new-window -c "$D/plain" cat || fail "new-window failed"
+$TMUX set -g @bar hg || fail "set failed"
+$TMUX set -g @bar-hg-no-repo-message old || fail "set failed"
+wait_row "an hg before 5.3 does not show the no repository message" " old"
+no_marker "an hg before 5.3 ran in the repository"
 
 cleanup
 exit 0

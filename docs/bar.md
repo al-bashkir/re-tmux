@@ -583,7 +583,10 @@ The options:
 runs `hg --cwd <dir> branch` and `hg --cwd <dir> status -admru`, both with
 `HGRCSKIPREPO=1`: hg does not read the `.hg/hgrc` of the repository, so its
 hooks, aliases and extensions do not run. A repository that needs an extension
-that only its own `.hg/hgrc` turns on shows `@bar-hg-no-repo-message`. With
+that only its own `.hg/hgrc` turns on shows `@bar-hg-no-repo-message`. hg before
+5.3 does not know `HGRCSKIPREPO`, so the job first runs `hg --cwd / version -q`
+(out of any repository) and, for an older hg, runs nothing more: the word shows
+`@bar-hg-no-repo-message`. With
 `--cwd` the word also works in a subdirectory of the repository. The branch is
 the first line, and each other line is a change.
 
