@@ -516,10 +516,30 @@ What the words show when the tool is not installed or fails:
 changes, and the branch, in this order. A part that is empty is left out.
 
 The job runs `git -c core.fsmonitor=false -C <dir> rev-parse --show-toplevel`
-and then `git -c core.fsmonitor=false -C <dir> --no-optional-locks status
---porcelain --branch`. The setting `core.fsmonitor=false` stops a repository
-from starting a file monitor, and `--no-optional-locks` stops git from writing
-to the repository.
+and then `git -c core.fsmonitor=false -C <dir> -c protocol.allow=never
+<filters> --no-optional-locks status --porcelain --branch
+--ignore-submodules=dirty`. A directory can come from an archive or from
+another person, so the files of the repository run no code:
+
+- `core.fsmonitor=false` stops the repository from starting a file monitor.
+- `<filters>` is a `-c filter.<name>.clean=` (an empty command), and the same
+  for `process` and `required`, for each filter that the repository defines: in
+  `.git/config`, in a file that it includes, or in its worktree config. The job
+  finds them with `git config --show-scope`, which runs nothing. The filters of
+  your global and system config still run (git-lfs puts its filter there). A
+  file that needs a filter of the repository can show as modified.
+- `--ignore-submodules=dirty` compares only the commit of a submodule, because
+  the config of a submodule can have filters too. A change inside a submodule
+  that is not committed there is not counted.
+- `protocol.allow=never` stops all fetches: a partial clone that misses an
+  object needs it to find a rename, and would fetch it with the ssh command of
+  the repository. The word then shows `@bar-git-no-repo-message`.
+- `--no-optional-locks` stops git from writing to the repository, so no hook
+  runs.
+
+The word also shows `@bar-git-no-repo-message` when a filter name of the
+repository has a `=` (`-c` cannot carry it) and when git is older than 2.26
+(it does not know `--show-scope`).
 
 - The counts are in the order `A` (added), `M` (modified, renamed or copied),
   `U` (unmerged) and `D` (deleted). A count shows only when it is above 0. The
@@ -560,9 +580,12 @@ The options:
 ### hg
 
 `hg` shows a Mercurial repository like `git` does: `! 1A 1M default`. The job
-runs `hg --cwd <dir> branch` and `hg --cwd <dir> status -admru`. With `--cwd`
-the word also works in a subdirectory of the repository. The branch is the first
-line, and each other line is a change.
+runs `hg --cwd <dir> branch` and `hg --cwd <dir> status -admru`, both with
+`HGRCSKIPREPO=1`: hg does not read the `.hg/hgrc` of the repository, so its
+hooks, aliases and extensions do not run. A repository that needs an extension
+that only its own `.hg/hgrc` turns on shows `@bar-hg-no-repo-message`. With
+`--cwd` the word also works in a subdirectory of the repository. The branch is
+the first line, and each other line is a change.
 
 - The counts are in the order `A` (added), `M` (modified), `D` (a file that is
   missing, `!` in the output of hg), `R` (removed) and `?` (not tracked, shown as
@@ -1120,10 +1143,10 @@ run only when the bar redraws (see "Tool segments").
   entry is removed (see "Clean up"), retmux sends SIGTERM to the shell of the
   job only. A tool that the shell started can stay in the system.
 - `git`, `hg`, `fossil` and `terraform` run their tool in each pane directory,
-  at each interval. The files of a repository (the config of git with its
-  filters, the extensions and hooks of hg) can run code there, as the prompts of
-  shells do that call these tools. `git` runs with `core.fsmonitor=false` and
-  `--no-optional-locks`, but a repository still has its own config.
+  at each interval. `git` and `hg` keep the files of a repository from running
+  code (see `git` and `hg`); your global config of git and hg still applies.
+  `terraform` only reads a file. `fossil` runs as it is: its settings were not
+  checked for commands that `fossil changes` runs.
 - The words `network`, `network-ping`, `network-public-ip` and `weather` use the
   network, and only when they are in `@bar`. `network` and `network-ping` send a
   ping to the hosts that you name. `network-public-ip` asks ifconfig.me, and

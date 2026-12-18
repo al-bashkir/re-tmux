@@ -161,16 +161,42 @@ pub fn vcs_text(state: Option<&VcsState>, o: &VcsOptions) -> Vec<u8> {
         .join(&b' ')
 }
 
+/// The shell code after `git ... ` that puts in `"$@"` a `-c NAME=` (an empty command) for each
+/// filter command that the repository defines: in its config, a file that it includes or its
+/// worktree config, not in the global or system config (git-lfs is there). `git config` runs
+/// nothing. A name that `-c` cannot carry (a `=` in it), or a git that does not know
+/// `--show-scope` (before 2.26), ends the run: the word then shows no repository.
+const EMPTY_REPOSITORY_FILTERS: &str = concat!(
+    " config --show-scope --name-only --get-regexp '^filter\\..*\\.(clean|process|required)$')",
+    " || [ $? = 1 ] || exit 1; set --; IFS='\n'; set -f; for l in $k; do case ${l%%\t*} in",
+    " global|system) ;; *) case ${l#*\t} in *=*) exit 1 ;; esac;",
+    " set -- \"$@\" -c \"${l#*\t}=\" ;; esac; done; unset IFS; set +f; ",
+);
+
 /// The command of the git word for the directory. A failure of `rev-parse` (not a repository) ends
-/// it. `core.fsmonitor` is off so that a repository cannot start a daemon.
+/// it. The directory can come from an archive or from another person, so the files of the
+/// repository run no code there: `core.fsmonitor` is off (no daemon); the filters of the
+/// repository are empty (`EMPTY_REPOSITORY_FILTERS`); a submodule is not looked into, only its
+/// commit is compared (its own config can have filters); no transport is allowed (a partial clone
+/// fetches no missing object with the ssh command of the repository); `--no-optional-locks`
+/// writes no index, so no hook runs.
 pub fn git_command(dir: &[u8], no_untracked: bool) -> Vec<u8> {
     let dir = sh_quote(dir);
     let git = [&b"git -c core.fsmonitor=false -C "[..], &dir].concat();
-    let mut command = [&git[..], b" rev-parse --show-toplevel && ", &git[..]].concat();
-    command.extend_from_slice(b" --no-optional-locks status --porcelain --branch");
+    let mut command = [
+        &git[..],
+        b" rev-parse --show-toplevel && { k=$(",
+        &git,
+        EMPTY_REPOSITORY_FILTERS.as_bytes(),
+        &git,
+        b" -c protocol.allow=never \"$@\" --no-optional-locks status --porcelain --branch",
+        b" --ignore-submodules=dirty",
+    ]
+    .concat();
     if no_untracked {
         command.extend_from_slice(b" -uno");
     }
+    command.extend_from_slice(b"; }");
     command
 }
 
@@ -295,9 +321,11 @@ fn counted_state(branch: &[u8], dirty: bool, counts: &[u32], letters: &[char]) -
 
 /// The command of the hg word for the directory (`--cwd`, not `-R`: hg finds the root from a
 /// subdirectory). `status` shows added, deleted, modified and removed files, and unknown ones
-/// unless `no_untracked`.
+/// unless `no_untracked`. `HGRCSKIPREPO` keeps hg from reading the `.hg/hgrc` of the repository:
+/// its hooks, aliases and extensions would run code in a directory that can come from another
+/// person.
 pub fn hg_command(dir: &[u8], no_untracked: bool) -> Vec<u8> {
-    let hg = [&b"hg --cwd "[..], &sh_quote(dir)].concat();
+    let hg = [&b"HGRCSKIPREPO=1 hg --cwd "[..], &sh_quote(dir)].concat();
     let mut command = [&hg[..], b" branch && ", &hg[..], b" status -admr"].concat();
     if !no_untracked {
         command.push(b'u');
@@ -1425,11 +1453,20 @@ mod tests {
 
     #[test]
     fn git_command_quotes_the_dir() {
+        let command = git_command(b"/tmp/a b", false);
+        // rev-parse, config and status: each gets the directory as one word.
         assert_eq!(
-            git_command(b"/tmp/a b", false),
-            b"git -c core.fsmonitor=false -C '/tmp/a b' rev-parse --show-toplevel && git -c core.fsmonitor=false -C '/tmp/a b' --no-optional-locks status --porcelain --branch".to_vec()
+            command
+                .windows(14)
+                .filter(|w| w == b"-C '/tmp/a b' ")
+                .count(),
+            3
         );
-        assert!(git_command(b"/r", true).ends_with(b" status --porcelain --branch -uno"));
+        assert!(command.starts_with(
+            b"git -c core.fsmonitor=false -C '/tmp/a b' rev-parse --show-toplevel && "
+        ));
+        assert!(command.ends_with(b" --branch --ignore-submodules=dirty; }"));
+        assert!(git_command(b"/r", true).ends_with(b" --ignore-submodules=dirty -uno; }"));
         // A quote in the directory stays inside the word.
         assert!(
             git_command(b"/it's", false)
@@ -1538,13 +1575,17 @@ mod tests {
     fn hg_command_quotes_the_dir() {
         assert_eq!(
             hg_command(b"/r", false),
-            b"hg --cwd '/r' branch && hg --cwd '/r' status -admru".to_vec()
+            b"HGRCSKIPREPO=1 hg --cwd '/r' branch && HGRCSKIPREPO=1 hg --cwd '/r' status -admru"
+                .to_vec()
         );
         assert_eq!(
             hg_command(b"/r", true),
-            b"hg --cwd '/r' branch && hg --cwd '/r' status -admr".to_vec()
+            b"HGRCSKIPREPO=1 hg --cwd '/r' branch && HGRCSKIPREPO=1 hg --cwd '/r' status -admr"
+                .to_vec()
         );
-        assert!(hg_command(b"/it's", false).starts_with(b"hg --cwd '/it'\\''s' branch"));
+        assert!(
+            hg_command(b"/it's", false).starts_with(b"HGRCSKIPREPO=1 hg --cwd '/it'\\''s' branch")
+        );
     }
 
     #[test]
