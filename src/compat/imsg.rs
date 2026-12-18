@@ -368,6 +368,27 @@ mod tests {
         stream.read_exact(&mut bytes).unwrap();
         bytes
     }
+    /// Write the queue of `end` and read `n` bytes from `stream` in turns (both do not block): a
+    /// socket holds only some KB (about 8 KB on macOS), so one write of all would wait.
+    fn write_and_read(end: &mut End, stream: &mut UnixStream, n: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut buf = [0; 4096];
+        while bytes.len() < n {
+            match end.write_once() {
+                Ok(_) | Err(libc::EAGAIN) => {}
+                Err(e) => panic!("write: errno {e}"),
+            }
+            match stream.read(&mut buf) {
+                Ok(got) => {
+                    assert!(got > 0);
+                    bytes.extend_from_slice(&buf[..got]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        bytes
+    }
 
     /// A pipe: the fd of the read end and the fd of the write end.
     fn pipe_fds() -> (OwnedFd, OwnedFd) {
@@ -513,18 +534,24 @@ mod tests {
 
     #[test]
     fn a_write_sends_at_most_1024_messages() {
-        let (mut a, mut b) = end_and_stream();
+        let (a, mut b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        let mut a = End::new(a.into());
         for i in 0..1100 {
             a.compose(i, 0, 1, &[], None).unwrap();
         }
         assert_eq!(a.queued(), 1100);
         assert_eq!(a.write_once(), Ok(true));
-        assert_eq!(a.queued(), 76);
-        assert_eq!(read_exactly(&mut b, 1024 * 16).len(), 1024 * 16);
-        assert!(a.flush());
+        // The 17600 bytes fit in a socket of Linux, so the limit of 1024 is what ends the write
+        // there; a socket of macOS takes about 8 KB, fewer messages.
+        assert!((1..=1024).contains(&(1100 - a.queued())));
+        let bytes = write_and_read(&mut a, &mut b, 1100 * 16);
         assert_eq!(a.queued(), 0);
-        let rest = read_exactly(&mut b, 76 * 16);
-        assert_eq!(&rest[..16], &header(1024, 16, 0, 1)[..]);
+        // The messages of the second write follow those of the first, in order.
+        for (i, message) in bytes.chunks(16).enumerate() {
+            assert_eq!(message, &header(i as u32, 16, 0, 1)[..]);
+        }
     }
 
     #[test]
@@ -638,7 +665,10 @@ mod tests {
 
     #[test]
     fn a_message_of_the_largest_size_works_and_a_larger_one_is_refused() {
-        let (mut a, mut b) = two_ends();
+        let (a, b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        let (mut a, mut b) = (End::new(a.into()), End::new(b.into()));
         let data = vec![5u8; MAX_IMSGSIZE - IMSG_HEADER_SIZE];
         a.compose(1, 0, 1, &data, None).unwrap();
         assert_eq!(
@@ -646,9 +676,22 @@ mod tests {
             Err(libc::ERANGE)
         );
         assert_eq!(a.queued(), 1);
-        assert!(a.flush());
-        assert_eq!(b.read(), Ok(MAX_IMSGSIZE));
-        let m = b.get().unwrap().unwrap();
+        // The message goes over in parts, as the socket takes them (about 8 KB on macOS).
+        let m = loop {
+            match a.write_once() {
+                Ok(_) | Err(libc::EAGAIN) => {}
+                Err(e) => panic!("write: errno {e}"),
+            }
+            match b.read() {
+                Ok(n) => assert!(n > 0),
+                Err(libc::EAGAIN) => {}
+                Err(e) => panic!("read: errno {e}"),
+            }
+            if let Some(m) = b.get().unwrap() {
+                break m;
+            }
+        };
+        assert_eq!(a.queued(), 0);
         assert_eq!(m.len as usize, MAX_IMSGSIZE);
         assert!(m.data == data);
     }
@@ -741,6 +784,9 @@ mod tests {
     /// and take out all the messages after it. It stops at the first error of `get`.
     fn feed(stream: &[u8], pieces: &[usize]) -> Outcome {
         let (a, mut peer) = UnixStream::pair().unwrap();
+        // A piece goes over in parts, as the socket takes them (about 8 KB on macOS): a write of
+        // the whole piece would wait for this reader.
+        peer.set_nonblocking(true).unwrap();
         let mut end = End::new(a.into());
         let mut out = Outcome {
             msgs: Vec::new(),
@@ -750,13 +796,21 @@ mod tests {
         let mut at = 0;
         while at < stream.len() && out.err.is_none() {
             let n = sizes.next().unwrap_or(1).clamp(1, stream.len() - at);
-            peer.write_all(&stream[at..at + n]).unwrap();
+            let piece = &stream[at..at + n];
             at += n;
-            let mut read = 0;
+            let (mut sent, mut read) = (0, 0);
             while read < n {
-                let got = end.read().unwrap();
-                assert!(got > 0);
-                read += got;
+                match peer.write(&piece[sent..]) {
+                    Ok(k) => sent += k,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("write: {e}"),
+                }
+                // Only bytes that were sent are read: the end blocks.
+                if read < sent {
+                    let got = end.read().unwrap();
+                    assert!(got > 0);
+                    read += got;
+                }
             }
             loop {
                 match end.get() {
