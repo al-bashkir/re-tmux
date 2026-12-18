@@ -885,7 +885,12 @@ mod tests {
         assert_eq!(lookup(b"0xe9"), lookup("\u{e9}".as_bytes()));
         assert_eq!(lookup(b"0x1f600"), lookup("\u{1f600}".as_bytes()));
         assert!(KEYC_IS_UNICODE(lookup(b"0x1f600")));
-        assert!(KEYC_IS_UNICODE(lookup(b"0x110000")));
+        // wctomb of glibc writes a value above U+10FFFF; the C library of macOS refuses it.
+        if cfg!(target_env = "gnu") {
+            assert!(KEYC_IS_UNICODE(lookup(b"0x110000")));
+        } else {
+            assert_eq!(lookup(b"0x110000"), KEYC_UNKNOWN);
+        }
         for s in [
             &b"0x"[..],
             b"0xzz",
