@@ -2115,8 +2115,17 @@ mod tests {
 
     #[test]
     fn strsignal_gives_the_text_of_the_signal() {
-        assert_eq!(strsignal(libc::SIGTERM), b"Terminated");
-        assert_eq!(strsignal(libc::SIGCONT), b"Continued");
+        // glibc gives the name; the C library of macOS adds the number ("Terminated: 15").
+        let check = |sig, name: &str| {
+            let want = if cfg!(target_os = "macos") {
+                format!("{name}: {sig}")
+            } else {
+                name.to_string()
+            };
+            assert_eq!(strsignal(sig), want.as_bytes());
+        };
+        check(libc::SIGTERM, "Terminated");
+        check(libc::SIGCONT, "Continued");
     }
 
     #[test]
