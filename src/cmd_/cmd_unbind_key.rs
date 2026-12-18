@@ -12,6 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_UNBIND_KEY_ENTRY: cmd_entry = cmd_entry {
@@ -22,74 +24,66 @@ pub static CMD_UNBIND_KEY_ENTRY: cmd_entry = cmd_entry {
     usage: "[-anq] [-T key-table] key",
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_unbind_key_exec,
+    exec: CmdExec::Safe(cmd_unbind_key_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_unbind_key_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let mut tablename: *const u8;
-        let keystr = args_string(args, 0);
-        let quiet = args_has(args, 'q');
+fn cmd_unbind_key_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let keystr = args.string(0).map(CStr::to_bytes);
+    let quiet = args.has(b'q');
+    let tflag = args.flag_values(b'T').last().and_then(args_value::as_bytes);
 
-        if args_has(args, 'a') {
-            if !keystr.is_null() {
-                if !quiet {
-                    cmdq_error!(item, "key given with -a");
-                }
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-
-            tablename = args_get(args, b'T');
-            if tablename.is_null() {
-                if args_has(args, 'n') {
-                    tablename = c!("root");
-                } else {
-                    tablename = c!("prefix");
-                }
-            }
-            if key_bindings_get_table(tablename, false).is_null() {
-                if !quiet {
-                    cmdq_error!(item, "table {} doesn't exist", _s(tablename));
-                }
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-
-            key_bindings_remove_table(tablename);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if keystr.is_null() {
+    if args.has(b'a') {
+        if keystr.is_some() {
             if !quiet {
-                cmdq_error!(item, "missing key");
+                cmdq_error_id!(item, "key given with -a");
             }
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        let key = key_string_lookup_string(keystr);
-        if key == KEYC_NONE || key == KEYC_UNKNOWN {
+        let tablename = tflag.unwrap_or(if args.has(b'n') { b"root" } else { b"prefix" });
+        if key_tables_find(tablename).is_none() {
             if !quiet {
-                cmdq_error!(item, "unknown key: {}", _s(keystr));
+                cmdq_error_bytes_id(item, &[b"table ", tablename, b" doesn't exist"].concat());
             }
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        if args_has(args, 'T') {
-            tablename = args_get(args, b'T');
-            if key_bindings_get_table(tablename, false).is_null() {
-                if !quiet {
-                    cmdq_error!(item, "table {} doesn't exist", _s(tablename));
-                }
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        } else if args_has(args, 'n') {
-            tablename = c!("root");
-        } else {
-            tablename = c!("prefix");
-        }
-        key_bindings_remove(tablename, key);
-        cmd_retval::CMD_RETURN_NORMAL
+        key_bindings_unbind_table(tablename);
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    let Some(keystr) = keystr else {
+        if !quiet {
+            cmdq_error_id!(item, "missing key");
+        }
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+
+    let key = key_string_lookup_string(keystr);
+    if key == KEYC_NONE || key == KEYC_UNKNOWN {
+        if !quiet {
+            cmdq_error_bytes_id(item, &[b"unknown key: ", keystr].concat());
+        }
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let tablename: &[u8] = if args.has(b'T') {
+        let tablename = tflag.unwrap_or_default();
+        if key_tables_find(tablename).is_none() {
+            if !quiet {
+                cmdq_error_bytes_id(item, &[b"table ", tablename, b" doesn't exist"].concat());
+            }
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        tablename
+    } else if args.has(b'n') {
+        b"root"
+    } else {
+        b"prefix"
+    };
+    key_bindings_unbind(tablename, key);
+    cmd_retval::CMD_RETURN_NORMAL
 }

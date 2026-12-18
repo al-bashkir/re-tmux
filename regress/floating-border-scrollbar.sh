@@ -7,6 +7,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
 PROBE="$TEST_TMUX -f/dev/null -Ltest3"
@@ -31,9 +32,8 @@ float() {
 }
 
 for pos in right left; do
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
-	sleep 0.3
+	stop_server $TMUX2
+	stop_server $TMUX
 	$TMUX new -d -x40 -y12 'sleep 100' || exit 1
 	$TMUX set -g status off || exit 1
 	$TMUX set -g pane-scrollbars on || exit 1

@@ -11,7 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::options_::*;
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_RENAME_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -29,29 +30,26 @@ pub static CMD_RENAME_WINDOW_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_rename_window_exec,
+    exec: CmdExec::Safe(cmd_rename_window_exec),
 };
 
-unsafe fn cmd_rename_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let wl = (*target).wl;
+fn cmd_rename_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let Some(w) = cmdq_get_target_id(item).wl.and_then(winlink_window) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        let name = format_single_from_target(item, args_string(args, 0));
-        if !check_name(name) {
-            invalid_name_error(item, "window", name);
-            free_(name);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        window_set_name((*wl).window, name, false);
-        options_set_number((*(*wl).window).options, "automatic-rename", 0);
-        free_(name);
-
-        server_redraw_window_borders((*wl).window);
-        server_status_window((*wl).window);
+    let template = self_.args.string(0).map_or(&[][..], CStr::to_bytes);
+    let name = format_single_from_target_bytes(item, template);
+    if !check_name_bytes(&name) {
+        invalid_name_error_id(item, "window", &name);
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+
+    window_set_name_id(w, &name, false);
+    window_set_number_option_id(w, "automatic-rename", 0);
+
+    server_redraw_window_borders_id(w);
+    server_status_window_id(w);
 
     cmd_retval::CMD_RETURN_NORMAL
 }

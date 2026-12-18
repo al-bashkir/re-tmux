@@ -11,13 +11,15 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::cmd_resize_pane::cmd_resize_pane_mouse_position;
-use crate::options_::{
-    options_find_choice, options_search, options_set_number, options_set_string,
+#![forbid(unsafe_code)]
+
+use crate::cmd_resize_pane::{
+    cmd_resize_pane_item_mouse, cmd_resize_pane_mouse_position, cmd_resize_pane_set_drag,
 };
+use crate::options_::{options_find_choice, options_search};
 use crate::*;
 
-const SPLIT_WINDOW_TEMPLATE: *const u8 = c!("#{session_name}:#{window_index}.#{pane_index}");
+const SPLIT_WINDOW_TEMPLATE: &[u8] = b"#{session_name}:#{window_index}.#{pane_index}";
 
 pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "new-pane",
@@ -29,12 +31,12 @@ pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
         -1,
         None,
     ),
-    usage: "[-AbCDefhIkKLMOPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
+    usage: "[-AbCDefhIkKLMOPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-X x-position] [-y height] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::empty(),
-    exec: cmd_split_window_exec,
+    exec: CmdExec::Safe(cmd_split_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -48,389 +50,381 @@ pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::empty(),
-    exec: cmd_split_window_exec,
+    exec: CmdExec::Safe(cmd_split_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
 /// Set the styles and what happens on exit for a new pane from -s, -S, -R, -B, -k and -m. Return
 /// false (after an error) if a style is not valid. `lines` is the value of -B (checked before the
 /// pane is made).
-unsafe fn cmd_split_window_set_options(
-    item: *mut cmdq_item,
-    args: *mut args,
-    new_wp: *mut window_pane,
+fn cmd_split_window_set_options(
+    item: CmdqItemId,
+    args: &args,
+    new_wp: PaneId,
     lines: pane_lines,
 ) -> bool {
-    unsafe {
-        let style = args_get_(args, 's');
-        if !style.is_null() {
-            if options_set_string!((*new_wp).options, "window-style", false, "{}", _s(style))
-                .is_null()
-            {
-                cmdq_error!(item, "bad style: {}", _s(style));
-                return false;
-            }
-            options_set_string!(
-                (*new_wp).options,
-                "window-active-style",
-                false,
-                "{}",
-                _s(style)
-            );
-            (*new_wp).flags |= window_pane_flags::PANE_REDRAW
+    let value = |flag| args.flag_values(flag).last().and_then(args_value::as_bytes);
+
+    if let Some(style) = value(b's') {
+        if !window_pane_set_string_option_id(new_wp, "window-style", style) {
+            cmdq_error_bytes_id(item, &[b"bad style: ", style].concat());
+            return false;
+        }
+        window_pane_set_string_option_id(new_wp, "window-active-style", style);
+        window_pane_set_flags_id(
+            new_wp,
+            window_pane_flags::PANE_REDRAW
                 | window_pane_flags::PANE_STYLECHANGED
-                | window_pane_flags::PANE_THEMECHANGED;
-        }
-        let style = args_get_(args, 'S');
-        if !style.is_null()
-            && options_set_string!(
-                (*new_wp).options,
-                "pane-active-border-style",
-                false,
-                "{}",
-                _s(style)
-            )
-            .is_null()
-        {
-            cmdq_error!(item, "bad active border style: {}", _s(style));
-            return false;
-        }
-        let style = args_get_(args, 'R');
-        if !style.is_null()
-            && options_set_string!(
-                (*new_wp).options,
-                "pane-border-style",
-                false,
-                "{}",
-                _s(style)
-            )
-            .is_null()
-        {
-            cmdq_error!(item, "bad inactive border style: {}", _s(style));
-            return false;
-        }
-        if args_has(args, 'B') {
-            options_set_number((*new_wp).options, "pane-border-lines", lines as i64);
-        }
-        if args_has(args, 'k') || args_has(args, 'm') {
-            options_set_number((*new_wp).options, "remain-on-exit", 3);
-            if args_has(args, 'm') {
-                options_set_string!(
-                    (*new_wp).options,
-                    "remain-on-exit-format",
-                    false,
-                    "{}",
-                    _s(args_get_(args, 'm'))
-                );
-            }
+                | window_pane_flags::PANE_THEMECHANGED,
+        );
+    }
+    if let Some(style) = value(b'S')
+        && !window_pane_set_string_option_id(new_wp, "pane-active-border-style", style)
+    {
+        cmdq_error_bytes_id(item, &[b"bad active border style: ", style].concat());
+        return false;
+    }
+    if let Some(style) = value(b'R')
+        && !window_pane_set_string_option_id(new_wp, "pane-border-style", style)
+    {
+        cmdq_error_bytes_id(item, &[b"bad inactive border style: ", style].concat());
+        return false;
+    }
+    if args.has(b'B') {
+        window_pane_set_number_option_id(new_wp, "pane-border-lines", lines as i64);
+    }
+    if args.has(b'k') || args.has(b'm') {
+        window_pane_set_number_option_id(new_wp, "remain-on-exit", 3);
+        if args.has(b'm') {
+            let message = value(b'm').unwrap_or_default();
+            window_pane_set_string_option_id(new_wp, "remain-on-exit-format", message);
         }
     }
     true
 }
 
 /// The error path of `cmd_split_window_exec`: tear down the pane if it was spawned (`new_wp` is
-/// null if `spawn_pane` failed, as it has torn the pane down itself), give the zoom back and free
-/// what the command made.
-unsafe fn cmd_split_window_fail(
-    wp: *mut window_pane,
-    new_wp: *mut window_pane,
+/// none if `spawn_pane_spec` failed, as it has torn the pane down itself), give the zoom back.
+fn cmd_split_window_fail(
+    w: WindowId,
+    new_wp: Option<PaneId>,
     restore_zoom: bool,
     flags: spawn_flags,
-    sc: *mut spawn_context,
 ) -> cmd_retval {
-    unsafe {
-        if !new_wp.is_null() {
-            server_client_remove_pane(new_wp);
-            // A floating cell is in the root layout too.
-            layout_close_pane(new_wp);
-            window_remove_pane((*wp).window, new_wp);
-        }
-        if restore_zoom || !flags.intersects(spawn_flags::SPAWN_FLOATING) {
-            window_pop_zoom((*wp).window);
-        }
-        if !(*sc).argv.is_null() {
-            cmd_free_argv((*sc).argc, (*sc).argv);
-        }
-        environ_free((*sc).environ);
-        cmd_retval::CMD_RETURN_ERROR
+    if let Some(new_wp) = new_wp {
+        server_client_remove_pane_id(new_wp);
+        // A floating cell is in the root layout too.
+        layout_close_pane(new_wp);
+        window_remove_pane_id(w, new_wp);
     }
+    if restore_zoom || !flags.intersects(spawn_flags::SPAWN_FLOATING) {
+        window_pop_zoom_id(w);
+    }
+    cmd_retval::CMD_RETURN_ERROR
 }
 
-unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let current = cmdq_get_current(item);
-        let target = cmdq_get_target(item);
-        let tc = cmdq_get_target_client(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let w = (*wl).window;
-        let wp = (*target).wp;
-        let mut cause = null_mut();
-        let count = args_count(args);
+fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let tc = cmdq_get_target_client_id(item);
+    let (Some(s), Some(wl), Some(wp)) = (target.s, target.wl, target.wp) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(w) = winlink_window(wl) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let count = args.count();
 
-        let mut flags = spawn_flags::empty();
-        let mut restore_zoom = window_active_pane_is_over_zoom(w);
-        let is_floating = if std::ptr::eq(cmd_get_entry(self_), &CMD_NEW_PANE_ENTRY) {
-            !args_has(args, 'L')
-        } else {
-            if !window_pane_is_visible(wp) {
-                restore_zoom = false;
-            }
-            if !restore_zoom {
-                window_unzoom(w, 1);
-            }
-            flags |= spawn_flags::SPAWN_SPLIT;
-            window_pane_is_floating(wp)
-        };
+    let mut flags = spawn_flags::empty();
+    let mut restore_zoom = window_active_pane_is_over_zoom_id(w);
+    let is_floating = if std::ptr::eq(self_.entry, &raw const CMD_NEW_PANE_ENTRY) {
+        !args.has(b'L')
+    } else {
+        if !window_pane_is_visible_id(wp) {
+            restore_zoom = false;
+        }
+        if !restore_zoom {
+            window_unzoom_id(w, true);
+        }
+        flags |= spawn_flags::SPAWN_SPLIT;
+        layout_pane_is_floating(wp)
+    };
 
-        if args_has(args, 'O') {
-            if !is_floating {
-                cmdq_error!(item, "modal pane must be floating");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            if !(*w).modal.is_null() {
-                cmdq_error!(item, "window already has a modal pane");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        }
-
-        if args_has(args, 'M') && is_floating {
-            let event = cmdq_get_event(item);
-            if event.is_null() || !(*event).m.valid || tc.is_null() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-        }
-
-        if is_floating {
-            flags |= spawn_flags::SPAWN_FLOATING;
-        }
-        if args_has(args, 'h') {
-            flags |= spawn_flags::SPAWN_HORIZONTAL;
-        }
-        if args_has(args, 'b') {
-            flags |= SPAWN_BEFORE;
-        }
-        if args_has(args, 'f') {
-            flags |= SPAWN_FULLSIZE;
-        }
-        if args_has(args, 'd') {
-            flags |= SPAWN_DETACHED;
-        }
-        if args_has(args, 'Z') {
-            flags |= SPAWN_ZOOM;
-        }
-        if args_has(args, 'O') {
-            flags |= spawn_flags::SPAWN_MODAL | spawn_flags::SPAWN_FLOATOVERZOOM;
-        }
-        if is_floating && args_has(args, 'A') {
-            flags |= spawn_flags::SPAWN_FLOATOVERZOOM;
-        }
-        if (*w).flags.intersects(window_flag::ZOOMED)
-            && flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM)
-        {
-            restore_zoom = true;
-        }
-
-        // An empty pane has no command: -E, -I, or a command that is an empty string.
-        let mut input = args_has(args, 'I');
-        let no_command = count == 1 && *args_string(args, 0) == b'\0';
-        let empty = input || no_command || args_has(args, 'E');
-        if empty && count != 0 && !no_command {
-            cmdq_error!(item, "command cannot be given for empty pane");
+    if args.has(b'O') {
+        if !is_floating {
+            cmdq_error_id!(item, "modal pane must be floating");
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        if empty {
-            flags |= SPAWN_EMPTY;
+        if window_modal_id(w).is_some() {
+            cmdq_error_id!(item, "window already has a modal pane");
+            return cmd_retval::CMD_RETURN_ERROR;
         }
+    }
 
-        let value = args_get_(args, 'B');
-        let lines = if value.is_null() {
-            window_get_pane_lines(w)
-        } else {
+    let mut mouse_client = None;
+    if args.has(b'M') && is_floating {
+        let valid = cmd_resize_pane_item_mouse(item).is_some_and(|m| m.valid);
+        let Some(tc) = tc.filter(|_| valid) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        mouse_client = Some(tc);
+    }
+
+    if is_floating {
+        flags |= spawn_flags::SPAWN_FLOATING;
+    }
+    if args.has(b'h') {
+        flags |= spawn_flags::SPAWN_HORIZONTAL;
+    }
+    if args.has(b'b') {
+        flags |= SPAWN_BEFORE;
+    }
+    if args.has(b'f') {
+        flags |= SPAWN_FULLSIZE;
+    }
+    if args.has(b'd') {
+        flags |= SPAWN_DETACHED;
+    }
+    if args.has(b'Z') {
+        flags |= SPAWN_ZOOM;
+    }
+    if args.has(b'O') {
+        flags |= spawn_flags::SPAWN_MODAL | spawn_flags::SPAWN_FLOATOVERZOOM;
+    }
+    if is_floating && args.has(b'A') {
+        flags |= spawn_flags::SPAWN_FLOATOVERZOOM;
+    }
+    if window_is_zoomed_id(w) && flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) {
+        restore_zoom = true;
+    }
+
+    // An empty pane has no command: -E, -I, or a command that is an empty string.
+    let mut input = args.has(b'I');
+    let no_command = count == 1 && args.string(0).is_some_and(|arg| arg.to_bytes().is_empty());
+    let empty = input || no_command || args.has(b'E');
+    if empty && count != 0 && !no_command {
+        cmdq_error_id!(item, "command cannot be given for empty pane");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    if empty {
+        flags |= SPAWN_EMPTY;
+    }
+
+    let lines = match args.flag_values(b'B').last().and_then(args_value::as_bytes) {
+        None => window_get_pane_lines_id(w),
+        Some(value) => {
             // pane-border-lines is in the table, and the value is a choice of it.
             let oe = options_search("pane-border-lines").unwrap();
             match options_find_choice(oe, value) {
                 Ok(choice) => pane_lines::try_from(choice).unwrap_or_default(),
-                Err(cause) => {
-                    cmdq_error!(item, "pane-border-lines {}", cause.to_str().unwrap());
+                Err(_) => {
+                    // The only cause is an unknown value. The cause does not have the name of the
+                    // option, so the text is the name and the bytes of the value.
+                    cmdq_error_bytes_id(
+                        item,
+                        &[b"pane-border-lines unknown value: ", value].concat(),
+                    );
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             }
-        };
+        }
+    };
 
-        let lc = if flags.intersects(spawn_flags::SPAWN_FLOATING) {
-            layout_get_floating_cell(item, args, lines, w, wp, flags, &raw mut cause)
-        } else {
-            layout_get_tiled_cell(item, args, w, wp, flags, &raw mut cause)
-        };
-        if lc.is_null() {
-            cmdq_error!(item, "{}", _s(cause));
-            free_(cause);
+    let mut item_args = ItemArgs::new(item, args);
+    let lc = if flags.intersects(spawn_flags::SPAWN_FLOATING) {
+        layout_get_floating_cell(&mut item_args, lines, w, wp, flags)
+    } else {
+        layout_get_tiled_cell_args(&mut item_args, w, wp, flags)
+    };
+    let lc = match lc {
+        Ok(lc) => lc,
+        Err(cause) => {
+            cmdq_error_id!(item, "{}", cause);
             if restore_zoom {
-                window_pop_zoom(w);
+                window_pop_zoom_id(w);
             }
             return cmd_retval::CMD_RETURN_ERROR;
         }
+    };
 
-        let mut sc: spawn_context = zeroed();
-        sc.item = item;
-        sc.s = s;
-        sc.wl = wl;
-
-        sc.wp0 = wp;
-        sc.lc = lc;
-
-        args_to_vector(args, &raw mut sc.argc, &raw mut sc.argv);
-        sc.environ = environ_create().as_ptr();
-
-        let mut av = args_first_value(args, b'e');
-        while !av.is_null() {
-            environ_put(sc.environ, (*av).union_.string, environ_flags::empty());
-            av = args_next_value(av);
-        }
-
-        sc.idx = -1;
-        sc.cwd = args_get_(args, 'c');
-
-        sc.flags = flags;
-
-        let new_wp = spawn_pane(&raw mut sc, &raw mut cause);
-        if new_wp.is_null() {
-            cmdq_error!(item, "create pane failed: {}", _s(cause));
-            free_(cause);
-            // spawn_pane has already torn the half-built pane down.
-            return cmd_split_window_fail(wp, null_mut(), restore_zoom, flags, &raw mut sc);
-        }
-        if args_has(args, 'K') && args_has(args, 'O') {
-            (*new_wp).flags |= window_pane_flags::PANE_CAPTUREALLKEYS;
-        }
-        if args_has(args, 'C') && args_has(args, 'O') {
-            (*new_wp).flags |= window_pane_flags::PANE_CLOSEONCLICK;
-        }
-        if args_has(args, 'D') && args_has(args, 'O') {
-            (*new_wp).flags |= window_pane_flags::PANE_CLOSEONCANCEL;
-        }
-        if !cmd_split_window_set_options(item, args, new_wp, lines) {
-            return cmd_split_window_fail(wp, new_wp, restore_zoom, flags, &raw mut sc);
-        }
-        if args_has(args, 'T') {
-            let title = format_single_from_target(item, args_get_(args, 'T'));
-            screen_set_title(&raw mut (*new_wp).base, title, false);
-            input_fire_pane_title_changed(new_wp, title);
-            free_(title);
-        }
-        if input {
-            match window_pane_start_input(new_wp, item, &raw mut cause) {
-                -1 => {
-                    cmdq_error!(item, "{}", _s(cause));
-                    free_(cause);
-                    return cmd_split_window_fail(wp, new_wp, restore_zoom, flags, &raw mut sc);
-                }
-                1 => {
-                    input = false;
-                }
-                _ => (),
-            }
-        }
-        if !flags.intersects(SPAWN_DETACHED) {
-            cmd_find_from_winlink_pane(current, wl, new_wp, cmd_find_flags::empty());
-        }
-
-        if restore_zoom || (!flags.intersects(spawn_flags::SPAWN_FLOATING) && !args_has(args, 'O'))
-        {
-            window_pop_zoom((*wp).window);
-            server_redraw_window((*wp).window);
-        }
-        server_redraw_session(s);
-
-        if args_has(args, 'M') && is_floating {
-            (*tc).tty.mouse_last_pane = (*new_wp).id as i32;
-            (*tc).tty.mouse_drag_update = Some(cmd_split_window_mouse_resize);
-            cmd_split_window_mouse_resize(tc, &raw mut (*cmdq_get_event(item)).m);
-        }
-
-        if args_has(args, 'P') {
-            let mut template = args_get_(args, 'F');
-            if template.is_null() {
-                template = SPLIT_WINDOW_TEMPLATE;
-            }
-            let cp = format_single_cstr(item, template, tc, s, wl, new_wp);
-            cmdq_print_bytes(item, CStr::from_ptr(cp.cast()).to_bytes());
-            free_(cp);
-        }
-
-        let mut fs: cmd_find_state = zeroed(); // TODO use uninit
-        cmd_find_from_winlink_pane(&raw mut fs, wl, new_wp, cmd_find_flags::empty());
-        cmdq_insert_hook!(s, item, &raw mut fs, "after-split-window");
-
-        if !sc.argv.is_null() {
-            cmd_free_argv(sc.argc, sc.argv);
-        }
-        environ_free(sc.environ);
-        if input {
-            return cmd_retval::CMD_RETURN_WAIT;
-        }
-
-        if args_has(args, 'W') {
-            // With -W, block this command queue item until the command of the pane exits;
-            // window_pane_wait_finish continues it.
-            (*new_wp).wait_item = item;
-            return cmd_retval::CMD_RETURN_WAIT;
-        }
-        cmd_retval::CMD_RETURN_NORMAL
+    let mut env = Environ::new();
+    for av in args.flag_values(b'e') {
+        env.put(av.as_string().to_bytes(), environ_flags::empty());
     }
+    let spec = PaneSpec {
+        item: Some(item),
+        s,
+        wl,
+        tc: None,
+        wp0: Some(wp),
+        cell: Some(lc),
+        argv: args.to_vector(),
+        environ: env,
+        cwd: args.flag_values(b'c').last().map(args_value::as_string),
+        flags,
+    };
+    let new_wp = match spawn_pane_spec(&spec) {
+        Ok(new_wp) => new_wp,
+        Err(cause) => {
+            cmdq_error_id!(item, "create pane failed: {}", cause);
+            // spawn_pane_spec has already torn the half-built pane down.
+            return cmd_split_window_fail(w, None, restore_zoom, flags);
+        }
+    };
+    if args.has(b'K') && args.has(b'O') {
+        window_pane_set_flags_id(new_wp, window_pane_flags::PANE_CAPTUREALLKEYS);
+    }
+    if args.has(b'C') && args.has(b'O') {
+        window_pane_set_flags_id(new_wp, window_pane_flags::PANE_CLOSEONCLICK);
+    }
+    if args.has(b'D') && args.has(b'O') {
+        window_pane_set_flags_id(new_wp, window_pane_flags::PANE_CLOSEONCANCEL);
+    }
+    if !cmd_split_window_set_options(item, args, new_wp, lines) {
+        return cmd_split_window_fail(w, Some(new_wp), restore_zoom, flags);
+    }
+    if let Some(template) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
+        let title = format_single_from_target_bytes(item, template);
+        window_pane_set_title_id(new_wp, &title);
+        window_pane_fire_title_changed_id(new_wp, &title);
+    }
+    if input {
+        match window_pane_start_input_id(new_wp, item) {
+            Err(cause) => {
+                cmdq_error_id!(item, "{}", cause);
+                return cmd_split_window_fail(w, Some(new_wp), restore_zoom, flags);
+            }
+            Ok(false) => input = false,
+            Ok(true) => (),
+        }
+    }
+    if !flags.intersects(SPAWN_DETACHED) {
+        cmdq_set_current_id(
+            item,
+            cmd_find_state::from_winlink_pane(wl, new_wp, cmd_find_flags::empty()),
+        );
+    }
+
+    if restore_zoom || (!flags.intersects(spawn_flags::SPAWN_FLOATING) && !args.has(b'O')) {
+        window_pop_zoom_id(w);
+        server_redraw_window_id(w);
+    }
+    server_redraw_session_id(s);
+
+    if let Some(tc) = mouse_client {
+        cmd_split_window_set_drag(tc, new_wp);
+        if let Some(m) = cmd_resize_pane_item_mouse(item) {
+            cmd_split_window_mouse_move(tc, &m);
+        }
+    }
+
+    if args.has(b'P') {
+        let template = args
+            .flag_values(b'F')
+            .last()
+            .and_then(args_value::as_bytes)
+            .unwrap_or(SPLIT_WINDOW_TEMPLATE);
+        let mut ft = FormatTree::new(
+            cmdq_get_client_id(item),
+            Some(item),
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        ft.defaults(tc, Some(s), Some(wl), Some(new_wp));
+        cmdq_print_bytes_id(item, &ft.expand(template));
+    }
+
+    let fs = cmd_find_state::from_winlink_pane(wl, new_wp, cmd_find_flags::empty());
+    cmdq_insert_hook_id(item, Some(&fs), format_args!("after-split-window"));
+
+    if input {
+        return cmd_retval::CMD_RETURN_WAIT;
+    }
+
+    if args.has(b'W') {
+        // With -W, block this command queue item until the command of the pane exits;
+        // window_pane_wait_finish continues it.
+        window_pane_set_wait_item_id(new_wp, item);
+        return cmd_retval::CMD_RETURN_WAIT;
+    }
+    cmd_retval::CMD_RETURN_NORMAL
+}
+
+/// Start the mouse drag of a client that sizes the floating pane that new-pane -M made.
+fn cmd_split_window_set_drag(c: ClientId, new_wp: PaneId) {
+    with_state(|st| {
+        st.clients
+            .with_mut_any(c, |c| c.tty.mouse_last_pane = new_wp.0 as i32)
+    });
+    cmd_resize_pane_set_drag(c, MouseDragUpdate::NewPane);
 }
 
 /// Size and move the floating pane that new-pane -M made so that it fills the rectangle between
 /// the place where the mouse drag started and the mouse. The sums are made in 64 bits and the
 /// results are kept in the window: a client can send any position.
-unsafe fn cmd_split_window_mouse_resize(c: *mut client, m: *mut mouse_event) {
-    unsafe {
-        if (*c).tty.mouse_last_pane == -1 {
-            return;
-        }
-        let wp = window_pane_find_by_id((*c).tty.mouse_last_pane as u32);
-        if wp.is_null() || !window_pane_is_floating(wp) {
-            (*c).tty.mouse_drag_update = None;
-            return;
-        }
-        let w = (*wp).window;
-        let lc = (*wp).layout_cell;
-        if lc.is_null() {
-            return;
-        }
-
-        let (x, y) = cmd_resize_pane_mouse_position(&*m, (*m).x, (*m).y);
-        let border = i64::from(window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE);
-        let min = i64::from(PANE_MINIMUM);
-
-        // The rectangle between the drag start and the mouse, on one axis: where it starts and
-        // how long it is.
-        let span = |start: u32, pos: i64| {
-            let start = i64::from(start);
-            if pos >= start {
-                (start + border, pos - start + 1)
-            } else {
-                let size = start - pos + 1;
-                (start - size + 1 + border, size)
-            }
-        };
-        let (xoff, mut sx) = span((*c).tty.mouse_drag_x, x);
-        let (yoff, mut sy) = span((*c).tty.mouse_drag_y, y);
-
-        if border != 0 {
-            sx = if sx <= 2 { min } else { sx - 2 };
-            sy = if sy <= 2 { min } else { sy - 2 };
-        }
-        let sx = sx.clamp(min, i64::from((*w).sx).max(min)) as u32;
-        let sy = sy.clamp(min, i64::from((*w).sy).max(min)) as u32;
-        let xoff = xoff.clamp(0, i64::from((*w).sx)) as i32;
-        let yoff = yoff.clamp(0, i64::from((*w).sy)) as i32;
-
-        layout_set_size(lc, sx, sy, xoff, yoff);
-        layout_fix_panes(w, null_mut());
-        server_redraw_window(w);
-        server_redraw_window_borders(w);
+pub fn cmd_split_window_mouse_move(c: ClientId, m: &mouse_event) {
+    let Some((last_pane, drag_x, drag_y)) = with_state(|st| {
+        st.clients.with_any(c, |c| {
+            (
+                c.tty.mouse_last_pane,
+                c.tty.mouse_drag_x,
+                c.tty.mouse_drag_y,
+            )
+        })
+    }) else {
+        return;
+    };
+    if last_pane == -1 {
+        return;
     }
+    // The pane that has this number, if there is one.
+    let wp = Some(PaneId(last_pane as u32)).filter(|&wp| pane_exists(wp));
+    let Some(wp) = wp.filter(|&wp| layout_pane_is_floating(wp)) else {
+        with_state(|st| {
+            st.clients
+                .with_mut_any(c, |c| c.tty.mouse_drag_update = MouseDragUpdate::Off)
+        });
+        return;
+    };
+    let Some(w) = pane_window_id(wp) else {
+        return;
+    };
+    if layout_pane_geometry(wp).is_none() {
+        return;
+    }
+    let Some((wsx, wsy)) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy))) else {
+        return;
+    };
+
+    let (x, y) = cmd_resize_pane_mouse_position(m, m.x, m.y);
+    let border = i64::from(window_pane_get_pane_lines_id(wp) != pane_lines::PANE_LINES_NONE);
+    let min = i64::from(PANE_MINIMUM);
+
+    // The rectangle between the drag start and the mouse, on one axis: where it starts and
+    // how long it is.
+    let span = |start: u32, pos: i64| {
+        let start = i64::from(start);
+        if pos >= start {
+            (start + border, pos - start + 1)
+        } else {
+            let size = start - pos + 1;
+            (start - size + 1 + border, size)
+        }
+    };
+    let (xoff, mut sx) = span(drag_x, x);
+    let (yoff, mut sy) = span(drag_y, y);
+
+    if border != 0 {
+        sx = if sx <= 2 { min } else { sx - 2 };
+        sy = if sy <= 2 { min } else { sy - 2 };
+    }
+    let sx = sx.clamp(min, i64::from(wsx).max(min)) as u32;
+    let sy = sy.clamp(min, i64::from(wsy).max(min)) as u32;
+    let xoff = xoff.clamp(0, i64::from(wsx)) as i32;
+    let yoff = yoff.clamp(0, i64::from(wsy)) as i32;
+
+    layout_set_pane_geometry(wp, layout_geometry { sx, sy, xoff, yoff });
+    layout_fix_panes(w, None);
+    server_redraw_window_id(w);
+    server_redraw_window_borders_id(w);
 }

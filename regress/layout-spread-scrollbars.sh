@@ -7,13 +7,13 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 $TMUX kill-server 2>/dev/null
 
 # Widths of three panes in a window that is $1 columns wide, after a spread.
 widths() {
-	$TMUX kill-server 2>/dev/null
-	sleep 1
+	stop_server $TMUX
 	$TMUX new -d -x$1 -y24 cat || exit 1
 	$TMUX set -g pane-scrollbars on || exit 1
 	$TMUX split-window -h -l 10 cat || exit 1

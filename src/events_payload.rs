@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use crate::*;
@@ -22,67 +24,49 @@ pub enum event_payload_value {
     Time(time_t),
     Int(i32),
     Uint(u32),
-    Client(NonNull<client>),
-    Session(NonNull<session>),
-    Window(NonNull<window>),
-    Pane(NonNull<window_pane>),
-    Pointer(*mut c_void),
+    Client(Held<ClientId>),
+    Session(Held<SessionId>),
+    Window(Held<WindowId>),
+    Pane(Held<PaneId>),
+    /// A command queue item: the payload does not own it, and the item can be gone when the
+    /// value is read.
+    Item(CmdqItemId),
+    /// An event sink: the payload does not own it.
+    Sink(EventsSinkId),
 }
 
-impl Drop for event_payload_value {
-    fn drop(&mut self) {
-        let from = c!("event_payload_free_value");
-        // SAFETY: the setters took one reference for each of these values.
-        unsafe {
-            match self {
-                event_payload_value::Client(c) => server_client_unref(c.as_ptr()),
-                event_payload_value::Session(s) => session_remove_ref(s.as_ptr(), from),
-                event_payload_value::Window(w) => window_remove_ref(w.as_ptr(), from),
-                event_payload_value::Pane(wp) => window_pane_remove_ref(wp.as_ptr(), from),
-                event_payload_value::String(_)
-                | event_payload_value::Time(_)
-                | event_payload_value::Int(_)
-                | event_payload_value::Uint(_)
-                | event_payload_value::Pointer(_) => (),
-            }
+/// The names that the log line of the remove of a reference has, for a value and for the target.
+const FREE_VALUE: &str = "event_payload_free_value";
+const FREE_TARGET: &str = "event_payload_free_target";
+
+/// The target of an event payload: the window index and one reference to each of the session,
+/// window and pane. The fields drop in the order they are declared, so the session goes first
+/// and the pane last, as in C.
+struct event_target {
+    idx: i32,
+    s: Option<Held<SessionId>>,
+    w: Option<Held<WindowId>>,
+    wp: Option<Held<PaneId>>,
+}
+
+impl Default for event_target {
+    /// No target: index -1 and no references.
+    fn default() -> Self {
+        Self {
+            idx: -1,
+            s: None,
+            w: None,
+            wp: None,
         }
     }
 }
 
-/// An event payload: the items are in the order of strcmp on their names.
+/// An event payload: the items are in the order of strcmp on their names. The fields drop in the
+/// order they are declared: the items go first and the target last, as in C. A drop can remove
+/// the last reference of a window and fire "window-closed", so the order is behaviour.
 pub struct event_payload {
     items: BTreeMap<String, event_payload_value>,
-    target: cmd_find_state,
-}
-
-/// Release the references of the target of a payload and clear it.
-unsafe fn event_payload_free_target(ep: &mut event_payload) {
-    let from = c!("event_payload_free_target");
-    // SAFETY: the target holds one reference to each of its session, window and pane.
-    unsafe {
-        let target = &raw mut ep.target;
-
-        if !(*target).s.is_null() {
-            session_remove_ref((*target).s, from);
-        }
-        if !(*target).w.is_null() {
-            window_remove_ref((*target).w, from);
-        }
-        if !(*target).wp.is_null() {
-            window_pane_remove_ref((*target).wp, from);
-        }
-
-        cmd_find_clear_state(target, cmd_find_flags::empty());
-    }
-}
-
-impl Drop for event_payload {
-    fn drop(&mut self) {
-        // The items go first and the target last, as in C.
-        drop(std::mem::take(&mut self.items));
-        // SAFETY: the target is owned by the payload.
-        unsafe { event_payload_free_target(self) };
-    }
+    target: event_target,
 }
 
 /// Set an item. The value that was there before is dropped.
@@ -92,122 +76,127 @@ fn event_payload_set_item(ep: &mut event_payload, name: &str, value: event_paylo
 
 /// Create an event payload.
 pub fn event_payload_create() -> event_payload {
-    // SAFETY: cmd_find_state is plain data and is cleared before it is used.
-    unsafe {
-        let mut ep = event_payload {
-            items: BTreeMap::new(),
-            target: zeroed(),
-        };
-        cmd_find_clear_state(&raw mut ep.target, cmd_find_flags::empty());
-        ep
+    event_payload {
+        items: BTreeMap::new(),
+        target: event_target::default(),
     }
 }
 
-/// Set the target: the payload takes a reference to the session, window and pane of the state.
-pub unsafe fn event_payload_set_target(ep: &mut event_payload, fs: *const cmd_find_state) {
-    let from = c!("event_payload_set_target");
-    // SAFETY: the caller gives a state with valid pointers.
-    unsafe {
-        event_payload_free_target(ep);
-        let target = &raw mut ep.target;
-
-        if !(*fs).s.is_null() {
-            session_add_ref((*fs).s, from);
-            (*target).s = (*fs).s;
-        }
-        if !(*fs).wl.is_null() {
-            (*target).idx = (*(*fs).wl).idx;
-            if (*target).s.is_null() {
-                session_add_ref((*(*fs).wl).session, from);
-                (*target).s = (*(*fs).wl).session;
-            }
-        } else {
-            (*target).idx = -1;
-        }
-        if !(*fs).w.is_null() {
-            window_add_ref((*fs).w, from);
-            (*target).w = (*fs).w;
-        } else if !(*fs).wl.is_null() {
-            window_add_ref((*(*fs).wl).window, from);
-            (*target).w = (*(*fs).wl).window;
-        }
-        if !(*fs).wp.is_null() {
-            window_pane_add_ref((*fs).wp, from);
-            (*target).wp = (*fs).wp;
-        }
-    }
+/// Set the target from IDs: the payload releases its old target, then takes a reference to the
+/// session, the window and the pane in this order.
+pub fn event_payload_set_target_id(
+    ep: &mut event_payload,
+    idx: i32,
+    s: Option<SessionId>,
+    w: Option<WindowId>,
+    wp: Option<PaneId>,
+) {
+    drop(std::mem::take(&mut ep.target));
+    // The fields are made in the order they are written.
+    ep.target = event_target {
+        idx,
+        s: s.map(|id| Held::with_drop_from(id, "event_payload_set_target", FREE_TARGET)),
+        w: w.map(|id| Held::with_drop_from(id, "event_payload_set_target", FREE_TARGET)),
+        wp: wp.map(|id| Held::with_drop_from(id, "event_payload_set_target", FREE_TARGET)),
+    };
 }
 
-/// Get the target into a state that the caller cleared (its flags are kept). Returns false if
-/// there is no valid target.
-pub unsafe fn event_payload_get_target(ep: &event_payload, fs: *mut cmd_find_state) -> bool {
-    // SAFETY: the target pointers are kept alive by the references of the payload.
-    unsafe {
-        let t = &raw const ep.target;
-        let mut wl = null_mut();
-        let flags = (*fs).flags;
+/// Set the target: the payload takes a reference to the session, window and pane of the state. An
+/// object that is gone is not a target.
+pub fn event_payload_set_target(ep: &mut event_payload, fs: &cmd_find_state) {
+    // The winlink gives the window index, and the session and window if the state has none.
+    let wl = fs.wl.and_then(|wl| {
+        with_state(|st| {
+            st.winlinks.with(wl, |x| {
+                (x.idx, x.session_id, x.window_ref.as_ref().map(Held::id))
+            })
+        })
+    });
+    let s =
+        fs.s.filter(|&s| session_exists_any(s))
+            .or(wl.and_then(|(_, s, _)| s));
+    let w =
+        fs.w.filter(|&w| window_exists_any(w))
+            .or(wl.and_then(|(_, _, w)| w));
+    let wp = fs.wp.filter(|&wp| pane_exists_any(wp));
+    event_payload_set_target_id(ep, wl.map_or(-1, |(idx, _, _)| idx), s, w, wp);
+}
 
-        if (*t).idx != -1 && !(*t).s.is_null() && !(*t).w.is_null() && session_alive((*t).s) {
-            wl = winlink_find_by_index(&raw mut (*(*t).s).windows, (*t).idx);
-            if !wl.is_null() && (*wl).window != (*t).w {
-                wl = null_mut();
-            }
-        }
+/// The target of a payload as a find state with `flags`, or None if there is no valid target.
+/// The target holds a reference to each of its objects, so they are in their tables.
+pub fn event_payload_get_target(
+    ep: &event_payload,
+    flags: cmd_find_flags,
+) -> Option<cmd_find_state> {
+    let t = &ep.target;
+    let (idx, ts, tw, twp) = (
+        t.idx,
+        t.s.as_ref().map(Held::id),
+        t.w.as_ref().map(Held::id),
+        t.wp.as_ref().map(Held::id),
+    );
+    let alive = ts.is_some_and(session_exists);
 
-        cmd_find_clear_state(fs, flags);
-        (*fs).s = (*t).s;
-        (*fs).w = (*t).w;
-        (*fs).wp = (*t).wp;
-        (*fs).wl = wl;
-        (*fs).idx = if wl.is_null() { -1 } else { (*wl).idx };
-        if cmd_find_valid_state(fs) {
-            return true;
-        }
-
-        if !wl.is_null() && !(*t).wp.is_null() && window_has_pane((*wl).window, (*t).wp) {
-            cmd_find_from_winlink_pane(fs, wl, (*t).wp, flags);
-            if cmd_find_valid_state(fs) {
-                return true;
-            }
-        }
-
-        if !(*t).wp.is_null()
-            && cmd_find_from_pane(fs, (*t).wp, flags) == 0
-            && cmd_find_valid_state(fs)
-        {
-            return true;
-        }
-
-        if !wl.is_null() {
-            cmd_find_from_winlink(fs, wl, flags);
-            if cmd_find_valid_state(fs) {
-                return true;
-            }
-        }
-
-        if !(*t).s.is_null()
-            && !(*t).w.is_null()
-            && session_alive((*t).s)
-            && cmd_find_from_session_window(fs, (*t).s, (*t).w, flags) == 0
-            && cmd_find_valid_state(fs)
-        {
-            return true;
-        }
-
-        if !(*t).s.is_null() && session_alive((*t).s) {
-            cmd_find_from_session(fs, (*t).s, flags);
-            if cmd_find_valid_state(fs) {
-                return true;
-            }
-        }
-
-        if cmd_find_from_nothing(fs, flags) == 0 {
-            return true;
-        }
-
-        cmd_find_clear_state(fs, flags);
-        false
+    let mut wl = None;
+    if let Some(s) = ts
+        && idx >= 0
+        && tw.is_some()
+        && alive
+    {
+        wl = session_winlink_at(s, idx).filter(|&wl| winlink_window(wl) == tw);
     }
+
+    let mut fs = cmd_find_state::cleared(flags);
+    fs.s = ts;
+    fs.w = tw;
+    fs.wp = twp;
+    fs.wl = wl;
+    fs.idx = wl.and_then(winlink_idx).unwrap_or(-1);
+    if fs.is_valid() {
+        return Some(fs);
+    }
+
+    if let (Some(wl), Some(twp)) = (wl, twp)
+        && winlink_window(wl).is_some_and(|w| window_has_pane_id(w, twp))
+    {
+        let fs = cmd_find_state::from_winlink_pane(wl, twp, flags);
+        if fs.is_valid() {
+            return Some(fs);
+        }
+    }
+
+    if let Some(twp) = twp
+        && let Some(fs) = cmd_find_state::from_pane(twp, flags)
+        && fs.is_valid()
+    {
+        return Some(fs);
+    }
+
+    if let Some(wl) = wl {
+        let fs = cmd_find_state::from_winlink(wl, flags);
+        if fs.is_valid() {
+            return Some(fs);
+        }
+    }
+
+    if let (Some(s), Some(w)) = (ts, tw)
+        && alive
+        && let Some(fs) = cmd_find_state::from_session_window(s, w, flags)
+        && fs.is_valid()
+    {
+        return Some(fs);
+    }
+
+    if let Some(s) = ts
+        && alive
+    {
+        let fs = cmd_find_state::from_session(s, flags);
+        if fs.is_valid() {
+            return Some(fs);
+        }
+    }
+
+    cmd_find_state::from_nothing(flags)
 }
 
 /// Set a string item. Like a C string, the value ends at the first NUL.
@@ -233,48 +222,45 @@ pub fn event_payload_set_uint(ep: &mut event_payload, name: &str, value: u32) {
 }
 
 /// Set a client item: the payload takes a reference to the client.
-pub unsafe fn event_payload_set_client(ep: &mut event_payload, name: &str, c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    unsafe {
-        let Some(c) = NonNull::new(c) else { return };
-        (*c.as_ptr()).references += 1;
-        event_payload_set_item(ep, name, event_payload_value::Client(c));
-    }
+pub fn event_payload_set_client_id(ep: &mut event_payload, name: &str, c: ClientId) {
+    let held = Held::with_drop_from(c, "event_payload_set_client", FREE_VALUE);
+    event_payload_set_item(ep, name, event_payload_value::Client(held));
 }
 
 /// Set a session item: the payload takes a reference to the session.
-pub unsafe fn event_payload_set_session(ep: &mut event_payload, name: &str, s: *mut session) {
-    // SAFETY: the caller gives a valid session.
-    unsafe {
-        let Some(s) = NonNull::new(s) else { return };
-        session_add_ref(s.as_ptr(), c!("event_payload_set_session"));
-        event_payload_set_item(ep, name, event_payload_value::Session(s));
-    }
+pub fn event_payload_set_session_id(ep: &mut event_payload, name: &str, s: SessionId) {
+    let held = Held::with_drop_from(s, "event_payload_set_session", FREE_VALUE);
+    event_payload_set_item(ep, name, event_payload_value::Session(held));
 }
 
 /// Set a window item: the payload takes a reference to the window.
-pub unsafe fn event_payload_set_window(ep: &mut event_payload, name: &str, w: *mut window) {
-    // SAFETY: the caller gives a valid window.
-    unsafe {
-        let Some(w) = NonNull::new(w) else { return };
-        window_add_ref(w.as_ptr(), c!("event_payload_set_window"));
-        event_payload_set_item(ep, name, event_payload_value::Window(w));
-    }
+pub fn event_payload_set_window_id(ep: &mut event_payload, name: &str, w: WindowId) {
+    let held = Held::with_drop_from(w, "event_payload_set_window", FREE_VALUE);
+    event_payload_set_item(ep, name, event_payload_value::Window(held));
 }
 
 /// Set a pane item: the payload takes a reference to the pane.
-pub unsafe fn event_payload_set_pane(ep: &mut event_payload, name: &str, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    unsafe {
-        let Some(wp) = NonNull::new(wp) else { return };
-        window_pane_add_ref(wp.as_ptr(), c!("event_payload_set_pane"));
-        event_payload_set_item(ep, name, event_payload_value::Pane(wp));
-    }
+pub fn event_payload_set_pane_id(ep: &mut event_payload, name: &str, wp: PaneId) {
+    let held = Held::with_drop_from(wp, "event_payload_set_pane", FREE_VALUE);
+    event_payload_set_item(ep, name, event_payload_value::Pane(held));
 }
 
-/// Set a pointer item: the payload does not own what it points to.
-pub fn event_payload_set_pointer(ep: &mut event_payload, name: &str, ptr: *mut c_void) {
-    event_payload_set_item(ep, name, event_payload_value::Pointer(ptr));
+/// Set a command queue item: the payload does not own it.
+pub fn event_payload_set_cmdq_item_id(ep: &mut event_payload, name: &str, item: CmdqItemId) {
+    event_payload_set_item(ep, name, event_payload_value::Item(item));
+}
+
+/// Set a sink item: the ID of an event sink, which the payload does not own.
+pub fn event_payload_set_sink(ep: &mut event_payload, name: &str, sink: EventsSinkId) {
+    event_payload_set_item(ep, name, event_payload_value::Sink(sink));
+}
+
+/// Get a sink item.
+pub fn event_payload_get_sink(ep: &event_payload, name: &str) -> Option<EventsSinkId> {
+    match ep.items.get(name) {
+        Some(event_payload_value::Sink(sink)) => Some(*sink),
+        _ => None,
+    }
 }
 
 /// Get a string item.
@@ -285,115 +271,106 @@ pub fn event_payload_get_string<'a>(ep: &'a event_payload, name: &str) -> Option
     }
 }
 
-/// A function that gets an item of an object type: None if there is no such item or it is
-/// another type.
+/// A function that gets an item of an object type. It gives None if there is no such item or it
+/// is another type.
 macro_rules! event_payload_getter {
-    ($fn:ident, $variant:ident, $type:ty) => {
-        pub fn $fn(ep: &event_payload, name: &str) -> Option<NonNull<$type>> {
+    ($fn:ident, $variant:ident, $id:ty) => {
+        pub fn $fn(ep: &event_payload, name: &str) -> Option<$id> {
             match ep.items.get(name) {
-                Some(event_payload_value::$variant(object)) => Some(*object),
+                Some(event_payload_value::$variant(held)) => Some(held.id()),
                 _ => None,
             }
         }
     };
 }
-event_payload_getter!(event_payload_get_client, Client, client);
-event_payload_getter!(event_payload_get_session, Session, session);
-event_payload_getter!(event_payload_get_window, Window, window);
-event_payload_getter!(event_payload_get_pane, Pane, window_pane);
+event_payload_getter!(event_payload_get_client, Client, ClientId);
+event_payload_getter!(event_payload_get_session, Session, SessionId);
+event_payload_getter!(event_payload_get_window, Window, WindowId);
+event_payload_getter!(event_payload_get_pane, Pane, PaneId);
 
-/// Get a pointer item: NULL if there is none.
-pub fn event_payload_get_pointer(ep: &event_payload, name: &str) -> *mut c_void {
+/// Get a command queue item: None if there is none. The item can be gone: look it up by its ID.
+pub fn event_payload_get_cmdq_item_id(ep: &event_payload, name: &str) -> Option<CmdqItemId> {
     match ep.items.get(name) {
-        Some(event_payload_value::Pointer(ptr)) => *ptr,
-        _ => null_mut(),
+        Some(event_payload_value::Item(item)) => Some(*item),
+        _ => None,
     }
 }
 
 /// The text of a value.
-unsafe fn event_payload_item_print(value: &event_payload_value) -> Vec<u8> {
-    // SAFETY: the values that are references are kept alive by the payload.
-    unsafe {
-        match value {
-            event_payload_value::String(s) => s.as_bytes().to_vec(),
-            event_payload_value::Time(t) => format!("{}", (*t)).into_bytes(),
-            event_payload_value::Int(n) => format!("{n}").into_bytes(),
-            event_payload_value::Uint(n) => format!("{n}").into_bytes(),
-            event_payload_value::Client(c) => {
-                let name = (*c.as_ptr()).name;
-                if name.is_null() {
-                    b"(null)".to_vec()
-                } else {
-                    CStr::from_ptr(name.cast()).to_bytes().to_vec()
-                }
-            }
-            event_payload_value::Session(s) => format!("${}", (*s.as_ptr()).id).into_bytes(),
-            event_payload_value::Window(w) => format!("@{}", (*w.as_ptr()).id).into_bytes(),
-            event_payload_value::Pane(wp) => format!("%{}", (*wp.as_ptr()).id).into_bytes(),
-            event_payload_value::Pointer(ptr) => format!("{:p}", *ptr).into_bytes(),
-        }
+fn event_payload_item_print(value: &event_payload_value) -> Vec<u8> {
+    match value {
+        event_payload_value::String(s) => s.as_bytes().to_vec(),
+        event_payload_value::Time(t) => format!("{t}").into_bytes(),
+        event_payload_value::Int(n) => format!("{n}").into_bytes(),
+        event_payload_value::Uint(n) => format!("{n}").into_bytes(),
+        event_payload_value::Client(c) => client_name_bytes(c.id()),
+        event_payload_value::Session(s) => format!("${}", s.id().0).into_bytes(),
+        event_payload_value::Window(w) => format!("@{}", w.id().0).into_bytes(),
+        event_payload_value::Pane(wp) => format!("%{}", wp.id().0).into_bytes(),
+        event_payload_value::Item(item) => format!("{}", item.0).into_bytes(),
+        event_payload_value::Sink(sink) => format!("{}", sink.0).into_bytes(),
     }
 }
 
 /// The names and texts of the items of a payload in order. The items whose names start with an
 /// underscore are private to the code and are left out.
-pub unsafe fn event_payload_texts(ep: &event_payload) -> Vec<(&str, Vec<u8>)> {
-    // SAFETY: see event_payload_item_print.
-    unsafe {
-        ep.items
-            .iter()
-            .filter(|(key, _)| !key.starts_with('_'))
-            .map(|(key, value)| (key.as_str(), event_payload_item_print(value)))
-            .collect()
-    }
+pub fn event_payload_texts(ep: &event_payload) -> Vec<(&str, Vec<u8>)> {
+    ep.items
+        .iter()
+        .filter(|(key, _)| !key.starts_with('_'))
+        .map(|(key, value)| (key.as_str(), event_payload_item_print(value)))
+        .collect()
 }
 
 /// Add the items of a payload as formats. The items whose names start with an underscore are
 /// private to the code and are left out; a session or window also adds its name.
-pub unsafe fn event_payload_add_formats(
-    ep: &event_payload,
-    ft: *mut format_tree,
-    prefix: Option<&str>,
-) {
+pub fn event_payload_add_formats(ep: &event_payload, ft: &mut FormatTree, prefix: Option<&str>) {
     let prefix = prefix.unwrap_or("");
-    // SAFETY: see event_payload_item_print.
-    unsafe {
-        for (key, value) in &ep.items {
-            if key.starts_with('_') {
-                continue;
-            }
+    // The key is built in one buffer, and the tree copies it once.
+    let mut name_key = String::new();
+    for (key, value) in &ep.items {
+        if key.starts_with('_') {
+            continue;
+        }
 
-            let text = CString::new(event_payload_item_print(value)).unwrap_or_default();
-            format_add_cstr(ft, &format!("{prefix}{key}"), text.as_ptr().cast());
+        name_key.clear();
+        name_key.push_str(prefix);
+        name_key.push_str(key);
+        ft.put_vec(name_key.as_bytes(), event_payload_item_print(value));
 
-            match value {
-                event_payload_value::Session(s) => {
-                    format_add!(ft, &format!("{prefix}{key}_name"), "{}", (*s.as_ptr()).name);
+        // The value holds a reference, so the session or window is in its table.
+        match value {
+            event_payload_value::Session(s) => {
+                let name = with_state(|st| st.sessions.with_any(s.id(), |s| s.name.clone()));
+                if let Some(name) = name {
+                    name_key.push_str("_name");
+                    ft.add(name_key.as_bytes(), name);
                 }
-                event_payload_value::Window(w) => {
-                    format_add_cstr(ft, &format!("{prefix}{key}_name"), (*w.as_ptr()).name);
-                }
-                _ => (),
             }
+            event_payload_value::Window(w) => {
+                let name = with_state(|st| st.windows.with_any(w.id(), |w| w.name.clone()));
+                if let Some(name) = name {
+                    name_key.push_str("_name");
+                    ft.add_bytes(name_key.as_bytes(), name.to_bytes());
+                }
+            }
+            _ => (),
         }
     }
 }
 
 /// Log a payload.
-pub unsafe fn event_payload_log(ep: &event_payload, prefix: &str) {
-    // SAFETY: see event_payload_item_print.
-    unsafe {
-        let mut text = String::new();
-        for (key, value) in &ep.items {
-            if !text.is_empty() {
-                text.push_str(", ");
-            }
-            text.push_str(key);
-            text.push('=');
-            text.push_str(&String::from_utf8_lossy(&event_payload_item_print(value)));
+pub fn event_payload_log(ep: &event_payload, prefix: &str) {
+    let mut text = String::new();
+    for (key, value) in &ep.items {
+        if !text.is_empty() {
+            text.push_str(", ");
         }
-        log_debug!("{prefix}{text}");
+        text.push_str(key);
+        text.push('=');
+        text.push_str(&String::from_utf8_lossy(&event_payload_item_print(value)));
     }
+    log_debug!("{prefix}{text}");
 }
 
 #[cfg(test)]
@@ -420,8 +397,7 @@ mod tests {
 
     /// The text of an item that has no references.
     fn text(ep: &event_payload, name: &str) -> String {
-        // SAFETY: the item has no reference.
-        String::from_utf8(unsafe { event_payload_item_print(&ep.items[name]) }).unwrap()
+        String::from_utf8(event_payload_item_print(&ep.items[name])).unwrap()
     }
 
     #[test]
@@ -437,14 +413,31 @@ mod tests {
     }
 
     #[test]
-    fn pointer_item() {
+    fn item_item() {
         let mut ep = event_payload_create();
-        let mut x = 0u8;
-        let ptr: *mut c_void = (&raw mut x).cast();
-        assert!(event_payload_get_pointer(&ep, "_p").is_null());
-        event_payload_set_pointer(&mut ep, "_p", ptr);
-        assert_eq!(event_payload_get_pointer(&ep, "_p"), ptr);
-        assert_eq!(text(&ep, "_p"), format!("{ptr:p}"));
+        assert_eq!(event_payload_get_cmdq_item_id(&ep, "_p"), None);
+        event_payload_set_cmdq_item_id(&mut ep, "_p", CmdqItemId(5));
+        assert_eq!(
+            event_payload_get_cmdq_item_id(&ep, "_p"),
+            Some(CmdqItemId(5))
+        );
+        assert_eq!(text(&ep, "_p"), "5");
+        // Another type of item is not a command queue item.
+        event_payload_set_int(&mut ep, "_n", 5);
+        assert_eq!(event_payload_get_cmdq_item_id(&ep, "_n"), None);
+    }
+
+    #[test]
+    fn sink_item() {
+        let mut ep = event_payload_create();
+        assert_eq!(event_payload_get_sink(&ep, "_s"), None);
+        event_payload_set_sink(&mut ep, "_s", EventsSinkId(7));
+        assert_eq!(event_payload_get_sink(&ep, "_s"), Some(EventsSinkId(7)));
+        assert_eq!(event_payload_get_sink(&ep, "_none"), None);
+        assert_eq!(text(&ep, "_s"), "7");
+        // Another type of item is not a sink.
+        event_payload_set_int(&mut ep, "_n", 7);
+        assert_eq!(event_payload_get_sink(&ep, "_n"), None);
     }
 
     #[test]

@@ -3,13 +3,14 @@
 //! pure function builds the shell command (every value is quoted) and a pure function turns the
 //! result of the run (the exit code and the whole output) into the text of the block. The server
 //! never waits for a tool, and never reads a directory of a pane: the tool does, in a job.
-use crate::agent_sidebar::client_options;
+#![forbid(unsafe_code)]
+
+use crate::agent_sidebar::ClientOptions;
 use crate::bar_data::{
     Battery, data_name, flag_option, labelled, number_option, padded, parse_battery, parse_number,
     sys_path, text_option,
 };
 use crate::bar_plugin::{ToolResult, clean_text, expand_bytes, sh_quote, tool_result};
-use crate::options_::options_get_user;
 use crate::*;
 
 /// The platform that a command is made for. The builders take it as an argument, so the commands
@@ -70,8 +71,8 @@ impl Default for VcsOptions {
 }
 
 /// The first word of a symbol option (the value is split on spaces); no value is `default`.
-fn symbol_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
-    options_get_user(oo, name).map_or_else(
+fn symbol_option(oo: ClientOptions, name: &str, default: &str) -> Vec<u8> {
+    oo.user(name).map_or_else(
         || default.as_bytes().to_vec(),
         |value| {
             value
@@ -84,7 +85,7 @@ fn symbol_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
 }
 
 /// The options of a version control word.
-pub fn vcs_options(oo: &options, word: &str) -> VcsOptions {
+pub fn vcs_options(oo: ClientOptions, word: &str) -> VcsOptions {
     let opt = |name: &str| format!("@bar-{word}-{name}");
     VcsOptions {
         disable_status: flag_option(oo, &opt("disable-status"), false),
@@ -94,8 +95,9 @@ pub fn vcs_options(oo: &options, word: &str) -> VcsOptions {
         no_untracked: flag_option(oo, &opt("no-untracked-files"), false),
         show_remote: flag_option(oo, &opt("show-remote-status"), false),
         show_repo_name: flag_option(oo, &opt("show-repo-name"), false),
-        truncate: options_get_user(oo, &opt("truncate-length"))
-            .and_then(parse_number::<usize>)
+        truncate: oo
+            .user(&opt("truncate-length"))
+            .and_then(|text| parse_number::<usize>(&text))
             .filter(|&n| n > 0),
     }
 }
@@ -159,16 +161,42 @@ pub fn vcs_text(state: Option<&VcsState>, o: &VcsOptions) -> Vec<u8> {
         .join(&b' ')
 }
 
+/// The shell code after `git ... ` that puts in `"$@"` a `-c NAME=` (an empty command) for each
+/// filter command that the repository defines: in its config, a file that it includes or its
+/// worktree config, not in the global or system config (git-lfs is there). `git config` runs
+/// nothing. A name that `-c` cannot carry (a `=` in it), or a git that does not know
+/// `--show-scope` (before 2.26), ends the run: the word then shows no repository.
+const EMPTY_REPOSITORY_FILTERS: &str = concat!(
+    " config --show-scope --name-only --get-regexp '^filter\\..*\\.(clean|process|required)$')",
+    " || [ $? = 1 ] || exit 1; set --; IFS='\n'; set -f; for l in $k; do case ${l%%\t*} in",
+    " global|system) ;; *) case ${l#*\t} in *=*) exit 1 ;; esac;",
+    " set -- \"$@\" -c \"${l#*\t}=\" ;; esac; done; unset IFS; set +f; ",
+);
+
 /// The command of the git word for the directory. A failure of `rev-parse` (not a repository) ends
-/// it. `core.fsmonitor` is off so that a repository cannot start a daemon.
+/// it. The directory can come from an archive or from another person, so the files of the
+/// repository run no code there: `core.fsmonitor` is off (no daemon); the filters of the
+/// repository are empty (`EMPTY_REPOSITORY_FILTERS`); a submodule is not looked into, only its
+/// commit is compared (its own config can have filters); no transport is allowed (a partial clone
+/// fetches no missing object with the ssh command of the repository); `--no-optional-locks`
+/// writes no index, so no hook runs.
 pub fn git_command(dir: &[u8], no_untracked: bool) -> Vec<u8> {
     let dir = sh_quote(dir);
     let git = [&b"git -c core.fsmonitor=false -C "[..], &dir].concat();
-    let mut command = [&git[..], b" rev-parse --show-toplevel && ", &git[..]].concat();
-    command.extend_from_slice(b" --no-optional-locks status --porcelain --branch");
+    let mut command = [
+        &git[..],
+        b" rev-parse --show-toplevel && { k=$(",
+        &git,
+        EMPTY_REPOSITORY_FILTERS.as_bytes(),
+        &git,
+        b" -c protocol.allow=never \"$@\" --no-optional-locks status --porcelain --branch",
+        b" --ignore-submodules=dirty",
+    ]
+    .concat();
     if no_untracked {
         command.extend_from_slice(b" -uno");
     }
+    command.extend_from_slice(b"; }");
     command
 }
 
@@ -291,12 +319,31 @@ fn counted_state(branch: &[u8], dirty: bool, counts: &[u32], letters: &[char]) -
     }
 }
 
+/// The shell code before the hg word that ends the run (the word shows no repository) unless hg
+/// is 5.3 or later, the first release that knows `HGRCSKIPREPO`. `hg version` runs in `/`, out of
+/// any repository (hg reads the config of the repository of its directory for any command), and
+/// `HGPLAIN` keeps its text in English. A text that is not a version ends the run too.
+const HG_SKIPS_REPO_HGRC: &str = concat!(
+    "v=$(HGPLAIN=1 hg --cwd / version -q) || exit 1; v=${v##*version }; m=${v%%.*};",
+    " n=${v#*.}; n=${n%%[!0-9]*}; { [ \"$m\" -gt 5 ] || { [ \"$m\" -eq 5 ] && [ \"$n\" -ge 3 ]; }; }",
+    " 2>/dev/null || exit 1; ",
+);
+
 /// The command of the hg word for the directory (`--cwd`, not `-R`: hg finds the root from a
 /// subdirectory). `status` shows added, deleted, modified and removed files, and unknown ones
-/// unless `no_untracked`.
+/// unless `no_untracked`. `HGRCSKIPREPO` keeps hg from reading the `.hg/hgrc` of the repository:
+/// its hooks, aliases and extensions would run code in a directory that can come from another
+/// person. An hg before 5.3 does not know it, so the run ends first (`HG_SKIPS_REPO_HGRC`).
 pub fn hg_command(dir: &[u8], no_untracked: bool) -> Vec<u8> {
-    let hg = [&b"hg --cwd "[..], &sh_quote(dir)].concat();
-    let mut command = [&hg[..], b" branch && ", &hg[..], b" status -admr"].concat();
+    let hg = [&b"HGRCSKIPREPO=1 hg --cwd "[..], &sh_quote(dir)].concat();
+    let mut command = [
+        HG_SKIPS_REPO_HGRC.as_bytes(),
+        &hg,
+        b" branch && ",
+        &hg,
+        b" status -admr",
+    ]
+    .concat();
     if !no_untracked {
         command.push(b'u');
     }
@@ -1243,13 +1290,12 @@ pub fn tailscale_text(r: &ToolResult, label: Option<&[u8]>, verbose: bool) -> Ve
 // ---- The line builder ----
 
 /// The block text of a tool word for the client: padded and escaped, or empty when the word has
-/// nothing to show (then the bar draws nothing for it).
-///
-/// # Safety
-/// `c` is a valid client with a session; `ft` is a valid format tree of it, with no jobs.
-pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -> Vec<u8> {
-    // SAFETY: the caller gives a valid client.
-    let oo = unsafe { client_options(&*c) };
+/// nothing to show (then the bar draws nothing for it). `ft` is a format tree of the client, with
+/// no jobs.
+pub fn tool_markup(word: BarWord, c: ClientId, ft: &FormatTree) -> Vec<u8> {
+    let Some(oo) = with_client(c, ClientOptions::of) else {
+        return Vec::new();
+    };
     let name = data_name(word);
     let opt = |suffix: &str| format!("@bar-{name}-{suffix}");
     let default_interval = match word {
@@ -1257,8 +1303,7 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
         _ => DEFAULT_INTERVAL,
     };
     let interval: u64 = number_option(oo, &opt("interval"), default_interval);
-    // SAFETY: the caller gives a valid tree.
-    let dir = unsafe { expand_bytes(ft, b"#{pane_current_path}") };
+    let dir = expand_bytes(ft, b"#{pane_current_path}");
     // These words run in the directory of the session (see `start_run`), not in that of the pane.
     let needs_dir = !matches!(
         word,
@@ -1280,10 +1325,7 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
     if needs_dir && dir.is_empty() {
         return Vec::new();
     }
-    let run = |command: &[u8]| {
-        // SAFETY: the caller gives a valid client.
-        unsafe { tool_result(name.as_bytes(), command, interval, c) }
-    };
+    let run = |command: &[u8]| tool_result(name.as_bytes(), command, interval, c);
     let text = match word {
         BarWord::Git => {
             let o = vcs_options(oo, name);
@@ -1428,11 +1470,20 @@ mod tests {
 
     #[test]
     fn git_command_quotes_the_dir() {
+        let command = git_command(b"/tmp/a b", false);
+        // rev-parse, config and status: each gets the directory as one word.
         assert_eq!(
-            git_command(b"/tmp/a b", false),
-            b"git -c core.fsmonitor=false -C '/tmp/a b' rev-parse --show-toplevel && git -c core.fsmonitor=false -C '/tmp/a b' --no-optional-locks status --porcelain --branch".to_vec()
+            command
+                .windows(14)
+                .filter(|w| w == b"-C '/tmp/a b' ")
+                .count(),
+            3
         );
-        assert!(git_command(b"/r", true).ends_with(b" status --porcelain --branch -uno"));
+        assert!(command.starts_with(
+            b"git -c core.fsmonitor=false -C '/tmp/a b' rev-parse --show-toplevel && "
+        ));
+        assert!(command.ends_with(b" --branch --ignore-submodules=dirty; }"));
+        assert!(git_command(b"/r", true).ends_with(b" --ignore-submodules=dirty -uno; }"));
         // A quote in the directory stays inside the word.
         assert!(
             git_command(b"/it's", false)
@@ -1541,13 +1592,17 @@ mod tests {
     fn hg_command_quotes_the_dir() {
         assert_eq!(
             hg_command(b"/r", false),
-            b"hg --cwd '/r' branch && hg --cwd '/r' status -admru".to_vec()
+            [
+                HG_SKIPS_REPO_HGRC.as_bytes(),
+                b"HGRCSKIPREPO=1 hg --cwd '/r' branch && HGRCSKIPREPO=1 hg --cwd '/r' status -admru"
+            ]
+            .concat()
         );
-        assert_eq!(
-            hg_command(b"/r", true),
-            b"hg --cwd '/r' branch && hg --cwd '/r' status -admr".to_vec()
+        assert!(hg_command(b"/r", true).ends_with(b" status -admr"));
+        assert!(
+            hg_command(b"/it's", false)[HG_SKIPS_REPO_HGRC.len()..]
+                .starts_with(b"HGRCSKIPREPO=1 hg --cwd '/it'\\''s' branch")
         );
-        assert!(hg_command(b"/it's", false).starts_with(b"hg --cwd '/it'\\''s' branch"));
     }
 
     #[test]

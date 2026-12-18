@@ -8,6 +8,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMP=$(mktemp -d) || exit 1
 TMUX_TMPDIR="$TMP"
 export TMUX_TMPDIR
@@ -48,8 +49,8 @@ wait_mode()
 
 start_client()
 {
-	$TMUX kill-server 2>/dev/null
-	$OUT kill-server 2>/dev/null
+	stop_server $OUT
+	stop_server $TMUX
 	$TMUX new-session -d -s cm -n main -x 80 -y 40 'cat' ||
 		fail "new-session failed"
 	$OUT new-session -d -s out -x 80 -y 40 "env TERM=xterm-256color $TMUX -u attach -t cm" ||

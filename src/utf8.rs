@@ -11,27 +11,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    fmt::{self, Display},
-    ops::RangeInclusive,
-    slice,
-};
+#![forbid(unsafe_code)]
 
-use crate::compat::vis;
-use crate::libc::{memcpy, memset};
-use crate::options_::{
-    options_array_first, options_array_item_value, options_array_next, options_get,
-};
+use std::{cell::RefCell, collections::BTreeMap, ops::RangeInclusive};
+
+use crate::compat::vis__;
 use crate::*;
-
-#[cfg(feature = "utf8proc")]
-unsafe extern "C" {
-    fn utf8proc_wcwidth(_: wchar_t) -> i32;
-    fn utf8proc_mbtowc(_: *mut wchar_t, _: *const u8, _: usize) -> i32;
-    fn utf8proc_wctomb(_: *mut char, _: wchar_t) -> i32;
-}
 
 // A single UTF-8 character.
 pub(crate) type utf8_char = c_uint;
@@ -50,6 +35,18 @@ pub(crate) struct utf8_data {
     pub(crate) size: u8, /* TODO check the codebase for things checking if size == 0, which is the sentinal value */
     /// 0xff if invalid
     pub(crate) width: u8,
+}
+
+/// All zero: no character (size 0 is the end mark of a `utf8_data` array).
+impl Default for utf8_data {
+    fn default() -> Self {
+        Self {
+            data: [0; UTF8_SIZE],
+            have: 0,
+            size: 0,
+            width: 0,
+        }
+    }
 }
 
 impl utf8_data {
@@ -104,63 +101,56 @@ static UTF8_DEFAULT_WIDE: [wchar_t; 136] = [
     0x1FAF3, 0x1FAF4, 0x1FAF5, 0x1FAF6, 0x1FAF7, 0x1FAF8,
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct utf8_item_index {
-    pub index: u32,
+/// The most characters that the intern table holds: the index has 24 bits.
+const UTF8_ITEM_LIMIT: usize = 0xffffff + 1;
+
+/// The tables of this thread. A character of more than 3 bytes does not fit in a `utf8_char`:
+/// it is kept here and its index is in the `utf8_char`. Do not call other code while the store
+/// is borrowed.
+struct Utf8Store {
+    /// The bytes of each item. The index of an item is its position, and an item is never removed.
+    items: Vec<Box<[u8]>>,
+    /// The index of each item, by its bytes.
+    by_data: BTreeMap<Box<[u8]>, u32>,
+    /// Width of single codepoints, from the default list and the codepoint-widths option.
+    widths: BTreeMap<wchar_t, u32>,
 }
 
-#[derive(Clone, Copy)] // TODO investigate manual clone
-pub struct utf8_item_data {
-    data: [MaybeUninit<u8>; UTF8_SIZE],
-    size: u8,
+/// How `Utf8Store::put` found the index.
+enum Utf8Put {
+    Found(u32),
+    Added(u32),
+    /// The table is full.
+    Full,
 }
 
-impl utf8_item_data {
-    fn new(bytes: &[u8]) -> Self {
-        assert!(bytes.len() <= UTF8_SIZE);
-
-        let mut data = [MaybeUninit::new(0); UTF8_SIZE];
-        for (i, ch) in bytes.iter().enumerate() {
-            data[i] = MaybeUninit::new(*ch);
-        }
+impl Utf8Store {
+    const fn new() -> Self {
         Self {
-            data,
-            size: bytes.len() as u8,
+            items: Vec::new(),
+            by_data: BTreeMap::new(),
+            widths: BTreeMap::new(),
         }
     }
-}
 
-impl Display for utf8_item_data {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            std::str::from_utf8(self.initialized_slice())
-                .unwrap_or("invalid utf8 in utf8_item_data"),
-        )
+    fn put(&mut self, bytes: &[u8]) -> Utf8Put {
+        if let Some(&index) = self.by_data.get(bytes) {
+            return Utf8Put::Found(index);
+        }
+        if self.items.len() >= UTF8_ITEM_LIMIT {
+            return Utf8Put::Full;
+        }
+        // The limit is 24 bits: the index fits in a u32.
+        let index = self.items.len() as u32;
+        let item: Box<[u8]> = bytes.into();
+        self.items.push(item.clone());
+        self.by_data.insert(item, index);
+        Utf8Put::Added(index)
     }
-}
-
-/// once stabilized use: <https://doc.rust-lang.org/std/primitive.slice.html#method.assume_init_ref>
-unsafe fn assume_init_ref<T>(data: &[MaybeUninit<T>]) -> &[T] {
-    unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len()) }
-}
-impl utf8_item_data {
-    fn initialized_slice(&self) -> &[u8] {
-        // SAFETY: type invariant utf8_item_data.data should be initialized until self.size
-        unsafe { assume_init_ref(&self.data[..self.size as usize]) }
-    }
-}
-
-impl_ord!(utf8_item_data as utf8_data_cmp);
-
-fn utf8_data_cmp(ui1: &utf8_item_data, ui2: &utf8_item_data) -> std::cmp::Ordering {
-    ui1.initialized_slice().cmp(ui2.initialized_slice())
 }
 
 thread_local! {
-    static UTF8_DATA_TREE: RefCell<BTreeMap<utf8_item_data, utf8_item_index>> = const { RefCell::new(BTreeMap::new()) };
-    static UTF8_INDEX_TREE: RefCell<BTreeMap<utf8_item_index, utf8_item_data>> = const { RefCell::new(BTreeMap::new()) };
-    /// Width of single codepoints, from the default list and the codepoint-widths option.
-    static UTF8_WIDTH_CACHE: RefCell<BTreeMap<wchar_t, u32>> = const { RefCell::new(BTreeMap::new()) };
+    static UTF8_STORE: RefCell<Utf8Store> = const { RefCell::new(Utf8Store::new()) };
 }
 
 /// The most codepoints one entry of the codepoint-widths option may give (C has no limit and
@@ -218,39 +208,29 @@ fn utf8_parse_width_entry(s: &[u8]) -> Option<(RangeInclusive<wchar_t>, u32)> {
     Some((range, width))
 }
 
-/// Rebuild the cache of widths from the default list and the codepoint-widths option.
-pub unsafe fn utf8_update_width_cache() {
-    unsafe {
-        let mut cache = BTreeMap::new();
-        for wc in UTF8_DEFAULT_WIDE {
-            cache.insert(wc, 2);
-        }
-        // A regional indicator is one cell wide; two of them combine into a wide flag.
-        for wc in 0x1F1E6..=0x1F1FF {
-            cache.insert(wc, 1);
-        }
-
-        let o = options_get(&mut *GLOBAL_OPTIONS, "codepoint-widths");
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let s = (*options_array_item_value(a)).string;
-            // SAFETY: an array item of a string option holds a NUL-terminated string.
-            if let Some((range, width)) =
-                utf8_parse_width_entry(CStr::from_ptr(s.cast()).to_bytes())
-            {
-                for wc in range {
-                    log_debug!("Unicode width cache: {:08X}={}", wc, width);
-                    cache.insert(wc, width);
-                }
-            }
-            a = options_array_next(a);
-        }
-
-        UTF8_WIDTH_CACHE.with(|c| *c.borrow_mut() = cache);
+/// Rebuild the cache of widths from the default list and the entries of the codepoint-widths
+/// option.
+pub fn utf8_update_width_cache(entries: &[Vec<u8>]) {
+    let mut cache = BTreeMap::new();
+    for wc in UTF8_DEFAULT_WIDE {
+        cache.insert(wc, 2);
     }
-}
+    // A regional indicator is one cell wide; two of them combine into a wide flag.
+    for wc in 0x1F1E6..=0x1F1FF {
+        cache.insert(wc, 1);
+    }
 
-static mut UTF8_NEXT_INDEX: u32 = 0;
+    for entry in entries {
+        if let Some((range, width)) = utf8_parse_width_entry(entry) {
+            for wc in range {
+                log_debug!("Unicode width cache: {:08X}={}", wc, width);
+                cache.insert(wc, width);
+            }
+        }
+    }
+
+    UTF8_STORE.with(|store| store.borrow_mut().widths = cache);
+}
 
 fn utf8_get_size(uc: utf8_char) -> u8 {
     (((uc) >> 24) & 0x1f) as u8
@@ -266,100 +246,71 @@ fn utf8_set_width(width: u8) -> utf8_char {
     (width as utf8_char + 1) << 29
 }
 
-pub fn utf8_item_by_data(item: &utf8_item_data) -> Option<utf8_item_index> {
-    UTF8_DATA_TREE.with(|tree| tree.borrow().get(item).copied())
-}
-
-pub fn utf8_item_by_index(index: u32) -> Option<utf8_item_data> {
-    let ui = utf8_item_index { index };
-
-    UTF8_INDEX_TREE.with(|tree| tree.borrow().get(&ui).copied())
-}
-
-pub unsafe fn utf8_put_item(data: *const [u8; UTF8_SIZE], size: usize, index: *mut u32) -> i32 {
-    unsafe {
-        let ud = &utf8_item_data::new(slice::from_raw_parts(data.cast(), size));
-        let ui = utf8_item_by_data(ud);
-        if let Some(ui) = ui {
-            *index = ui.index;
+/// Give the index of a character of more than 3 bytes, or add it. `None` if there are no more
+/// indexes (or the bytes are more than a character holds).
+pub fn utf8_put_item(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() > UTF8_SIZE {
+        return None;
+    }
+    let put = UTF8_STORE.with(|store| store.borrow_mut().put(bytes));
+    match put {
+        Utf8Put::Found(index) => {
             log_debug!(
                 "utf8_put_item: found {1:0$} = {2}",
-                size,
-                _s((&raw const data).cast::<u8>()),
-                *index,
+                bytes.len(),
+                _b(bytes),
+                index
             );
-            return 0;
+            Some(index)
         }
-
-        if UTF8_NEXT_INDEX == 0xffffff + 1 {
-            return -1;
+        Utf8Put::Added(index) => {
+            log_debug!(
+                "utf8_put_item: added {1:0$} = {2}",
+                bytes.len(),
+                _b(bytes),
+                index
+            );
+            Some(index)
         }
-
-        let ui_index = utf8_item_index {
-            index: UTF8_NEXT_INDEX,
-        };
-        UTF8_NEXT_INDEX += 1;
-
-        let ui_data = *ud;
-        UTF8_INDEX_TREE.with(|tree| tree.borrow_mut().insert(ui_index, ui_data));
-        UTF8_DATA_TREE.with(|tree| tree.borrow_mut().insert(ui_data, ui_index));
-
-        *index = ui_index.index;
-        log_debug!(
-            "utf8_put_item: added {1:0$} = {2}",
-            size,
-            _s((&raw const data).cast::<u8>()),
-            *index,
-        );
-        0
+        Utf8Put::Full => None,
     }
 }
 
-pub unsafe fn utf8_from_data(ud: *const utf8_data, uc: *mut utf8_char) -> utf8_state {
-    unsafe {
-        let mut index: u32 = 0;
-        'fail: {
-            if (*ud).width > 2 {
-                fatalx_!("invalid UTF-8 width: {}", (*ud).width);
-            }
-
-            if (*ud).size > UTF8_SIZE as u8 {
-                break 'fail;
-            }
-            if (*ud).size <= 3 {
-                index = (((*ud).data[2] as u32) << 16)
-                    | (((*ud).data[1] as u32) << 8)
-                    | ((*ud).data[0] as u32);
-            } else if utf8_put_item(
-                (&raw const (*ud).data).cast(),
-                (*ud).size as usize,
-                &raw mut index,
-            ) != 0
-            {
-                break 'fail;
-            }
-            *uc = utf8_set_size((*ud).size) | utf8_set_width((*ud).width) | index;
-            log_debug!(
-                "utf8_from_data: ({0} {1} {3:2$}) -> {4:08x}",
-                (*ud).width,
-                (*ud).size,
-                (*ud).size as usize,
-                _s((&raw const (*ud).data).cast::<u8>()),
-                *uc,
-            );
-            return utf8_state::UTF8_DONE;
-        }
-
-        // fail:
-        *uc = if (*ud).width == 0 {
-            utf8_set_size(0) | utf8_set_width(0)
-        } else if (*ud).width == 1 {
-            utf8_set_size(1) | utf8_set_width(1) | 0x20
-        } else {
-            utf8_set_size(1) | utf8_set_width(1) | 0x2020
-        };
-        utf8_state::UTF8_ERROR
+/// The `utf8_char` of a character. `UTF8_ERROR` (and a space of its width as the `utf8_char`) if
+/// it does not fit.
+pub fn utf8_from_data(ud: &utf8_data) -> (utf8_state, utf8_char) {
+    if ud.width > 2 {
+        fatalx_!("invalid UTF-8 width: {}", ud.width);
     }
+
+    let index = if ud.size > UTF8_SIZE as u8 {
+        None
+    } else if ud.size <= 3 {
+        Some((u32::from(ud.data[2]) << 16) | (u32::from(ud.data[1]) << 8) | u32::from(ud.data[0]))
+    } else {
+        utf8_put_item(&ud.data[..usize::from(ud.size)])
+    };
+    if let Some(index) = index {
+        let uc = utf8_set_size(ud.size) | utf8_set_width(ud.width) | index;
+        log_debug!(
+            "utf8_from_data: ({0} {1} {3:2$}) -> {4:08x}",
+            ud.width,
+            ud.size,
+            usize::from(ud.size),
+            _b(&ud.data),
+            uc,
+        );
+        return (utf8_state::UTF8_DONE, uc);
+    }
+
+    let uc = if ud.width == 0 {
+        utf8_set_size(0) | utf8_set_width(0)
+    } else if ud.width == 1 {
+        utf8_set_size(1) | utf8_set_width(1) | 0x20
+    } else {
+        utf8_set_size(1) | utf8_set_width(1) | 0x2020
+    };
+    (utf8_state::UTF8_ERROR, uc)
 }
 
 pub fn utf8_to_data(uc: utf8_char) -> utf8_data {
@@ -376,10 +327,17 @@ pub fn utf8_to_data(uc: utf8_char) -> utf8_data {
         ud.data[0] = (uc & 0xff) as u8;
     } else {
         let index = uc & 0xffffff;
-        if let Some(ui) = utf8_item_by_index(index) {
-            ud.data[..ud.size as usize].copy_from_slice(ui.initialized_slice());
-        } else {
-            ud.data[..ud.size as usize].fill(b' ');
+        let size = ud.size as usize;
+        // The item is copied inside the borrow: no allocation, and no other code runs.
+        let found = UTF8_STORE.with(|store| match store.borrow().items.get(index as usize) {
+            Some(item) => {
+                ud.data[..size].copy_from_slice(item);
+                true
+            }
+            None => false,
+        });
+        if !found {
+            ud.data[..size].fill(b' ');
         }
     }
 
@@ -398,92 +356,89 @@ pub fn utf8_build_one(ch: c_uchar) -> u32 {
     utf8_set_size(1) | utf8_set_width(1) | ch as u32
 }
 
-pub unsafe fn utf8_set(ud: *mut utf8_data, ch: c_uchar) {
-    static EMPTY: utf8_data = utf8_data {
-        data: unsafe { zeroed() },
-        have: 1,
-        size: 1,
-        width: 1,
-    };
-
-    unsafe {
-        memcpy__(ud, &raw const EMPTY);
-        (*ud).data[0] = ch;
-    }
+/// Make `ud` the one byte character `ch` (width 1).
+pub fn utf8_set(ud: &mut utf8_data, ch: c_uchar) {
+    ud.data = [0; UTF8_SIZE];
+    ud.data[0] = ch;
+    ud.have = 1;
+    ud.size = 1;
+    ud.width = 1;
 }
 
-pub unsafe fn utf8_copy(to: *mut utf8_data, from: *const utf8_data) {
-    unsafe {
-        memcpy__(to, from);
-
-        for i in (*to).size..(UTF8_SIZE as u8) {
-            (*to).data[i as usize] = b'\0';
-        }
-    }
-}
-
-pub unsafe fn utf8_width(ud: *mut utf8_data, width: *mut i32) -> utf8_state {
-    unsafe {
-        let mut wc: wchar_t = 0;
-
-        if utf8_towc(ud, &raw mut wc) != utf8_state::UTF8_DONE {
-            return utf8_state::UTF8_ERROR;
-        }
-        if let Some(w) = UTF8_WIDTH_CACHE.with(|c| c.borrow().get(&wc).copied()) {
-            *width = w as i32;
-            log_debug!("cached width for {:08X} is {}", wc, *width);
-            return utf8_state::UTF8_DONE;
-        }
-        if cfg!(feature = "utf8proc") {
-            #[cfg(feature = "utf8proc")]
-            {
-                *width = utf8proc_wcwidth(wc);
-                log_debug!("utf8proc_wcwidth({:05X}) returned {}", wc, *width);
-            }
+/// Copy `from` to `to` and clear the bytes after its size.
+pub fn utf8_copy(to: &mut utf8_data, from: &utf8_data) {
+    // One store per 16 bytes, with the bytes after the size masked off: a variable length fill is
+    // a memset call, which is slow for a few bytes. A size of UTF8_SIZE or more clears nothing.
+    let size = from.size as usize;
+    let mask = |keep: usize| {
+        if keep >= 16 {
+            u128::MAX
         } else {
-            *width = wcwidth(wc);
-            log_debug!("wcwidth({:05X}) returned {}", wc, *width);
-            #[expect(clippy::bool_to_int_with_if, reason = "more readable this way")]
-            if *width < 0 {
-                *width = if (0x80..=0x9f).contains(&wc) { 0 } else { 1 };
-            }
+            (1u128 << (keep * 8)) - 1
         }
-        if *width >= 0 && *width <= 0xff {
-            return utf8_state::UTF8_DONE;
-        }
-        utf8_state::UTF8_ERROR
-    }
+    };
+    let (src, _) = from.data.as_chunks::<16>();
+    let (dst, _) = to.data.as_chunks_mut::<16>();
+    dst[0] = (u128::from_le_bytes(src[0]) & mask(size)).to_le_bytes();
+    dst[1] = (u128::from_le_bytes(src[1]) & mask(size.saturating_sub(16))).to_le_bytes();
+    to.have = from.have;
+    to.size = from.size;
+    to.width = from.width;
 }
 
-pub unsafe fn utf8_towc(ud: *const utf8_data, wc: *mut wchar_t) -> utf8_state {
-    unsafe {
-        #[cfg(feature = "utf8proc")]
-        let value = utf8proc_mbtowc(wc, (*ud).data.as_ptr().cast(), (*ud).size as usize);
-        #[cfg(not(feature = "utf8proc"))]
-        let value = mbtowc(wc, (*ud).data.as_ptr().cast(), (*ud).size as usize);
-
-        match value {
-            -1 => {
-                log_debug!(
-                    "UTF-8 {}, mbtowc() {}",
-                    String::from_utf8_lossy((*ud).initialized_slice()),
-                    errno!(),
-                );
-                mbtowc(null_mut(), null(), MB_CUR_MAX());
-                return utf8_state::UTF8_ERROR;
-            }
-            0 => return utf8_state::UTF8_ERROR,
-            _ => (),
-        }
-        log_debug!(
-            "UTF-8 {1:0$} is U+{2:06X}",
-            (*ud).size as usize,
-            _s((&raw const (*ud).data).cast::<u8>()),
-            *wc as u32,
-        );
+/// The width in cells of the character in `ud`, or `None` if it is not a character or has no
+/// valid width.
+pub fn utf8_width(ud: &utf8_data) -> Option<i32> {
+    let wc = utf8_towc(ud)?;
+    if let Some(width) = UTF8_STORE.with(|store| store.borrow().widths.get(&wc).copied()) {
+        log_debug!("cached width for {:08X} is {}", wc, width);
+        return Some(width as i32);
     }
+    #[cfg(feature = "utf8proc")]
+    let width = {
+        let width = crate::libc::utf8proc_width(wc);
+        log_debug!("utf8proc_wcwidth({:05X}) returned {}", wc, width);
+        width
+    };
+    #[cfg(not(feature = "utf8proc"))]
+    let width = {
+        let width = crate::libc::wcwidth(wc);
+        log_debug!("wcwidth({:05X}) returned {}", wc, width);
+        if width < 0 {
+            // A control character of C1 has no width, any other character that wcwidth does not
+            // know is one cell.
+            i32::from(!(0x80..=0x9f).contains(&wc))
+        } else {
+            width
+        }
+    };
+    (0..=0xff).contains(&width).then_some(width)
+}
 
-    utf8_state::UTF8_DONE
+/// The code point of the character in `ud`, or `None` if its bytes are not one character.
+pub fn utf8_towc(ud: &utf8_data) -> Option<wchar_t> {
+    // The size is a u8 but the data is UTF8_SIZE bytes: C would read past the end.
+    let bytes = &ud.data[..usize::from(ud.size).min(UTF8_SIZE)];
+    match mbrtowc(bytes) {
+        MbChar::Invalid(errno) => {
+            log_debug!(
+                "UTF-8 {}, mbtowc() {}",
+                String::from_utf8_lossy(bytes),
+                errno
+            );
+            None
+        }
+        MbChar::Nul => None,
+        MbChar::Char(wc) => {
+            log_debug!(
+                "UTF-8 {1:0$} is U+{2:06X}",
+                bytes.len(),
+                _b(bytes),
+                wc as u32
+            );
+            Some(wc)
+        }
+    }
 }
 
 /// Check for a Unicode whitespace character.
@@ -506,16 +461,13 @@ pub fn utf8_has_whitespace(ud: &utf8_data) -> bool {
                 return false;
             }
 
-            // SAFETY: utf8_data is plain bytes, all zero is valid.
-            let mut tmp: utf8_data = unsafe { std::mem::zeroed() };
+            let mut tmp = utf8_data::default();
             tmp.data[..size].copy_from_slice(&data[offset..offset + size]);
             tmp.size = size as u8;
             tmp.have = size as u8;
-            let mut wc: wchar_t = 0;
-            // SAFETY: tmp and wc are valid for the call.
-            if unsafe { utf8_towc(&tmp, &mut wc) } != utf8_state::UTF8_DONE {
+            let Some(wc) = utf8_towc(&tmp) else {
                 return false;
-            }
+            };
             (wc, size)
         };
         offset += size;
@@ -540,314 +492,130 @@ pub fn utf8_has_whitespace(ud: &utf8_data) -> bool {
     false
 }
 
-pub unsafe fn utf8_fromwc(wc: wchar_t, ud: *mut utf8_data) -> utf8_state {
-    unsafe {
-        let mut width: i32 = 0;
-
-        #[cfg(feature = "utf8proc")]
-        let size = utf8proc_wctomb((*ud).data.as_mut_ptr().cast(), wc);
-        #[cfg(not(feature = "utf8proc"))]
-        let size = wctomb((*ud).data.as_mut_ptr().cast(), wc);
-
-        if size < 0 {
-            log_debug!("UTF-8 {}, wctomb() {}", wc, errno!());
-            wctomb(null_mut(), 0);
+pub fn utf8_fromwc(wc: wchar_t, ud: &mut utf8_data) -> utf8_state {
+    let size = match wcrtomb(wc, &mut ud.data) {
+        Err(errno) => {
+            log_debug!("UTF-8 {}, wctomb() {}", wc, errno);
             return utf8_state::UTF8_ERROR;
         }
-        if size == 0 {
-            return utf8_state::UTF8_ERROR;
+        Ok(0) => return utf8_state::UTF8_ERROR,
+        Ok(size) => size,
+    };
+    ud.have = size as u8;
+    ud.size = size as u8;
+    match utf8_width(ud) {
+        Some(width) => {
+            ud.width = width as u8;
+            utf8_state::UTF8_DONE
         }
-        (*ud).have = size as u8;
-        (*ud).size = size as u8;
-        if utf8_width(ud, &raw mut width) == utf8_state::UTF8_DONE {
-            (*ud).width = width as u8;
-            return utf8_state::UTF8_DONE;
-        }
+        None => utf8_state::UTF8_ERROR,
     }
-    utf8_state::UTF8_ERROR
 }
 
-pub unsafe fn utf8_open(ud: *mut utf8_data, ch: c_uchar) -> utf8_state {
-    unsafe {
-        memset(ud.cast(), 0, size_of::<utf8_data>());
+/// Start a character with its first byte. `UTF8_ERROR` if the byte cannot start one: then `ud`
+/// is cleared and has no size.
+pub fn utf8_open(ud: &mut utf8_data, ch: c_uchar) -> utf8_state {
+    *ud = utf8_data::default();
 
-        (*ud).size = match ch {
-            0xc2..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf4 => 4,
-            _ => return utf8_state::UTF8_ERROR,
-        };
+    ud.size = match ch {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return utf8_state::UTF8_ERROR,
+    };
 
-        utf8_append(ud, ch);
-    }
+    utf8_append(&mut *ud, ch);
 
     utf8_state::UTF8_MORE
 }
 
-pub unsafe fn utf8_append(ud: *mut utf8_data, ch: c_uchar) -> utf8_state {
-    unsafe {
-        let mut width: i32 = 0;
-
-        if (*ud).have >= (*ud).size {
-            fatalx("UTF-8 character overflow");
-        }
-        if (*ud).size > UTF8_SIZE as u8 {
-            fatalx("UTF-8 character size too large");
-        }
-
-        if (*ud).have != 0 && (ch & 0xc0) != 0x80 {
-            (*ud).width = 0xff;
-        }
-
-        (*ud).data[(*ud).have as usize] = ch;
-        (*ud).have += 1;
-        if (*ud).have != (*ud).size {
-            return utf8_state::UTF8_MORE;
-        }
-
-        if (*ud).width == 0xff {
-            return utf8_state::UTF8_ERROR;
-        }
-        if utf8_width(ud, &raw mut width) != utf8_state::UTF8_DONE {
-            return utf8_state::UTF8_ERROR;
-        }
-        (*ud).width = width as u8;
+/// Add the next byte of a character that `utf8_open` started.
+pub fn utf8_append(ud: &mut utf8_data, ch: c_uchar) -> utf8_state {
+    if ud.have >= ud.size {
+        fatalx("UTF-8 character overflow");
     }
+    if ud.size > UTF8_SIZE as u8 {
+        fatalx("UTF-8 character size too large");
+    }
+
+    if ud.have != 0 && (ch & 0xc0) != 0x80 {
+        ud.width = 0xff;
+    }
+
+    // have is below size, and size is at most UTF8_SIZE: the checks above stop the process.
+    ud.data[ud.have as usize] = ch;
+    ud.have += 1;
+    if ud.have != ud.size {
+        return utf8_state::UTF8_MORE;
+    }
+
+    if ud.width == 0xff {
+        return utf8_state::UTF8_ERROR;
+    }
+    let Some(width) = utf8_width(ud) else {
+        return utf8_state::UTF8_ERROR;
+    };
+    ud.width = width as u8;
     utf8_state::UTF8_DONE
 }
 
-pub unsafe fn utf8_strvis(
-    mut dst: *mut u8,
-    mut src: *const u8,
-    len: usize,
-    flag: vis_flags,
-) -> usize {
-    unsafe {
-        let mut ud: utf8_data = zeroed();
-        let start = dst;
-        let end = src.add(len);
-        let mut more: utf8_state;
-
-        while src < end {
-            more = utf8_open(&raw mut ud, *src);
-            if more == utf8_state::UTF8_MORE {
-                loop {
-                    src = src.add(1);
-                    if src >= end || more != utf8_state::UTF8_MORE {
-                        break;
-                    }
-                    more = utf8_append(&raw mut ud, *src);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    // UTF-8 character finished.
-                    for i in 0..ud.size {
-                        *dst = ud.data[i as usize];
-                        dst = dst.add(1);
-                    }
-                    continue;
-                }
-                // Not a complete, valid UTF-8 character.
-                src = src.sub(ud.have as usize);
-            }
-            if flag.intersects(vis_flags::VIS_DQ) && *src == b'$' && src < end.sub(1) {
-                if (*src.add(1)).is_ascii_alphabetic() || *src.add(1) == b'_' || *src.add(1) == b'{'
-                {
-                    *dst = b'\\';
-                    dst = dst.add(1);
-                }
-                *dst = b'$';
-                dst = dst.add(1);
-            } else if src < end.sub(1) {
-                dst = vis(dst, *src as i32, flag, *src.add(1) as i32);
-            } else if src < end {
-                dst = vis(dst, *src as i32, flag, b'\0' as i32);
-            }
-            src = src.add(1);
+/// Add the bytes to `dst` with the bytes that are not printable encoded (as `vis`). A complete,
+/// valid UTF-8 character is kept as it is.
+pub fn utf8_strvis(dst: &mut Vec<u8>, src: &[u8], flag: vis_flags) {
+    let mut ud = utf8_data::default();
+    let mut i = 0;
+    while i < src.len() {
+        let (next, used) = utf8_decode(&src[i..], &mut ud);
+        if next == Utf8Next::Char {
+            dst.extend(ud.initialized_slice());
+            i += used;
+            continue;
         }
-        *dst = b'\0';
-        dst.addr() - start.addr()
-    }
-}
 
-pub unsafe fn utf8_strvis_(dst: &mut Vec<u8>, mut src: *const u8, len: usize, flag: vis_flags) {
-    unsafe {
-        let mut ud: utf8_data = zeroed();
-        let end = src.add(len);
-        let mut more: utf8_state;
-
-        while src < end {
-            more = utf8_open(&raw mut ud, *src);
-            if more == utf8_state::UTF8_MORE {
-                loop {
-                    src = src.add(1);
-                    if src >= end || more != utf8_state::UTF8_MORE {
-                        break;
-                    }
-                    more = utf8_append(&raw mut ud, *src);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    // UTF-8 character finished.
-                    dst.extend(ud.initialized_slice());
-                    continue;
-                }
-                // Not a complete, valid UTF-8 character.
-                src = src.sub(ud.have as usize);
-            }
-            if flag.intersects(vis_flags::VIS_DQ) && *src == b'$' && src < end.sub(1) {
-                if (*src.add(1)).is_ascii_alphabetic() || *src.add(1) == b'_' || *src.add(1) == b'{'
-                {
+        // Not a complete, valid UTF-8 character: encode the byte.
+        let c = src[i];
+        let following = src.get(i + 1).copied();
+        match following {
+            Some(n) if flag.intersects(vis_flags::VIS_DQ) && c == b'$' => {
+                if n.is_ascii_alphabetic() || n == b'_' || n == b'{' {
                     dst.push(b'\\');
                 }
                 dst.push(b'$');
-            } else if src < end.sub(1) {
-                vis__(dst, *src as i32, flag, *src.add(1) as i32);
-            } else if src < end {
-                vis__(dst, *src as i32, flag, b'\0' as i32);
             }
-            src = src.add(1);
+            _ => vis__(dst, c as i32, flag, following.unwrap_or(b'\0') as i32),
         }
+        i += 1;
     }
 }
 
-pub unsafe fn utf8_stravis(dst: *mut *mut u8, src: *const u8, flag: vis_flags) -> usize {
-    unsafe {
-        let buf = xreallocarray(null_mut(), 4, strlen(src) + 1);
-        let len = utf8_strvis(buf.as_ptr().cast(), src, strlen(src), flag);
-
-        *dst = xrealloc(buf.as_ptr(), len + 1).as_ptr().cast();
-        len
-    }
+/// The bytes with the bytes that are not printable encoded (see `utf8_strvis`).
+pub fn utf8_stravis(src: &[u8], flag: vis_flags) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::with_capacity(4 * (src.len() + 1));
+    utf8_strvis(&mut buf, src, flag);
+    buf.shrink_to_fit();
+    buf
 }
 
-pub unsafe fn utf8_stravis_(src: *const u8, flag: vis_flags) -> Vec<u8> {
-    unsafe {
-        let mut buf: Vec<u8> = Vec::with_capacity(4 * (strlen(src) + 1));
-        utf8_strvis_(&mut buf, src, strlen(src), flag);
-        buf.shrink_to_fit();
-        buf
-    }
-}
-
-pub unsafe fn utf8_stravisx(
-    dst: *mut *mut u8,
-    src: *const u8,
-    srclen: usize,
-    flag: vis_flags,
-) -> usize {
-    unsafe {
-        let buf = xreallocarray(null_mut(), 4, srclen + 1);
-        let len = utf8_strvis(buf.as_ptr().cast(), src, srclen, flag);
-
-        *dst = xrealloc(buf.as_ptr(), len + 1).as_ptr().cast();
-        len
-    }
-}
-
-pub unsafe fn utf8_isvalid(mut s: *const u8) -> bool {
-    unsafe {
-        let mut ud: utf8_data = zeroed();
-
-        let end = s.add(strlen(s));
-        while s < end {
-            let mut more = utf8_open(&raw mut ud, *s);
-            if more == utf8_state::UTF8_MORE {
-                while {
-                    s = s.add(1);
-                    s < end && more == utf8_state::UTF8_MORE
-                } {
-                    more = utf8_append(&raw mut ud, *s);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    continue;
-                }
-                return false;
-            }
-            if *s < 0x20 || *s > 0x7e {
-                return false;
-            }
-            s = s.add(1);
+/// The characters of the bytes. A byte that is not part of a complete, valid character is a
+/// one byte character of its own.
+pub fn utf8_from_bytes(mut s: &[u8]) -> Vec<utf8_data> {
+    let mut out = Vec::new();
+    while let Some(&first) = s.first() {
+        let mut ud = utf8_data::default();
+        let (next, used) = utf8_decode(s, &mut ud);
+        if next == Utf8Next::Byte {
+            utf8_set(&mut ud, first);
         }
+        out.push(ud);
+        s = &s[used..];
     }
-
-    true
+    out
 }
-
-pub unsafe fn utf8_sanitize(mut src: *const u8) -> *mut u8 {
-    unsafe {
-        let mut dst: *mut u8 = null_mut();
-        let mut n: usize = 0;
-        let mut ud: utf8_data = zeroed();
-
-        while *src != b'\0' {
-            dst = xreallocarray_(dst, n + 1).as_ptr();
-            let mut more = utf8_open(&raw mut ud, *src);
-            if more == utf8_state::UTF8_MORE {
-                while {
-                    src = src.add(1);
-                    *src != b'\0' && more == utf8_state::UTF8_MORE
-                } {
-                    more = utf8_append(&raw mut ud, *src);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    dst = xreallocarray_(dst, n + ud.width as usize).as_ptr();
-                    for _ in 0..ud.width {
-                        *dst.add(n) = b'_';
-                        n += 1;
-                    }
-                    continue;
-                }
-                src = src.sub(ud.have as usize);
-            }
-            if *src > 0x1f && *src < 0x7f {
-                *dst.add(n) = *src;
-                n += 1;
-            } else {
-                *dst.add(n) = b'_';
-                n += 1;
-            }
-            src = src.add(1);
-        }
-        dst = xreallocarray_(dst, n + 1).as_ptr();
-        *dst.add(n) = b'\0';
-        dst
-    }
-}
-
-pub unsafe fn utf8_fromcstr(mut src: *const u8) -> *mut utf8_data {
-    unsafe {
-        let mut dst: *mut utf8_data = null_mut();
-        let mut n = 0;
-
-        while *src != b'\0' {
-            dst = xreallocarray_(dst, n + 1).as_ptr();
-            let mut more = utf8_open(dst.add(n), *src);
-            if more == utf8_state::UTF8_MORE {
-                while {
-                    src = src.add(1);
-                    *src != b'\0' && more == utf8_state::UTF8_MORE
-                } {
-                    more = utf8_append(dst.add(n), *src);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    n += 1;
-                    continue;
-                }
-                src = src.sub((*dst.add(n)).have as usize);
-            }
-            utf8_set(dst.add(n), *src);
-            n += 1;
-            src = src.add(1);
-        }
-        dst = xreallocarray_(dst, n + 1).as_ptr();
-        (*dst.add(n)).size = 0;
-
-        dst
-    }
-}
-
 // this can handle the empty vec case
 // but perhaps an explicit check may speed up this common case
-pub fn utf8_to_string(src: &[utf8_data]) -> String {
+/// The bytes of the characters, as `utf8_tocstr` gives them. A character that a pane printed can
+/// be one that is not valid UTF-8 (U+110000), so the result is bytes, not a `String`.
+pub fn utf8_to_bytes(src: &[utf8_data]) -> Vec<u8> {
     let mut dst: Vec<u8> = Vec::new();
 
     for src in src {
@@ -862,122 +630,155 @@ pub fn utf8_to_string(src: &[utf8_data]) -> String {
         dst.extend(src.initialized_slice());
     }
 
-    String::from_utf8(dst).unwrap()
+    dst
 }
 
-pub unsafe fn utf8_cstrwidth(mut s: *const u8) -> u32 {
-    unsafe {
-        let mut tmp: utf8_data = zeroed();
+/// What `utf8_decode` found at the start of some bytes.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Utf8Next {
+    /// A complete, valid character: it is in the `utf8_data`.
+    Char,
+    /// The first byte is not part of a complete, valid character. It stands alone.
+    Byte,
+}
 
-        let mut width: u32 = 0;
-        while *s != b'\0' {
-            let mut more = utf8_open(&raw mut tmp, *s);
-            if more == utf8_state::UTF8_MORE {
-                while {
-                    s = s.add(1);
-                    *s != b'\0' && more == utf8_state::UTF8_MORE
-                } {
-                    more = utf8_append(&raw mut tmp, *s);
+/// Decode the character at the start of `s` (which is not empty) into `ud`. Gives what it found and
+/// the number of bytes that it took.
+fn utf8_decode(s: &[u8], ud: &mut utf8_data) -> (Utf8Next, usize) {
+    if let Some(&first) = s.first()
+        && utf8_open(ud, first) == utf8_state::UTF8_MORE
+    {
+        let mut more = utf8_state::UTF8_MORE;
+        let mut used = 0;
+        loop {
+            used += 1;
+            match s.get(used) {
+                Some(&byte) if more == utf8_state::UTF8_MORE => more = utf8_append(ud, byte),
+                _ => break,
+            }
+        }
+        if more == utf8_state::UTF8_DONE {
+            return (Utf8Next::Char, used);
+        }
+    }
+    (Utf8Next::Byte, 1)
+}
+
+/// Are the bytes valid UTF-8 characters and printable ASCII (no C0 or DEL)?
+pub fn utf8_isvalid(mut s: &[u8]) -> bool {
+    let mut ud = utf8_data::default();
+    while let Some(&first) = s.first() {
+        let (next, used) = utf8_decode(s, &mut ud);
+        if next == Utf8Next::Byte && !(0x20..=0x7e).contains(&first) {
+            return false;
+        }
+        s = &s[used..];
+    }
+    true
+}
+
+/// The bytes with each character that is not printable ASCII changed to underscores, as many as
+/// its width. A byte that is not part of a character is one underscore.
+pub fn utf8_sanitize(mut s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut ud = utf8_data::default();
+    while let Some(&first) = s.first() {
+        let (next, used) = utf8_decode(s, &mut ud);
+        match next {
+            Utf8Next::Char => out.resize(out.len() + usize::from(ud.width), b'_'),
+            Utf8Next::Byte => out.push(if first > 0x1f && first < 0x7f {
+                first
+            } else {
+                b'_'
+            }),
+        }
+        s = &s[used..];
+    }
+    out
+}
+
+/// The width of the bytes in cells.
+pub fn utf8_cstrwidth(mut s: &[u8]) -> u32 {
+    let mut ud = utf8_data::default();
+    let mut width: u32 = 0;
+    while let Some(&first) = s.first() {
+        let (next, used) = utf8_decode(s, &mut ud);
+        match next {
+            Utf8Next::Char => width += u32::from(ud.width),
+            Utf8Next::Byte => {
+                if first > 0x1f && first != 0x7f {
+                    width += 1;
                 }
-                if more == utf8_state::UTF8_DONE {
-                    width += tmp.width as u32;
-                    continue;
-                }
-                s = s.sub(tmp.have as usize);
             }
-            if *s > 0x1f && *s != 0x7f {
-                width += 1;
-            }
-            s = s.add(1);
         }
-        width
+        s = &s[used..];
     }
+    width
 }
 
-pub unsafe fn utf8_padcstr(s: *const u8, width: u32) -> *mut u8 {
-    unsafe {
-        let n = utf8_cstrwidth(s);
-        if n >= width {
-            return xstrdup(s).as_ptr();
-        }
-
-        let mut slen = strlen(s);
-        let out: *mut u8 = xmalloc(slen + 1 + (width - n) as usize).as_ptr().cast();
-        memcpy(out.cast(), s.cast(), slen);
-        let mut i = n;
-        while i < width {
-            *out.add(slen) = b' ';
-            slen += 1;
-            i += 1;
-        }
-        *out.add(slen) = b'\0';
-        out
+/// The bytes with spaces after them up to `width` cells.
+pub fn utf8_padcstr(s: &[u8], width: u32) -> Vec<u8> {
+    let n = utf8_cstrwidth(s);
+    let mut out = s.to_vec();
+    if n < width {
+        out.resize(s.len() + (width - n) as usize, b' ');
     }
+    out
 }
 
-pub unsafe fn utf8_rpadcstr(s: *const u8, width: u32) -> *mut u8 {
-    unsafe {
-        let n = utf8_cstrwidth(s);
-        if n >= width {
-            return xstrdup(s).as_ptr();
-        }
-
-        let slen = strlen(s);
-        let out: *mut u8 = xmalloc(slen + 1 + (width - n) as usize).as_ptr().cast();
-        let mut i = 0;
-        while i < width - n {
-            *out.add(i as usize) = b' ';
-            i += 1;
-        }
-        memcpy(out.add(i as usize).cast(), s.cast(), slen);
-        *out.add(i as usize + slen) = b'\0';
-        out
+/// The bytes with spaces before them up to `width` cells.
+pub fn utf8_rpadcstr(s: &[u8], width: u32) -> Vec<u8> {
+    let n = utf8_cstrwidth(s);
+    if n >= width {
+        return s.to_vec();
     }
+    let pad = (width - n) as usize;
+    let mut out = Vec::with_capacity(pad + s.len());
+    out.resize(pad, b' ');
+    out.extend_from_slice(s);
+    out
 }
 
-pub unsafe fn utf8_cstrhas(s: *const u8, ud: *const utf8_data) -> bool {
-    let mut found = false;
-
-    unsafe {
-        let copy = utf8_fromcstr(s);
-        let mut loop_ = copy;
-        while (*loop_).size != 0 {
-            if (*loop_).size != (*ud).size {
-                loop_ = loop_.add(1);
-                continue;
-            }
-            if memcmp(
-                (*loop_).data.as_ptr().cast(),
-                (*ud).data.as_ptr().cast(),
-                (*loop_).size as usize,
-            ) == 0
-            {
-                found = true;
-                break;
-            }
-            loop_ = loop_.add(1);
+/// Is the character `ud` one of the characters of the bytes? A byte that is not part of a
+/// character is a character of its own.
+pub fn utf8_cstrhas(mut s: &[u8], ud: &utf8_data) -> bool {
+    let want = ud.data.get(..usize::from(ud.size));
+    let mut tmp = utf8_data::default();
+    while let Some(&first) = s.first() {
+        let (next, used) = utf8_decode(s, &mut tmp);
+        let found = match next {
+            Utf8Next::Char => want == Some(tmp.initialized_slice()),
+            Utf8Next::Byte => want == Some(&[first][..]),
+        };
+        if found {
+            return true;
         }
-
-        free_(copy);
-
-        found
+        s = &s[used..];
     }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `utf8_strvis` and `utf8_strvis_` keep complete UTF-8 characters and encode the rest.
+    /// A pane can print U+110000 (f4 90 80 80): tmux keeps it, so the bytes of a line are not
+    /// always valid UTF-8. The array ends at the first character with size 0.
+    #[test]
+    fn to_bytes_keeps_a_character_that_is_not_valid_utf8() {
+        let a = utf8_data::new(*b"a", 1, 1, 1);
+        let big = utf8_data::new([0xf4, 0x90, 0x80, 0x80], 4, 4, 1);
+        assert!(std::str::from_utf8(&big.data[..4]).is_err());
+        assert_eq!(utf8_to_bytes(&[a, big, a]), b"a\xf4\x90\x80\x80a");
+        assert_eq!(utf8_to_bytes(&[a, utf8_data::default(), a]), b"a");
+        assert_eq!(utf8_to_bytes(&[]), b"");
+    }
+
+    /// `utf8_strvis` keeps complete UTF-8 characters and encodes the rest.
     #[test]
     fn strvis_keeps_utf8_characters() {
         let flag = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE;
-        // SAFETY: both locale names are NUL-terminated.
-        unsafe {
-            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
-                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
-            }
-        }
+        crate::libc::set_utf8_locale();
         for (src, want) in [
             ("a\u{e9}b", "a\u{e9}b"),
             ("x\u{4e2d}\u{6587}y", "x\u{4e2d}\u{6587}y"),
@@ -985,38 +786,43 @@ mod tests {
             ("a\x1bb", "a\\033b"),
             ("\u{4e2d}\x1b", "\u{4e2d}\\033"),
         ] {
-            let src = format!("{src}\0");
-            let mut buf = vec![0u8; src.len() * 4 + 1];
-            // SAFETY: src ends with NUL and buf has room for four bytes per input byte.
-            let n = unsafe {
-                utf8_strvis(
-                    buf.as_mut_ptr(),
-                    src.as_bytes().as_ptr(),
-                    src.len() - 1,
-                    flag,
-                )
-            };
-            assert_eq!(&buf[..n], want.as_bytes(), "{want:?}");
-
             let mut v = Vec::new();
-            // SAFETY: src ends with NUL.
-            unsafe { utf8_strvis_(&mut v, src.as_bytes().as_ptr(), src.len() - 1, flag) };
+            utf8_strvis(&mut v, src.as_bytes(), flag);
             assert_eq!(v, want.as_bytes(), "{want:?}");
+            assert_eq!(utf8_stravis(src.as_bytes(), flag), want.as_bytes());
         }
+    }
+
+    #[test]
+    fn strvis_encodes_bad_bytes_and_dollar() {
+        utf8_locale();
+        let vis = |src: &[u8], flag| {
+            let mut v = Vec::new();
+            utf8_strvis(&mut v, src, flag);
+            v
+        };
+        let flag = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE;
+        // A byte that is no character is encoded, and the bytes after it are read again.
+        assert_eq!(vis(b"a\xffb", flag), b"a\\377b");
+        assert_eq!(vis(b"\xc3(", flag), b"\\303(");
+        assert_eq!(vis(b"\xe4\xb8", flag), b"\\344\\270");
+        assert_eq!(vis(b"\0", flag), b"\\0");
+        // Octal digit after a NUL: the form has three digits.
+        assert_eq!(vis(b"\x001", flag), b"\\0001");
+        assert_eq!(vis(b"", flag), b"");
+        // A dollar before a name or a brace gets a backslash with VIS_DQ, and not at the end.
+        let dq = flag | vis_flags::VIS_DQ;
+        assert_eq!(vis(b"$a $_ ${ $1 $", dq), b"\\$a \\$_ \\${ $1 $");
+        assert_eq!(vis(b"$a", flag), b"$a");
+        assert_eq!(vis(b"say \"hi\"", dq), b"say \\\"hi\\\"");
     }
 
     /// `utf8_has_whitespace` finds the `White_Space` characters and nothing else.
     #[test]
     fn has_whitespace_finds_unicode_whitespace() {
-        // SAFETY: both locale names are NUL-terminated.
-        unsafe {
-            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
-                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
-            }
-        }
+        crate::libc::set_utf8_locale();
         let ud = |bytes: &[u8]| {
-            // SAFETY: utf8_data is plain bytes, all zero is valid.
-            let mut ud: utf8_data = unsafe { std::mem::zeroed() };
+            let mut ud = utf8_data::default();
             ud.data[..bytes.len()].copy_from_slice(bytes);
             ud.size = bytes.len() as u8;
             ud.have = bytes.len() as u8;
@@ -1124,5 +930,307 @@ mod tests {
     fn width_entry_splits_at_first_equals() {
         assert_eq!(utf8_parse_width_entry(b"==1"), None);
         assert_eq!(utf8_parse_width_entry(b"U+3d=2"), Some((0x3d..=0x3d, 2)));
+    }
+
+    #[test]
+    fn set_makes_a_one_byte_character() {
+        let mut ud = utf8_data::new(*b"\xe4\xb8\xad", 3, 3, 2);
+        utf8_set(&mut ud, b'x');
+        assert_eq!(ud.initialized_slice(), b"x");
+        assert_eq!((ud.have, ud.size, ud.width), (1, 1, 1));
+        // The old bytes are gone.
+        assert!(ud.data[1..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn copy_clears_the_bytes_after_the_size() {
+        let from = utf8_data::new(*b"\xe4\xb8\xad", 3, 3, 2);
+        let mut to = utf8_data::new(*b"abcdefgh", 8, 8, 1);
+        utf8_copy(&mut to, &from);
+        assert_eq!(to.initialized_slice(), from.initialized_slice());
+        assert_eq!((to.have, to.size, to.width), (3, 3, 2));
+        assert!(to.data[3..].iter().all(|&b| b == 0));
+        // A size of 32 or more has nothing to clear.
+        let full = utf8_data {
+            data: [b'z'; UTF8_SIZE],
+            size: UTF8_SIZE as u8,
+            ..Default::default()
+        };
+        utf8_copy(&mut to, &full);
+        assert_eq!(to.data, [b'z'; UTF8_SIZE]);
+    }
+
+    #[test]
+    fn default_is_the_empty_character() {
+        let ud = utf8_data::default();
+        assert_eq!((ud.have, ud.size, ud.width), (0, 0, 0));
+        assert_eq!(ud.data, [0; UTF8_SIZE]);
+    }
+
+    /// The cache takes the default wide list, then the entries of the option in order (the last
+    /// entry for a codepoint wins), and a new call replaces the whole cache.
+    #[test]
+    fn width_cache_follows_the_entries() {
+        let width = |wc: wchar_t| UTF8_STORE.with(|store| store.borrow().widths.get(&wc).copied());
+        utf8_update_width_cache(&[
+            b"U+3b1=2".to_vec(),
+            b"U+3b1-U+3b2=1".to_vec(),
+            b"bad".to_vec(),
+        ]);
+        assert_eq!(width(0x3b1), Some(1));
+        assert_eq!(width(0x3b2), Some(1));
+        assert_eq!(width(0x3b3), None);
+        assert_eq!(width(0x1F1E6), Some(1));
+        assert_eq!(width(0x1F385), Some(2));
+        utf8_update_width_cache(&[]);
+        assert_eq!(width(0x3b1), None);
+        assert_eq!(width(0x1F1FF), Some(1));
+    }
+
+    fn utf8_locale() {
+        crate::libc::set_utf8_locale();
+    }
+
+    #[test]
+    fn open_and_append_build_a_character() {
+        utf8_locale();
+        let mut ud = utf8_data::default();
+        // Two bytes: more, then done with the width of the character.
+        assert!(utf8_open(&mut ud, 0xc3) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0xa9) == utf8_state::UTF8_DONE);
+        assert_eq!(
+            (ud.initialized_slice(), ud.have, ud.width),
+            (&b"\xc3\xa9"[..], 2, 1)
+        );
+        // Four bytes of a wide character.
+        assert!(utf8_open(&mut ud, 0xf0) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0x9f) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0x98) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0x80) == utf8_state::UTF8_DONE);
+        assert_eq!((ud.size, ud.width), (4, 2));
+    }
+
+    #[test]
+    fn open_refuses_a_byte_that_starts_no_character() {
+        for ch in [b'a', 0x80, 0xc0, 0xc1, 0xf5, 0xff] {
+            let mut ud = utf8_data::new(*b"xyz", 3, 3, 1);
+            assert!(utf8_open(&mut ud, ch) == utf8_state::UTF8_ERROR);
+            assert_eq!((ud.have, ud.size, ud.width), (0, 0, 0));
+            assert_eq!(ud.data, [0; UTF8_SIZE]);
+        }
+    }
+
+    #[test]
+    fn append_of_a_bad_continuation_byte_is_an_error() {
+        utf8_locale();
+        let mut ud = utf8_data::default();
+        assert!(utf8_open(&mut ud, 0xe4) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, b'a') == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0xad) == utf8_state::UTF8_ERROR);
+        assert_eq!(ud.have, 3);
+        assert_eq!(ud.width, 0xff);
+    }
+
+    #[test]
+    fn put_item_gives_one_index_for_the_same_bytes() {
+        let a = utf8_put_item(b"abcd").unwrap();
+        let b = utf8_put_item(b"abcde").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(utf8_put_item(b"abcd"), Some(a));
+        assert_eq!(utf8_put_item(b"abcde"), Some(b));
+        // Too long for a character.
+        assert_eq!(utf8_put_item(&[b'x'; UTF8_SIZE + 1]), None);
+    }
+
+    #[test]
+    fn from_data_and_to_data_round_trip() {
+        // Up to 3 bytes: the bytes are in the utf8_char itself.
+        let small = utf8_data::new(*b"\xe4\xb8\xad", 3, 3, 2);
+        let (state, uc) = utf8_from_data(&small);
+        assert!(state == utf8_state::UTF8_DONE);
+        assert_eq!(uc, utf8_set_size(3) | utf8_set_width(2) | 0xad_b8_e4);
+        let back = utf8_to_data(uc);
+        assert_eq!(
+            (back.initialized_slice(), back.have, back.width),
+            (small.initialized_slice(), 3, 2)
+        );
+        // More than 3 bytes: the index of the item is in it.
+        let big = utf8_data::new(*b"e\xcc\x81xy", 5, 5, 1);
+        let (state, uc) = utf8_from_data(&big);
+        assert!(state == utf8_state::UTF8_DONE);
+        assert_eq!(utf8_get_size(uc), 5);
+        let back = utf8_to_data(uc);
+        assert_eq!(
+            (back.initialized_slice(), back.have, back.width),
+            (big.initialized_slice(), 5, 1)
+        );
+        // The same bytes give the same utf8_char.
+        assert_eq!(utf8_from_data(&big).1, uc);
+    }
+
+    #[test]
+    fn from_data_of_a_too_long_character_is_a_space() {
+        let mut ud = utf8_data {
+            size: UTF8_SIZE as u8 + 1,
+            ..Default::default()
+        };
+        for (width, want) in [(0, 0), (1, 0x20), (2, 0x2020)] {
+            ud.width = width;
+            let (state, uc) = utf8_from_data(&ud);
+            let tail = if width == 0 {
+                utf8_set_size(0) | utf8_set_width(0)
+            } else {
+                utf8_set_size(1) | utf8_set_width(1) | want
+            };
+            assert!(state == utf8_state::UTF8_ERROR);
+            assert_eq!(uc, tail);
+        }
+    }
+
+    #[test]
+    fn to_data_of_an_unknown_index_is_spaces() {
+        let uc = utf8_set_size(4) | utf8_set_width(1) | 0xfffff0;
+        let ud = utf8_to_data(uc);
+        assert_eq!((ud.initialized_slice(), ud.width), (&b"    "[..], 1));
+    }
+
+    #[test]
+    fn isvalid_takes_utf8_and_printable_ascii() {
+        utf8_locale();
+        for ok in ["", "abc", "a b~", "\u{e9}", "\u{4e2d}x", "\u{1f600}"] {
+            assert!(utf8_isvalid(ok.as_bytes()), "{ok:?}");
+        }
+        for bad in [
+            &b"a\x01"[..],
+            b"a\x7f",
+            b"\t",
+            b"\xff",
+            b"\x80",
+            b"\xc3",
+            b"\xe4\xb8",
+            b"a\xc3(",
+            b"\xed\xa0\x80",
+        ] {
+            assert!(!utf8_isvalid(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_changes_each_character_to_its_width_in_underscores() {
+        utf8_locale();
+        for (s, want) in [
+            (&b"abc d"[..], &b"abc d"[..]),
+            ("a\u{e9}b".as_bytes(), b"a_b"),
+            ("\u{4e2d}".as_bytes(), b"__"),
+            ("x\u{301}y".as_bytes(), b"xy"),
+            (b"a\x1bb", b"a_b"),
+            (b"a\tb\x7f", b"a_b_"),
+            (b"\xff", b"_"),
+            (b"a\xc3", b"a_"),
+            (b"\xe4\xb8x", b"__x"),
+            (b"", b""),
+        ] {
+            assert_eq!(utf8_sanitize(s), want, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn cstrwidth_counts_cells() {
+        utf8_locale();
+        for (s, want) in [
+            (&b""[..], 0),
+            (b"abc", 3),
+            ("\u{4e2d}a".as_bytes(), 3),
+            ("a\u{e9}".as_bytes(), 2),
+            ("\u{301}".as_bytes(), 0),
+            // A C0 byte and DEL have no width; a byte that is no character is one cell.
+            (b"\x01a\x7f", 1),
+            (b"\xffa", 2),
+            (b"\xe4\xb8", 2),
+        ] {
+            assert_eq!(utf8_cstrwidth(s), want, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn padding_adds_spaces_up_to_the_width() {
+        utf8_locale();
+        assert_eq!(utf8_padcstr(b"ab", 5), b"ab   ");
+        assert_eq!(utf8_rpadcstr(b"ab", 5), b"   ab");
+        assert_eq!(
+            utf8_padcstr("\u{4e2d}".as_bytes(), 4),
+            "\u{4e2d}  ".as_bytes()
+        );
+        assert_eq!(
+            utf8_rpadcstr("\u{4e2d}".as_bytes(), 4),
+            "  \u{4e2d}".as_bytes()
+        );
+        // Wide enough already: the same bytes.
+        assert_eq!(utf8_padcstr(b"abc", 3), b"abc");
+        assert_eq!(utf8_rpadcstr(b"abc", 2), b"abc");
+        assert_eq!(utf8_padcstr(b"", 2), b"  ");
+    }
+
+    #[test]
+    fn cstrhas_looks_for_a_character() {
+        utf8_locale();
+        let ud = |bytes: &[u8]| {
+            let mut ud = utf8_data::default();
+            ud.data[..bytes.len()].copy_from_slice(bytes);
+            ud.size = bytes.len() as u8;
+            ud.have = ud.size;
+            ud
+        };
+        let s = "a\u{4e2d}b\u{ff}".as_bytes();
+        assert!(utf8_cstrhas(s, &ud("\u{4e2d}".as_bytes())));
+        assert!(utf8_cstrhas(s, &ud(b"b")));
+        assert!(!utf8_cstrhas(s, &ud(b"z")));
+        // Part of a character is not the character.
+        assert!(!utf8_cstrhas(s, &ud(&"\u{4e2d}".as_bytes()[..2])));
+        // A byte that is no character is a character of its own.
+        assert!(utf8_cstrhas(b"a\xffb", &ud(b"\xff")));
+        // No character is no match.
+        assert!(!utf8_cstrhas(s, &ud(b"")));
+        assert!(!utf8_cstrhas(b"", &ud(b"a")));
+    }
+
+    #[test]
+    fn from_bytes_splits_characters() {
+        utf8_locale();
+        let chars = utf8_from_bytes("a\u{4e2d}\u{e9}".as_bytes());
+        let seen: Vec<(&[u8], u8)> = chars
+            .iter()
+            .map(|c| (c.initialized_slice(), c.width))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (&b"a"[..], 1),
+                ("\u{4e2d}".as_bytes(), 2),
+                ("\u{e9}".as_bytes(), 1)
+            ]
+        );
+        assert!(utf8_from_bytes(b"").is_empty());
+    }
+
+    #[test]
+    fn from_bytes_makes_a_character_of_a_bad_byte() {
+        utf8_locale();
+        // A stray continuation byte, a byte that is no lead byte, and a character that is cut:
+        // each byte is a character of width 1 and nothing is skipped.
+        for bytes in [&b"\x80"[..], b"\xff", b"\xc3", b"\xe4\xb8", b"\xc3("] {
+            let chars = utf8_from_bytes(bytes);
+            let back: Vec<u8> = chars
+                .iter()
+                .flat_map(|c| c.initialized_slice().to_vec())
+                .collect();
+            assert_eq!(back, bytes, "{bytes:?}");
+            assert!(
+                chars
+                    .iter()
+                    .all(|c| c.size == 1 && c.width == 1 && c.have == 1)
+            );
+        }
+        assert_eq!(utf8_from_bytes(b"\xc3(").len(), 2);
     }
 }

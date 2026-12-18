@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -52,11 +54,8 @@ fn history_path(setting: &[u8], home: Option<&[u8]>) -> Option<PathBuf> {
 
 /// Find the history file to load/save from/to.
 fn prompt_find_history_file() -> Option<PathBuf> {
-    // SAFETY: the options are read in the server thread only.
-    let setting = unsafe { options_get_string_(GLOBAL_OPTIONS, "history-file") };
-    // SAFETY: an option string is a valid C string.
-    let setting = unsafe { std::ffi::CStr::from_ptr(setting.cast()) }.to_bytes();
-    history_path(setting, find_home().map(std::ffi::CStr::to_bytes))
+    let setting = options_global_string("history-file");
+    history_path(&setting, find_home().map(std::ffi::CStr::to_bytes))
 }
 
 /// Add loaded history item to the appropriate list.
@@ -199,8 +198,7 @@ fn add(list: &mut Vec<Vec<u8>>, line: &[u8], hlimit: usize) {
 }
 
 fn history_limit() -> usize {
-    // SAFETY: the options are read in the server thread only.
-    let hlimit = unsafe { options_get_number_(GLOBAL_OPTIONS, "prompt-history-limit") };
+    let hlimit = options_global_number("prompt-history-limit");
     usize::try_from(hlimit).unwrap_or(0)
 }
 

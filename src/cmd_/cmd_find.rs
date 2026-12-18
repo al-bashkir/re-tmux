@@ -11,12 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::{
-    queue::tailq_first,
-    strlcat,
-    tree::{rb_foreach, rb_foreach_const, rb_max, rb_min},
-};
-use crate::libc::strcmp;
+
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 static CMD_FIND_SESSION_TABLE: [[&str; 2]; 0] = [];
@@ -47,1393 +44,1437 @@ static CMD_FIND_PANE_TABLE: [[&str; 2]; 15] = [
     ["{right-of}", "{right-of}"],
 ];
 
-pub unsafe fn cmd_find_inside_pane(c: *mut client) -> *mut window_pane {
+/// The pane that a client runs in: the pane with the tty of the client, or the pane of the
+/// `TMUX_PANE` variable of the client. A client that is not in the table is in no pane.
+pub fn cmd_find_inside_pane(c: ClientId) -> Option<PaneId> {
     let __func__ = "cmd_find_inside_pane";
-    unsafe {
-        if c.is_null() {
-            return null_mut();
-        }
 
-        let mut wp: *mut window_pane = all_panes()
-            .map(NonNull::as_ptr)
-            .find(|&wp| (*wp).fd != -1 && strcmp((*wp).tty.as_ptr(), (*c).ttyname) == 0)
-            .unwrap_or(null_mut());
+    let (ttyname, variable) = with_state(|st| {
+        st.clients.with_any(c, |c| {
+            (
+                c.ttyname.as_deref().unwrap_or_default().to_vec(),
+                c.environ_ref()
+                    .and_then(|env| env.find(b"TMUX_PANE"))
+                    .and_then(EnvironEntry::value)
+                    .map(<[u8]>::to_vec),
+            )
+        })
+    })?;
+    let mut found = all_pane_ids().find(|&wp| {
+        with_state(|st| {
+            st.panes
+                .with(wp, |wp| wp.has_pty() && until_nul(&wp.tty) == ttyname)
+        }) == Some(true)
+    });
 
-        if wp.is_null() {
-            let envent = environ_find((*c).environ, c!("TMUX_PANE"));
-            if !envent.is_null() {
-                wp = window_pane_find_by_id_str(&cstr_to_str(transmute_ptr((*envent).value)));
-            }
-        }
-        if !wp.is_null() {
-            log_debug!(
-                "{}: got pane %{} ({})",
-                __func__,
-                (*wp).id,
-                _s((*wp).tty.as_ptr())
-            );
-        }
-        wp
+    if found.is_none() {
+        // The variable is `%` and the number of a live pane.
+        found = variable
+            .and_then(|value| String::from_utf8(value).ok())
+            .and_then(|value| window_pane_find_by_id_str(&value));
     }
+    if let Some(wp) = found {
+        let tty = with_state(|st| st.panes.with_any(wp, |wp| wp.tty.to_vec())).unwrap_or_default();
+        log_debug!("{}: got pane %{} ({})", __func__, wp.0, _b(until_nul(&tty)));
+    }
+    found
 }
 
-pub unsafe fn cmd_find_client_better(c: *const client, than: *const client) -> i32 {
-    if than.is_null() {
-        return 1;
-    }
-    unsafe {
-        timer::new(&raw const (*c).activity_time).cmp(&timer::new(&raw const (*than).activity_time))
-            as i32
-    }
+/// The activity time of a client and its session.
+fn client_rank(c: ClientId) -> Option<(Option<SessionId>, (time_t, libc::suseconds_t))> {
+    with_state(|st| {
+        st.clients.with(c, |c| {
+            (
+                client_session_id(c),
+                (c.activity_time.tv_sec, c.activity_time.tv_usec),
+            )
+        })
+    })
 }
 
-pub unsafe fn cmd_find_best_client(mut s: *const session) -> *mut client {
-    unsafe {
-        if (*s).attached == 0 {
-            s = null();
-        }
+/// The best client of a session (or of all sessions if the session has no client attached): the
+/// one with the newest activity time. A client takes the place of the best so far only if it is
+/// later (as `cmd_find_client_better` of tmux 3.8).
+pub fn cmd_find_best_client_id(s: Option<SessionId>) -> Option<ClientId> {
+    let s =
+        s.filter(|&s| with_state(|st| st.sessions.with_any(s, |s| s.attached)).unwrap_or(0) != 0);
 
-        let mut c = null_mut();
-        for c_loop in all_clients().map(NonNull::as_ptr) {
-            if (*c_loop).session.is_null() {
-                continue;
-            }
-            if !s.is_null() && !std::ptr::eq((*c_loop).session, s) {
-                continue;
-            }
-            if cmd_find_client_better(c_loop, c) != 0 {
-                c = c_loop;
-            }
+    let mut best: Option<(ClientId, (time_t, libc::suseconds_t))> = None;
+    for c in all_client_ids() {
+        let Some((session, time)) = client_rank(c) else {
+            continue;
+        };
+        if session.is_none() || (s.is_some() && session != s) {
+            continue;
         }
-
-        c
+        if best.is_none_or(|(_, than)| time > than) {
+            best = Some((c, time));
+        }
     }
+    best.map(|(c, _)| c)
 }
 
-pub unsafe fn cmd_find_session_better(
-    s: *const session,
-    than: *const session,
-    flags: cmd_find_flags,
-) -> i32 {
-    if than.is_null() {
-        return 1;
-    }
+/// The attach count and activity time of a session.
+fn session_rank(s: SessionId) -> Option<(u32, (time_t, libc::suseconds_t))> {
+    with_state(|st| {
+        st.sessions.with_any(s, |s| {
+            (
+                s.attached,
+                (s.activity_time.tv_sec, s.activity_time.tv_usec),
+            )
+        })
+    })
+}
 
-    unsafe {
-        if flags.intersects(cmd_find_flags::CMD_FIND_PREFER_UNATTACHED) {
-            let attached = (*than).attached != 0;
-            if attached && (*s).attached == 0 {
-                return 1;
-            } else if !attached && (*s).attached != 0 {
-                return 0;
-            }
+/// True if session `s` is better than `than` (none is always worse).
+fn cmd_find_session_better(s: SessionId, than: Option<SessionId>, flags: cmd_find_flags) -> bool {
+    let Some(than) = than else {
+        return true;
+    };
+    let (Some((s_attached, s_time)), Some((than_attached, than_time))) =
+        (session_rank(s), session_rank(than))
+    else {
+        return false;
+    };
+
+    if flags.intersects(cmd_find_flags::CMD_FIND_PREFER_UNATTACHED) {
+        let attached = than_attached != 0;
+        if attached && s_attached == 0 {
+            return true;
+        } else if !attached && s_attached != 0 {
+            return false;
         }
-        (timer::new(&raw const (*s).activity_time) > timer::new(&raw const (*than).activity_time))
-            as i32
     }
+    s_time > than_time
 }
 
 /// Can this session be usefully targeted?
-unsafe fn cmd_find_session_valid(s: *mut session) -> bool {
-    unsafe {
-        session_alive(s)
-            && !(*s).curw.is_null()
-            && !(*(*s).curw).window.is_null()
-            && !(*(*(*s).curw).window).active.is_null()
-    }
+fn cmd_find_session_valid(s: SessionId) -> bool {
+    session_exists(s)
+        && session_curw(s)
+            .and_then(winlink_window)
+            .and_then(window_active_pane)
+            .is_some()
 }
 
-pub unsafe fn cmd_find_best_session(
-    slist: *const *mut session,
-    ssize: u32,
+/// The best of the sessions in `slist` (all sessions, in name order, if there is no list).
+pub fn cmd_find_best_session(
+    slist: Option<&[SessionId]>,
     flags: cmd_find_flags,
-) -> *mut session {
-    unsafe {
-        log_debug!("{}: {} sessions to try", "cmd_find_best_session", ssize);
+) -> Option<SessionId> {
+    log_debug!(
+        "{}: {} sessions to try",
+        "cmd_find_best_session",
+        slist.map_or(0, <[SessionId]>::len)
+    );
 
-        let mut s = null_mut();
-        if !slist.is_null() {
-            for i in 0..ssize {
-                if !cmd_find_session_valid(*slist.add(i as usize)) {
-                    continue;
-                }
-                if cmd_find_session_better(*slist.add(i as usize), s, flags) != 0 {
-                    s = *slist.add(i as usize);
-                }
-            }
-        } else {
-            for s_loop in all_sessions().map(std::ptr::NonNull::as_ptr) {
-                if !cmd_find_session_valid(s_loop) {
-                    continue;
-                }
-                if cmd_find_session_better(s_loop, s, flags) != 0 {
-                    s = s_loop;
-                }
-            }
+    let mut best = None;
+    let mut consider = |s: SessionId| {
+        if cmd_find_session_valid(s) && cmd_find_session_better(s, best, flags) {
+            best = Some(s);
         }
+    };
+    match slist {
+        Some(slist) => slist.iter().copied().for_each(&mut consider),
+        None => all_session_ids().for_each(&mut consider),
+    }
+    best
+}
 
-        s
+impl cmd_find_state {
+    /// Find the best session that has the window of the state, and its winlink. Returns false if
+    /// no session has the window.
+    pub fn best_session_with_window(&mut self) -> bool {
+        let __func__ = "cmd_find_best_session_with_window";
+        let Some(w) = self.w else {
+            return false;
+        };
+        log_debug!("{}: window is @{}", __func__, w.0);
+
+        let slist: Vec<SessionId> = all_session_ids()
+            .filter(|&s| session_has_window(s, w))
+            .collect();
+        if slist.is_empty() {
+            return false;
+        }
+        self.s = cmd_find_best_session(Some(&slist), self.flags);
+        self.s.is_some() && self.best_winlink_with_window()
+    }
+
+    /// Find the winlink of the session of the state that shows the window of the state: the
+    /// current winlink if it does, else the first. Returns false if there is none.
+    pub fn best_winlink_with_window(&mut self) -> bool {
+        let __func__ = "cmd_find_best_winlink_with_window";
+        let (Some(s), Some(w)) = (self.s, self.w) else {
+            return false;
+        };
+        log_debug!("{}: window is @{}", __func__, w.0);
+
+        let curw = session_curw(s).filter(|&wl| winlink_window(wl) == Some(w));
+        let Some(wl) = curw.or_else(|| session_winlink_for_window(s, w)) else {
+            return false;
+        };
+        self.wl = Some(wl);
+        self.idx = winlink_idx(wl).unwrap_or(-1);
+        true
     }
 }
 
-pub unsafe fn cmd_find_best_session_with_window(fs: *mut cmd_find_state) -> i32 {
-    let __func__ = "cmd_find_best_session_with_window";
-    unsafe {
-        let mut slist: *mut *mut session = null_mut();
-        log_debug!("{}: window is @{}", __func__, (*(*fs).w).id);
-
-        'fail: {
-            let mut ssize: u32 = 0;
-            for s in all_sessions().map(NonNull::as_ptr) {
-                if !session_has(s, (*fs).w) {
-                    continue;
-                }
-                slist = xreallocarray_(slist, ssize as usize + 1).as_ptr();
-                *slist.add(ssize as usize) = s;
-                ssize += 1;
-            }
-            if ssize == 0 {
-                break 'fail;
-            }
-            (*fs).s = cmd_find_best_session(slist, ssize, (*fs).flags);
-            if (*fs).s.is_null() {
-                break 'fail;
-            }
-            free_(slist);
-            return cmd_find_best_winlink_with_window(fs);
-        }
-
-        // fail:
-        free_(slist);
-        -1
-    }
+/// The number in a name with a prefix (`$12`, `@3`, `%7`), or none if the name has no prefix or
+/// the number is not valid.
+fn cmd_find_parse_id(name: &[u8], prefix: u8) -> Option<u32> {
+    cmd_find_parse_num(name.strip_prefix(&[prefix])?, 0, u32::MAX)
 }
 
-pub unsafe fn cmd_find_best_winlink_with_window(fs: *mut cmd_find_state) -> i32 {
-    let __func__ = "cmd_find_best_winlink_with_window";
-    unsafe {
-        log_debug!("{}: window is @{}", __func__, (*(*fs).w).id);
-
-        let mut wl = null_mut();
-        if !(*(*fs).s).curw.is_null() && (*(*(*fs).s).curw).window == (*fs).w {
-            wl = (*(*fs).s).curw;
-        } else {
-            for wl_loop in rb_foreach(&raw mut (*(*fs).s).windows).map(NonNull::as_ptr) {
-                if (*wl_loop).window == (*fs).w {
-                    wl = wl_loop;
-                    break;
-                }
-            }
-        }
-        if wl.is_null() {
-            return -1;
-        }
-        (*fs).wl = wl;
-        (*fs).idx = (*(*fs).wl).idx;
-    }
-    0
+/// The number in the text, or none if it is not a number in the range. The text is a number only
+/// if it is valid UTF-8.
+fn cmd_find_parse_num<T>(text: &[u8], min: T, max: T) -> Option<T>
+where
+    T: Into<i64>,
+    i64: TryInto<T>,
+{
+    strtonum_(std::str::from_utf8(text).ok()?, min, max).ok()
 }
 
-pub fn cmd_find_map_table<'a>(table: &[[&'static str; 2]], s: &'a str) -> &'a str {
+/// The result of a search for one winlink by the name of its window.
+enum NameMatch {
+    None,
+    One,
+    Many,
+}
+
+/// True if the name of the window of a winlink passes the test.
+fn winlink_window_name_is(wl: WinlinkId, test: impl FnOnce(&CStr) -> bool) -> bool {
+    let Some(w) = winlink_window(wl) else {
+        return false;
+    };
+    with_state(|st| st.windows.with_any(w, |w| test(&w.name))) == Some(true)
+}
+
+/// True if the name of a session passes the test.
+fn session_name_is(s: SessionId, test: impl FnOnce(&str) -> bool) -> bool {
+    with_state(|st| st.sessions.with_any(s, |s| test(&s.name))) == Some(true)
+}
+
+/// The winlink at the head of the stack of last windows of a session.
+fn session_lastw_first_id(s: SessionId) -> Option<WinlinkId> {
+    with_state(|st| st.sessions.with_any(s, |s| s.lastw.first().copied())).flatten()
+}
+
+/// The first winlink of a session, in index order.
+fn session_winlink_first_id(s: SessionId) -> Option<WinlinkId> {
+    with_state(|st| {
+        st.sessions
+            .with_any(s, |s| s.windows.first().map(|(_, id)| id))
+    })
+    .flatten()
+}
+
+/// The last winlink of a session, in index order.
+fn session_winlink_last_id(s: SessionId) -> Option<WinlinkId> {
+    with_state(|st| {
+        st.sessions
+            .with_any(s, |s| s.windows.last().map(|(_, id)| id))
+    })
+    .flatten()
+}
+
+pub fn cmd_find_map_table<'a>(table: &[[&'static str; 2]], s: &'a [u8]) -> &'a [u8] {
     for entry in table {
-        if s == entry[0] {
-            return entry[1];
+        if s == entry[0].as_bytes() {
+            return entry[1].as_bytes();
         }
     }
     s
 }
 
-pub unsafe fn cmd_find_get_session(fs: *mut cmd_find_state, session: &str) -> i32 {
-    let __func__ = "cmd_find_get_session";
-    unsafe {
-        log_debug!("{}: {}", __func__, session);
+impl cmd_find_state {
+    /// Take a winlink as the target winlink (the state has none if `wl` is none): its index and
+    /// window too. Returns false if there is no winlink.
+    fn take_winlink(&mut self, wl: Option<WinlinkId>) -> bool {
+        self.wl = wl;
+        let Some(wl) = wl else {
+            return false;
+        };
+        self.idx = winlink_idx(wl).unwrap_or(-1);
+        self.w = winlink_window(wl);
+        true
+    }
 
-        if session.starts_with('$') {
-            (*fs).s = session_find_by_id_str(session);
-            if (*fs).s.is_null() {
-                return -1;
+    /// The winlink of the session whose window name passes the test. A second match is a failure,
+    /// and the state keeps the first.
+    fn match_window_name(&mut self, s: SessionId, test: impl Fn(&CStr) -> bool) -> NameMatch {
+        self.wl = None;
+        for wl in session_winlink_ids(s) {
+            if winlink_window_name_is(wl, &test) {
+                if self.wl.is_some() {
+                    return NameMatch::Many;
+                }
+                self.wl = Some(wl);
             }
-            return 0;
+        }
+        if self.wl.is_some() {
+            NameMatch::One
+        } else {
+            NameMatch::None
+        }
+    }
+
+    /// Find a session by ID, name, the session of a client, or the start of a name or a pattern
+    /// (as the C code does). Returns false if there is none or more than one.
+    pub fn get_session(&mut self, session: &[u8]) -> bool {
+        let __func__ = "cmd_find_get_session";
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(session));
+
+        if session.starts_with(b"$") {
+            self.s = cmd_find_parse_id(session, b'$')
+                .map(SessionId)
+                .filter(|&s| session_exists(s));
+            return self.s.is_some();
         }
 
-        (*fs).s = session_find(session); // TODO this is invalid casting away const
-        if !(*fs).s.is_null() {
-            return 0;
+        self.s = session_find_id(session);
+        if self.s.is_some() {
+            return true;
         }
 
-        let c = cmd_find_client(null_mut(), Some(session), 1);
-        if !c.is_null() && !(*c).session.is_null() {
-            (*fs).s = (*c).session;
-            return 0;
+        let c = cmd_find_client(None, Some(session), 1);
+        if let Some(s) = c
+            .and_then(|c| with_state(|st| st.clients.with_any(c, client_session_id)))
+            .flatten()
+        {
+            self.s = Some(s);
+            return true;
         }
 
-        if (*fs)
+        if self
             .flags
             .intersects(cmd_find_flags::CMD_FIND_EXACT_SESSION)
         {
-            return -1;
+            return false;
         }
 
+        // The start of a name, then a pattern: only one session may match.
         let session_c = CString::new(session).unwrap();
-
-        let mut s: *mut session = null_mut();
-        for s_loop in all_sessions().map(NonNull::as_ptr) {
-            if libc::strncmp(
-                session_c.as_ptr().cast(),
-                CString::new((*s_loop).name.to_string())
-                    .unwrap()
-                    .as_ptr()
-                    .cast(),
-                session.len(),
-            ) == 0
-            {
-                if !s.is_null() {
-                    return -1;
+        let one = |test: &dyn Fn(SessionId) -> bool| {
+            let mut found = None;
+            for s in all_session_ids() {
+                if test(s) {
+                    if found.is_some() {
+                        return Err(());
+                    }
+                    found = Some(s);
                 }
-                s = s_loop;
             }
+            Ok(found)
+        };
+        let Ok(found) = one(&|s| session_name_is(s, |n| n.as_bytes().starts_with(session))) else {
+            return false;
+        };
+        if found.is_some() {
+            self.s = found;
+            return true;
         }
-        if !s.is_null() {
-            (*fs).s = s;
-            return 0;
+        let Ok(found) = one(&|s| {
+            session_name_is(s, |n| {
+                CString::new(n).is_ok_and(|n| libc::fnmatch_c(&session_c, &n, 0))
+            })
+        }) else {
+            return false;
+        };
+        if found.is_some() {
+            self.s = found;
+            return true;
         }
-
-        s = null_mut();
-        for s_loop in all_sessions().map(NonNull::as_ptr) {
-            if libc::fnmatch(
-                session_c.as_ptr().cast(),
-                CString::new((*s_loop).name.to_string())
-                    .unwrap()
-                    .as_ptr()
-                    .cast(),
-                0,
-            ) == 0
-            {
-                if !s.is_null() {
-                    return -1;
-                }
-                s = s_loop;
-            }
-        }
-        if !s.is_null() {
-            (*fs).s = s;
-            return 0;
-        }
+        false
     }
-    -1
-}
 
-pub unsafe fn cmd_find_get_window(fs: *mut cmd_find_state, window: &str, only: bool) -> i32 {
-    let __func__ = "cmd_find_get_window";
-    unsafe {
-        log_debug!("{}: {}", __func__, window);
+    /// Find a window by ID, or in the session of `current`, or as a session (its current window).
+    /// Returns false if there is none.
+    pub fn get_window(&mut self, current: &Self, window: &[u8], only: bool) -> bool {
+        let __func__ = "cmd_find_get_window";
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(window));
 
-        if window.starts_with('@') {
-            (*fs).w = window_find_by_id_str(window);
-            if (*fs).w.is_null() {
-                return -1;
+        if window.starts_with(b"@") {
+            self.w = cmd_find_parse_id(window, b'@')
+                .map(WindowId)
+                .filter(|&w| window_exists(w));
+            if self.w.is_none() {
+                return false;
             }
-            return cmd_find_best_session_with_window(fs);
+            return self.best_session_with_window();
         }
 
-        (*fs).s = (*(*fs).current).s;
+        self.s = current.s;
 
-        if cmd_find_get_window_with_session(fs, window) == 0 {
-            return 0;
+        if self.get_window_with_session(window) {
+            return true;
         }
 
-        if !only && cmd_find_get_session(fs, window) == 0 {
-            (*fs).wl = (*(*fs).s).curw;
-            (*fs).w = (*(*fs).wl).window;
-            if !(*fs)
-                .flags
-                .intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX)
-            {
-                (*fs).idx = (*(*fs).wl).idx;
+        if !only && self.get_session(window) {
+            let wl = self.s.and_then(session_curw);
+            self.wl = wl;
+            self.w = wl.and_then(winlink_window);
+            if !self.flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
+                self.idx = wl.and_then(winlink_idx).unwrap_or(-1);
             }
-            return 0;
+            return true;
         }
+        false
     }
-    -1
-}
 
-pub unsafe fn cmd_find_get_window_with_session(fs: *mut cmd_find_state, window: &str) -> i32 {
-    let __func__ = "cmd_find_get_window_with_session";
-    unsafe {
-        log_debug!("{}: {}", __func__, window);
+    /// Find a window in the session of the state, by ID, offset (`+`, `-`), `!`, `^`, `$`,
+    /// index, name, the start of a name or a pattern. Returns false if there is none or more
+    /// than one.
+    pub fn get_window_with_session(&mut self, window: &[u8]) -> bool {
+        let __func__ = "cmd_find_get_window_with_session";
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(window));
 
-        let exact = (*fs)
-            .flags
-            .intersects(cmd_find_flags::CMD_FIND_EXACT_WINDOW);
+        let exact = self.flags.intersects(cmd_find_flags::CMD_FIND_EXACT_WINDOW);
 
-        (*fs).wl = (*(*fs).s).curw;
-        (*fs).w = (*(*fs).wl).window;
+        let Some(s) = self.s else {
+            return false;
+        };
+        let curw = session_curw(s);
+        self.wl = curw;
+        self.w = curw.and_then(winlink_window);
 
-        if window.starts_with('@') {
-            (*fs).w = window_find_by_id_str(window);
-            if (*fs).w.is_null() || !session_has((*fs).s, (*fs).w) {
-                return -1;
+        if window.starts_with(b"@") {
+            self.w = cmd_find_parse_id(window, b'@')
+                .map(WindowId)
+                .filter(|&w| window_exists(w));
+            let Some(w) = self.w else {
+                return false;
+            };
+            if !session_has_window(s, w) {
+                return false;
             }
-            return cmd_find_best_winlink_with_window(fs);
+            return self.best_winlink_with_window();
         }
 
-        if !exact && (window.starts_with('+') || window.starts_with('-')) {
+        if !exact && (window.starts_with(b"+") || window.starts_with(b"-")) {
             let n = if window.len() > 1 {
-                let Ok(n) = strtonum_(&window[1..], 1, i32::MAX) else {
-                    return -1;
+                let Some(n) = cmd_find_parse_num(&window[1..], 1, i32::MAX) else {
+                    return false;
                 };
                 n
             } else {
                 1
             };
-            let s = (*fs).s;
-            if (*fs)
-                .flags
-                .intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX)
-            {
-                if window.starts_with('+') {
-                    if i32::MAX - (*(*s).curw).idx < n {
-                        return -1;
+            if self.flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
+                let curw_idx = curw.and_then(winlink_idx).unwrap_or(-1);
+                if window.starts_with(b"+") {
+                    if i32::MAX - curw_idx < n {
+                        return false;
                     }
-                    (*fs).idx = (*(*s).curw).idx + n;
+                    self.idx = curw_idx + n;
                 } else {
-                    if n > (*(*s).curw).idx {
-                        return -1;
+                    if n > curw_idx {
+                        return false;
                     }
-                    (*fs).idx = (*(*s).curw).idx - n;
+                    self.idx = curw_idx - n;
                 }
-                return 0;
+                return true;
             }
-            if window.starts_with('+') {
-                (*fs).wl = winlink_next_by_number((*s).curw, s, n);
-            } else {
-                (*fs).wl = winlink_previous_by_number((*s).curw, s, n);
-            }
-            if !(*fs).wl.is_null() {
-                (*fs).idx = (*(*fs).wl).idx;
-                (*fs).w = (*(*fs).wl).window;
-                return 0;
+            let wl = curw.and_then(|curw| {
+                if window.starts_with(b"+") {
+                    winlink_next_by_number_id(curw, s, n)
+                } else {
+                    winlink_previous_by_number_id(curw, s, n)
+                }
+            });
+            if self.take_winlink(wl) {
+                return true;
             }
         }
 
         if !exact {
-            match window {
-                "!" => {
-                    (*fs).wl = tailq_first(&raw mut (*(*fs).s).lastw);
-                    if (*fs).wl.is_null() {
-                        return -1;
-                    }
-                    (*fs).idx = (*(*fs).wl).idx;
-                    (*fs).w = (*(*fs).wl).window;
-                    return 0;
-                }
-                "^" => {
-                    (*fs).wl = rb_min(&raw mut (*(*fs).s).windows);
-                    if (*fs).wl.is_null() {
-                        return -1;
-                    }
-                    (*fs).idx = (*(*fs).wl).idx;
-                    (*fs).w = (*(*fs).wl).window;
-                    return 0;
-                }
-                "$" => {
-                    (*fs).wl = rb_max(&raw mut (*(*fs).s).windows);
-                    if (*fs).wl.is_null() {
-                        return -1;
-                    }
-                    (*fs).idx = (*(*fs).wl).idx;
-                    (*fs).w = (*(*fs).wl).window;
-                    return 0;
-                }
-                _ => (),
+            let wl = match window {
+                b"!" => Some(session_lastw_first_id(s)),
+                b"^" => Some(session_winlink_first_id(s)),
+                b"$" => Some(session_winlink_last_id(s)),
+                _ => None,
+            };
+            if let Some(wl) = wl {
+                return self.take_winlink(wl);
             }
         }
 
-        #[expect(clippy::allow_attributes)]
-        #[allow(
-            clippy::collapsible_if,
-            reason = "collapsing doesn't work with if let; false positive"
-        )]
-        if !window.starts_with('+') && !window.starts_with('-') {
-            if let Ok(idx) = strtonum_(window, 0, i32::MAX) {
-                (*fs).wl = winlink_find_by_index(&raw mut (*(*fs).s).windows, idx);
-                if !(*fs).wl.is_null() {
-                    (*fs).idx = (*(*fs).wl).idx;
-                    (*fs).w = (*(*fs).wl).window;
-                    return 0;
-                }
-                if (*fs)
-                    .flags
-                    .intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX)
-                {
-                    (*fs).idx = idx;
-                    return 0;
-                }
+        if !window.starts_with(b"+")
+            && !window.starts_with(b"-")
+            && let Some(idx) = cmd_find_parse_num(window, 0, i32::MAX)
+        {
+            if self.take_winlink(session_winlink_at(s, idx)) {
+                return true;
+            }
+            if self.flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
+                self.idx = idx;
+                return true;
             }
         }
 
-        (*fs).wl = null_mut();
-        for wl in rb_foreach(&raw mut (*(*fs).s).windows).map(NonNull::as_ptr) {
-            if streq_((*(*wl).window).name, window) {
-                if !(*fs).wl.is_null() {
-                    return -1;
-                }
-                (*fs).wl = wl;
-            }
-        }
-
-        if !(*fs).wl.is_null() {
-            (*fs).idx = (*(*fs).wl).idx;
-            (*fs).w = (*(*fs).wl).window;
-            return 0;
+        match self.match_window_name(s, |name| name.to_bytes() == window) {
+            NameMatch::Many => return false,
+            NameMatch::One => return self.take_winlink(self.wl),
+            NameMatch::None => (),
         }
 
         if exact {
-            return -1;
+            return false;
         }
         let window_c = CString::new(window).unwrap();
 
-        (*fs).wl = null_mut();
-        for wl in rb_foreach(&raw mut (*(*fs).s).windows).map(NonNull::as_ptr) {
-            #[expect(clippy::disallowed_methods)]
-            if libc::strncmp(window.as_ptr().cast(), (*(*wl).window).name, window.len()) == 0 {
-                if !(*fs).wl.is_null() {
-                    return -1;
-                }
-                (*fs).wl = wl;
-            }
+        match self.match_window_name(s, |name| name.to_bytes().starts_with(window)) {
+            NameMatch::Many => return false,
+            NameMatch::One => return self.take_winlink(self.wl),
+            NameMatch::None => (),
         }
 
-        if !(*fs).wl.is_null() {
-            (*fs).idx = (*(*fs).wl).idx;
-            (*fs).w = (*(*fs).wl).window;
-            return 0;
-        }
-
-        (*fs).wl = null_mut();
-        for wl in rb_foreach(&raw mut (*(*fs).s).windows).map(NonNull::as_ptr) {
-            if libc::fnmatch(window_c.as_ptr().cast(), (*(*wl).window).name, 0) == 0 {
-                if !(*fs).wl.is_null() {
-                    return -1;
-                }
-                (*fs).wl = wl;
-            }
-        }
-
-        if !(*fs).wl.is_null() {
-            (*fs).idx = (*(*fs).wl).idx;
-            (*fs).w = (*(*fs).wl).window;
-            return 0;
+        match self.match_window_name(s, |name| libc::fnmatch_c(&window_c, name, 0)) {
+            NameMatch::Many => false,
+            NameMatch::One => self.take_winlink(self.wl),
+            NameMatch::None => false,
         }
     }
-    -1
-}
 
-pub unsafe fn cmd_find_get_pane(fs: *mut cmd_find_state, pane: &str, only: bool) -> i32 {
-    let __func__ = "cmd_find_get_pane";
-    unsafe {
-        log_debug!("{}: {}", __func__, pane);
+    /// Find a pane by ID, or in the window of `current`, or as a window (its active pane).
+    /// Returns false if there is none.
+    pub fn get_pane(&mut self, current: &Self, pane: &[u8], only: bool) -> bool {
+        let __func__ = "cmd_find_get_pane";
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(pane));
 
-        if pane.starts_with('%') {
-            (*fs).wp = window_pane_find_by_id_str(pane);
-            if (*fs).wp.is_null() {
-                return -1;
-            }
-            (*fs).w = (*(*fs).wp).window;
-            return cmd_find_best_session_with_window(fs);
+        if pane.starts_with(b"%") {
+            self.wp = cmd_find_parse_id(pane, b'%')
+                .map(PaneId)
+                .filter(|&wp| pane_exists(wp));
+            let Some(wp) = self.wp else {
+                return false;
+            };
+            self.w = pane_window_id(wp);
+            return self.best_session_with_window();
         }
 
-        (*fs).s = (*(*fs).current).s;
-        (*fs).wl = (*(*fs).current).wl;
-        (*fs).idx = (*(*fs).current).idx;
-        (*fs).w = (*(*fs).current).w;
+        self.s = current.s;
+        self.wl = current.wl;
+        self.idx = current.idx;
+        self.w = current.w;
 
-        if cmd_find_get_pane_with_window(fs, pane) == 0 {
-            return 0;
+        if self.get_pane_with_window(pane) {
+            return true;
         }
 
-        if !only && cmd_find_get_window(fs, pane, false) == 0 {
-            (*fs).wp = (*(*fs).w).active;
-            return 0;
+        if !only && self.get_window(current, pane, false) {
+            self.wp = self.w.and_then(window_active_pane);
+            return true;
         }
+        false
     }
-    -1
-}
 
-pub unsafe fn cmd_find_get_pane_with_session(fs: *mut cmd_find_state, pane: &str) -> i32 {
-    let __func__ = "cmd_find_get_pane_with_session";
-    unsafe {
-        log_debug!("{}: {}", __func__, pane);
+    /// Find a pane in the session of the state, by ID or as a pane of its current window.
+    pub fn get_pane_with_session(&mut self, pane: &[u8]) -> bool {
+        let __func__ = "cmd_find_get_pane_with_session";
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(pane));
 
-        if pane.starts_with('%') {
-            (*fs).wp = window_pane_find_by_id_str(pane);
-            if (*fs).wp.is_null() {
-                return -1;
-            }
-            (*fs).w = (*(*fs).wp).window;
-            return cmd_find_best_winlink_with_window(fs);
+        if pane.starts_with(b"%") {
+            self.wp = cmd_find_parse_id(pane, b'%')
+                .map(PaneId)
+                .filter(|&wp| pane_exists(wp));
+            let Some(wp) = self.wp else {
+                return false;
+            };
+            self.w = pane_window_id(wp);
+            return self.best_winlink_with_window();
         }
 
-        (*fs).wl = (*(*fs).s).curw;
-        (*fs).idx = (*(*fs).wl).idx;
-        (*fs).w = (*(*fs).wl).window;
+        let wl = self.s.and_then(session_curw);
+        self.wl = wl;
+        self.idx = wl.and_then(winlink_idx).unwrap_or(-1);
+        self.w = wl.and_then(winlink_window);
 
-        cmd_find_get_pane_with_window(fs, pane)
+        self.get_pane_with_window(pane)
     }
-}
 
-pub unsafe fn cmd_find_get_pane_with_window(fs: *mut cmd_find_state, pane: &str) -> i32 {
-    let __func__ = "cmd_find_get_pane_with_window";
-    unsafe {
-        log_debug!("{}: {}", __func__, pane);
+    /// Find a pane in the window of the state, by ID, `!`, a direction, offset (`+`, `-`), index
+    /// or content. Returns false if there is none.
+    pub fn get_pane_with_window(&mut self, pane: &[u8]) -> bool {
+        let __func__ = "cmd_find_get_pane_with_window";
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(pane));
 
-        if pane.starts_with('%') {
-            (*fs).wp = window_pane_find_by_id_str(pane);
-            if (*fs).wp.is_null() {
-                return -1;
-            }
-            if (*(*fs).wp).window != (*fs).w {
-                return -1;
-            }
-            return 0;
+        let Some(w) = self.w else {
+            return false;
+        };
+
+        if pane.starts_with(b"%") {
+            self.wp = cmd_find_parse_id(pane, b'%')
+                .map(PaneId)
+                .filter(|&wp| pane_exists(wp));
+            return self.wp.is_some_and(|wp| pane_window_id(wp) == Some(w));
         }
 
-        match pane {
-            "!" => {
-                (*fs).wp = tailq_first(&raw mut (*(*fs).w).last_panes);
-                if (*fs).wp.is_null() {
-                    return -1;
-                }
-                return 0;
+        let active = window_active_pane(w);
+        let direction = match pane {
+            b"!" => {
+                self.wp = pane_list_first(w, PaneList::LastPanes).map(|i| i.id);
+                return self.wp.is_some();
             }
-            "{up-of}" => {
-                (*fs).wp = window_pane_find_up((*(*fs).w).active);
-                if (*fs).wp.is_null() {
-                    return -1;
-                }
-                return 0;
-            }
-            "{down-of}" => {
-                (*fs).wp = window_pane_find_down((*(*fs).w).active);
-                if (*fs).wp.is_null() {
-                    return -1;
-                }
-                return 0;
-            }
-            "{left-of}" => {
-                (*fs).wp = window_pane_find_left((*(*fs).w).active);
-                if (*fs).wp.is_null() {
-                    return -1;
-                }
-                return 0;
-            }
-            "{right-of}" => {
-                (*fs).wp = window_pane_find_right((*(*fs).w).active);
-                if (*fs).wp.is_null() {
-                    return -1;
-                }
-                return 0;
-            }
-            _ => (),
+            b"{up-of}" => Some(window_pane_find_up_id as fn(PaneId) -> Option<PaneId>),
+            b"{down-of}" => Some(window_pane_find_down_id as fn(PaneId) -> Option<PaneId>),
+            b"{left-of}" => Some(window_pane_find_left_id as fn(PaneId) -> Option<PaneId>),
+            b"{right-of}" => Some(window_pane_find_right_id as fn(PaneId) -> Option<PaneId>),
+            _ => None,
+        };
+        if let Some(find) = direction {
+            self.wp = active.and_then(find);
+            return self.wp.is_some();
         }
 
-        if pane.starts_with('+') || pane.starts_with('-') {
+        if pane.starts_with(b"+") || pane.starts_with(b"-") {
             let n = if pane.len() > 1 {
-                let Ok(n) = strtonum_(&pane[1..], 1, i32::MAX) else {
-                    return -1;
+                let Some(n) = cmd_find_parse_num(&pane[1..], 1, i32::MAX) else {
+                    return false;
                 };
                 n as u32
             } else {
                 1
             };
-            let wp = (*(*fs).w).active;
-            if pane.starts_with('+') {
-                (*fs).wp = window_pane_next_by_number((*fs).w, wp, n);
+            self.wp = if pane.starts_with(b"+") {
+                window_pane_next_by_number_id(w, active, n)
             } else {
-                (*fs).wp = window_pane_previous_by_number((*fs).w, wp, n);
-            }
-            if !(*fs).wp.is_null() {
-                return 0;
-            }
-        }
-
-        if let Ok(idx) = strtonum_(pane, 0, i32::MAX) {
-            (*fs).wp = window_pane_at_index((*fs).w, idx as u32);
-            if !(*fs).wp.is_null() {
-                return 0;
+                window_pane_previous_by_number_id(w, active, n)
+            };
+            if self.wp.is_some() {
+                return true;
             }
         }
 
-        (*fs).wp = window_find_string((*fs).w, pane);
-        if !(*fs).wp.is_null() {
-            return 0;
+        if let Some(idx) = cmd_find_parse_num(pane, 0, i32::MAX) {
+            self.wp = window_pane_at_index_id(w, idx as u32);
+            if self.wp.is_some() {
+                return true;
+            }
+        }
+
+        self.wp = std::str::from_utf8(pane)
+            .ok()
+            .and_then(|pane| window_find_string_id(w, pane));
+        self.wp.is_some()
+    }
+}
+
+/// The live session with a name.
+fn session_find_id(name: &[u8]) -> Option<SessionId> {
+    // A name that is not valid UTF-8 is the name of no session.
+    let name = std::str::from_utf8(name).ok()?;
+    find_session_id_by_name(name)
+}
+
+/// The session, window and index of a winlink.
+fn winlink_parts(wl: WinlinkId) -> Option<(Option<SessionId>, Option<WindowId>, i32)> {
+    with_state(|st| {
+        st.winlinks.with(wl, |x| {
+            (x.session_id, x.window_ref.as_ref().map(Held::id), x.idx)
+        })
+    })
+}
+
+/// The active pane of a window.
+fn window_active_pane(w: WindowId) -> Option<PaneId> {
+    with_state(|st| st.windows.with_any(w, |w| w.active_id)).flatten()
+}
+
+/// The name of a session, written when a log line is formatted.
+struct SessionName(SessionId);
+
+impl std::fmt::Display for SessionName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        with_state(|st| st.sessions.with_any(self.0, |s| f.write_str(&s.name))).unwrap_or(Ok(()))
+    }
+}
+
+impl cmd_find_state {
+    /// The state of no target with these flags (no index).
+    pub fn cleared(flags: cmd_find_flags) -> Self {
+        Self {
+            flags,
+            idx: -1,
+            ..Self::default()
         }
     }
-    -1
-}
 
-pub unsafe fn cmd_find_clear_state(fs: *mut cmd_find_state, flags: cmd_find_flags) {
-    unsafe {
-        memset0(fs);
-
-        (*fs).flags = flags;
-
-        (*fs).idx = -1;
+    /// True if the state has no object.
+    pub fn is_empty(&self) -> bool {
+        self.s.is_none() && self.wl.is_none() && self.w.is_none() && self.wp.is_none()
     }
-}
 
-pub unsafe fn cmd_find_empty_state(fs: *const cmd_find_state) -> i32 {
-    unsafe {
-        ((*fs).s.is_null() && (*fs).wl.is_null() && (*fs).w.is_null() && (*fs).wp.is_null()) as i32
-    }
-}
-
-pub unsafe fn cmd_find_valid_state(fs: *const cmd_find_state) -> bool {
-    unsafe {
-        if (*fs).s.is_null() || (*fs).wl.is_null() || (*fs).w.is_null() || (*fs).wp.is_null() {
+    /// True if the state names a live session, a winlink in it, the window of the winlink and a
+    /// pane in the window. The check reads the tables by ID and dereferences nothing.
+    pub fn is_valid(&self) -> bool {
+        let (Some(s), Some(wl), Some(w), Some(wp)) = (self.s, self.wl, self.w, self.wp) else {
             return false;
+        };
+        let linked = with_state(|st| {
+            st.sessions.contains(s)
+                && st
+                    .winlinks
+                    .with(wl, |x| {
+                        x.session_id == Some(s) && x.window_ref.as_ref().map(Held::id) == Some(w)
+                    })
+                    .unwrap_or(false)
+        });
+        linked && window_has_pane_id(w, wp)
+    }
+
+    /// Copy the objects and the index of `src` (the flags stay).
+    pub fn copy_from(&mut self, src: &Self) {
+        self.s = src.s;
+        self.wl = src.wl;
+        self.idx = src.idx;
+        self.w = src.w;
+        self.wp = src.wp;
+    }
+
+    /// Write the state to the log.
+    pub fn log(&self, prefix: &str) {
+        if !crate::log::log_is_open() {
+            return;
+        }
+        match self.s {
+            Some(s) => log_debug!("{}: s=${} {}", prefix, s.0, SessionName(s)),
+            None => log_debug!("{}: s=none", prefix),
+        }
+        match self.wl.and_then(winlink_parts) {
+            Some((_, _, idx)) => log_debug!("{}: wl=%u {}", prefix, idx),
+            None => log_debug!("{}: wl=none", prefix),
+        }
+        match self.wp {
+            Some(wp) => log_debug!("{}: wp=%%{}", prefix, wp.0),
+            None => log_debug!("{}: wp=none", prefix),
+        }
+        if self.idx != -1 {
+            log_debug!("{}: idx={}", prefix, self.idx);
+        } else {
+            log_debug!("{}: idx=none", prefix);
+        }
+    }
+
+    /// The state of the current winlink and active pane of a session.
+    pub fn from_session(s: SessionId, flags: cmd_find_flags) -> Self {
+        let mut fs = Self::cleared(flags);
+        fs.s = Some(s);
+        fs.wl = session_curw(s);
+        fs.w = fs.wl.and_then(winlink_window);
+        fs.wp = fs.w.and_then(window_active_pane);
+        fs.log("cmd_find_from_session");
+        fs
+    }
+
+    /// The state of a winlink and the active pane of its window.
+    pub fn from_winlink(wl: WinlinkId, flags: cmd_find_flags) -> Self {
+        let mut fs = Self::cleared(flags);
+        let (s, w, _) = winlink_parts(wl).unwrap_or((None, None, -1));
+        fs.s = s;
+        fs.wl = Some(wl);
+        fs.w = w;
+        fs.wp = w.and_then(window_active_pane);
+        fs.log("cmd_find_from_winlink");
+        fs
+    }
+
+    /// The state of a window in a session, or none if the session has no winlink for it.
+    pub fn from_session_window(s: SessionId, w: WindowId, flags: cmd_find_flags) -> Option<Self> {
+        let mut fs = Self::cleared(flags);
+        fs.s = Some(s);
+        fs.w = Some(w);
+        if !fs.best_winlink_with_window() {
+            return None;
+        }
+        fs.wp = window_active_pane(w);
+        fs.log("cmd_find_from_session_window");
+        Some(fs)
+    }
+
+    /// The state of a window, in the best session that has it, or none if no session has it.
+    pub fn from_window(w: WindowId, flags: cmd_find_flags) -> Option<Self> {
+        let mut fs = Self::cleared(flags);
+        fs.w = Some(w);
+        if !fs.best_session_with_window() || !fs.best_winlink_with_window() {
+            return None;
+        }
+        fs.wp = window_active_pane(w);
+        fs.log("cmd_find_from_window");
+        Some(fs)
+    }
+
+    /// The state of a pane in a winlink.
+    pub fn from_winlink_pane(wl: WinlinkId, wp: PaneId, flags: cmd_find_flags) -> Self {
+        let mut fs = Self::cleared(flags);
+        let (s, w, idx) = winlink_parts(wl).unwrap_or((None, None, -1));
+        fs.s = s;
+        fs.wl = Some(wl);
+        fs.idx = idx;
+        fs.w = w;
+        fs.wp = Some(wp);
+        fs.log("cmd_find_from_winlink_pane");
+        fs
+    }
+
+    /// The state of a pane, or none if its window is in no session.
+    pub fn from_pane(wp: PaneId, flags: cmd_find_flags) -> Option<Self> {
+        let w = pane_window_id(wp)?;
+        let mut fs = Self::from_window(w, flags)?;
+        fs.wp = Some(wp);
+        fs.log("cmd_find_from_pane");
+        Some(fs)
+    }
+
+    /// The state of the best session, or none if there is none.
+    pub fn from_nothing(flags: cmd_find_flags) -> Option<Self> {
+        let s = cmd_find_best_session(None, flags)?;
+        let mut fs = Self::cleared(flags);
+        fs.s = Some(s);
+        fs.wl = fs.s.and_then(session_curw);
+        fs.idx = fs.wl.and_then(winlink_parts).map_or(-1, |(_, _, idx)| idx);
+        fs.w = fs.wl.and_then(winlink_window);
+        fs.wp = fs.w.and_then(window_active_pane);
+        fs.log("cmd_find_from_nothing");
+        Some(fs)
+    }
+
+    /// The state of the pane that a mouse event is on, or none.
+    pub fn from_mouse(m: &mouse_event, flags: cmd_find_flags) -> Option<Self> {
+        if !m.valid {
+            return None;
         }
 
-        if !session_alive((*fs).s) {
-            return false;
+        let found = mouse_pane(m)?;
+        let wp = found.pane?;
+        let mut fs = Self::cleared(flags);
+        fs.s = Some(found.session);
+        fs.wl = found.winlink;
+        fs.wp = Some(wp);
+        fs.w = fs.wl.and_then(winlink_window);
+        fs.log("cmd_find_from_mouse");
+        Some(fs)
+    }
+
+    /// The state of a client: the pane that it is in (if it has no session), or the best session.
+    /// No client, or a client that is gone, is the state of nothing.
+    pub fn from_client_id(c: Option<ClientId>, flags: cmd_find_flags) -> Option<Self> {
+        const FUNC: &str = "cmd_find_from_client";
+        let Some(c) = c else {
+            return Self::from_nothing(flags);
+        };
+
+        if let Some(s) = with_state(|st| st.clients.with_any(c, client_session_id)).flatten() {
+            let mut fs = Self::cleared(flags);
+            let wl = session_curw(s);
+            let w = wl.and_then(winlink_window);
+            fs.wp = w.and_then(window_active_pane);
+            if fs.wp.is_none() {
+                return Some(Self::from_session(s, flags));
+            }
+            fs.s = Some(s);
+            fs.wl = wl;
+            fs.w = w;
+            fs.log(FUNC);
+            return Some(fs);
         }
 
-        if !rb_foreach_const(&raw const (*(*fs).s).windows)
-            .any(|wl| (*wl.as_ptr()).window == (*fs).w && wl.as_ptr() == (*fs).wl)
+        if let Some(wp) = cmd_find_inside_pane(c) {
+            let mut fs = Self::cleared(flags);
+            fs.w = pane_window_id(wp);
+            if fs.best_session_with_window() {
+                // The best session has the window: it has a winlink.
+                fs.wl = fs.s.and_then(session_curw);
+                fs.w = fs.wl.and_then(winlink_window);
+                fs.wp = fs.w.and_then(window_active_pane);
+                fs.log(FUNC);
+                return Some(fs);
+            }
+        }
+        Self::from_nothing(flags)
+    }
+
+    /// Store the result of a `from_*` function in the state. A state that is not found is cleared
+    /// with the flags. The result is 0 if the state is found, else -1.
+    pub fn store(&mut self, found: Option<Self>, flags: cmd_find_flags) -> i32 {
+        match found {
+            Some(found) => {
+                *self = found;
+                0
+            }
+            None => {
+                *self = Self::cleared(flags);
+                -1
+            }
+        }
+    }
+}
+
+/// The names of the flags, for the log.
+fn cmd_find_flags_names(flags: cmd_find_flags) -> String {
+    const NAMES: [(cmd_find_flags, &str); 7] = [
+        (
+            cmd_find_flags::CMD_FIND_PREFER_UNATTACHED,
+            "PREFER_UNATTACHED",
+        ),
+        (cmd_find_flags::CMD_FIND_QUIET, "QUIET"),
+        (cmd_find_flags::CMD_FIND_WINDOW_INDEX, "WINDOW_INDEX"),
+        (cmd_find_flags::CMD_FIND_DEFAULT_MARKED, "DEFAULT_MARKED"),
+        (cmd_find_flags::CMD_FIND_EXACT_SESSION, "EXACT_SESSION"),
+        (cmd_find_flags::CMD_FIND_EXACT_WINDOW, "EXACT_WINDOW"),
+        (cmd_find_flags::CMD_FIND_CANFAIL, "CANFAIL"),
+    ];
+    let names: Vec<&str> = NAMES
+        .iter()
+        .filter(|(flag, _)| flags.intersects(*flag))
+        .map(|&(_, name)| name)
+        .collect();
+    if names.is_empty() {
+        "NONE".to_string()
+    } else {
+        names.join(",")
+    }
+}
+
+impl cmd_find_state {
+    /// Take the current winlink of a session and the active pane of its window (as the C code
+    /// does after it finds a window with the mouse). Leaves the winlink as it is if the session
+    /// has none.
+    fn take_session_current(&mut self, s: Option<SessionId>, wl: Option<WinlinkId>) {
+        let wl = wl.or_else(|| s.and_then(session_curw));
+        self.wl = wl;
+        if let Some(w) = wl.and_then(winlink_window) {
+            self.w = Some(w);
+            self.wp = window_active_pane(w);
+        }
+    }
+
+    /// Find the window that a mouse event is on (the current window of the session if the event
+    /// is not on a window).
+    fn take_mouse_window(&mut self, m: &mouse_event) {
+        let wl = mouse_window(m).and_then(|(s, wl)| {
+            self.s = Some(s);
+            wl
+        });
+        self.take_session_current(self.s, wl);
+    }
+
+    /// Find the target of a command (`cmd_find_target`): the state takes the session, winlink,
+    /// window and pane. Returns 0 if it found them (or if the target can fail), else -1. An item
+    /// that is gone finds nothing (C reads the freed item).
+    pub fn find_target(
+        &mut self,
+        item: CmdqItemId,
+        target: Option<&[u8]>,
+        type_: cmd_find_type,
+        mut flags: cmd_find_flags,
+    ) -> i32 {
+        let __func__ = "cmd_find_target";
+
+        if !cmdq_item_exists(item) {
+            *self = Self::cleared(flags);
+            return if flags.intersects(cmd_find_flags::CMD_FIND_CANFAIL) {
+                0
+            } else {
+                -1
+            };
+        }
+
+        macro_rules! current {
+            ($fs:expr, $current:expr, $flags:expr) => {
+                $fs.copy_from(&$current);
+                if $flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
+                    $fs.idx = -1;
+                }
+                found!($fs)
+            };
+        }
+
         {
-            return false;
-        }
+            let mut window_only = false;
+            let mut pane_only = false;
 
-        if (*fs).w != (*(*fs).wl).window {
-            return false;
-        }
-
-        window_has_pane((*fs).w, (*fs).wp)
-    }
-}
-
-pub unsafe fn cmd_find_copy_state(dst: *mut cmd_find_state, src: *const cmd_find_state) {
-    unsafe {
-        (*dst).s = (*src).s;
-        (*dst).wl = (*src).wl;
-        (*dst).idx = (*src).idx;
-        (*dst).w = (*src).w;
-        (*dst).wp = (*src).wp;
-    }
-}
-
-pub unsafe fn cmd_find_log_state(prefix: *const u8, fs: *const cmd_find_state) {
-    unsafe {
-        if !(*fs).s.is_null() {
-            log_debug!("{}: s=${} {}", _s(prefix), (*(*fs).s).id, (*(*fs).s).name);
-        } else {
-            log_debug!("{}: s=none", _s(prefix));
-        }
-        if !(*fs).wl.is_null() {
-            log_debug!("{}: wl=%u {}", _s(prefix), (*(*fs).wl).idx);
-        } else {
-            log_debug!("{}: wl=none", _s(prefix));
-        }
-        if !(*fs).wp.is_null() {
-            log_debug!("{}: wp=%%{}", _s(prefix), (*(*fs).wp).id);
-        } else {
-            log_debug!("{}: wp=none", _s(prefix));
-        }
-        if (*fs).idx != -1 {
-            log_debug!("{}: idx={}", _s(prefix), (*fs).idx);
-        } else {
-            log_debug!("{}: idx=none", _s(prefix));
-        }
-    }
-}
-
-pub unsafe fn cmd_find_from_session(
-    fs: *mut cmd_find_state,
-    s: *mut session,
-    flags: cmd_find_flags,
-) {
-    unsafe {
-        cmd_find_clear_state(fs, flags);
-
-        (*fs).s = s;
-        (*fs).wl = (*(*fs).s).curw;
-        (*fs).w = (*(*fs).wl).window;
-        (*fs).wp = (*(*fs).w).active;
-
-        cmd_find_log_state(c!("cmd_find_from_session"), fs);
-    }
-}
-
-pub unsafe fn cmd_find_from_winlink(
-    fs: *mut cmd_find_state,
-    wl: *mut winlink,
-    flags: cmd_find_flags,
-) {
-    unsafe {
-        cmd_find_clear_state(fs, flags);
-
-        (*fs).s = (*wl).session;
-        (*fs).wl = wl;
-        (*fs).w = (*wl).window;
-        (*fs).wp = (*(*wl).window).active;
-
-        cmd_find_log_state(c!("cmd_find_from_winlink"), fs);
-    }
-}
-
-pub unsafe fn cmd_find_from_session_window(
-    fs: *mut cmd_find_state,
-    s: *mut session,
-    w: *mut window,
-    flags: cmd_find_flags,
-) -> i32 {
-    unsafe {
-        cmd_find_clear_state(fs, flags);
-
-        (*fs).s = s;
-        (*fs).w = w;
-        if cmd_find_best_winlink_with_window(fs) != 0 {
-            cmd_find_clear_state(fs, flags);
-            return -1;
-        }
-        (*fs).wp = (*(*fs).w).active;
-
-        cmd_find_log_state(c!("cmd_find_from_session_window"), fs);
-    }
-    0
-}
-
-pub unsafe fn cmd_find_from_window(
-    fs: *mut cmd_find_state,
-    w: *mut window,
-    flags: cmd_find_flags,
-) -> i32 {
-    unsafe {
-        cmd_find_clear_state(fs, flags);
-
-        (*fs).w = w;
-        if cmd_find_best_session_with_window(fs) != 0 {
-            cmd_find_clear_state(fs, flags);
-            return -1;
-        }
-        if cmd_find_best_winlink_with_window(fs) != 0 {
-            cmd_find_clear_state(fs, flags);
-            return -1;
-        }
-        (*fs).wp = (*(*fs).w).active;
-
-        cmd_find_log_state(c!("cmd_find_from_window"), fs);
-        0
-    }
-}
-
-pub unsafe fn cmd_find_from_winlink_pane(
-    fs: *mut cmd_find_state,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-    flags: cmd_find_flags,
-) {
-    unsafe {
-        cmd_find_clear_state(fs, flags);
-
-        (*fs).s = (*wl).session;
-        (*fs).wl = wl;
-        (*fs).idx = (*(*fs).wl).idx;
-        (*fs).w = (*(*fs).wl).window;
-        (*fs).wp = wp;
-
-        cmd_find_log_state(c!("cmd_find_from_winlink_pane"), fs);
-    }
-}
-
-pub unsafe fn cmd_find_from_pane(
-    fs: *mut cmd_find_state,
-    wp: *mut window_pane,
-    flags: cmd_find_flags,
-) -> i32 {
-    unsafe {
-        if cmd_find_from_window(fs, (*wp).window, flags) != 0 {
-            return -1;
-        }
-        (*fs).wp = wp;
-
-        cmd_find_log_state(c!("cmd_find_from_pane"), fs);
-    }
-
-    0
-}
-
-pub unsafe fn cmd_find_from_nothing(fs: *mut cmd_find_state, flags: cmd_find_flags) -> i32 {
-    unsafe {
-        cmd_find_clear_state(fs, flags);
-
-        (*fs).s = cmd_find_best_session(null_mut(), 0, flags);
-        if (*fs).s.is_null() {
-            cmd_find_clear_state(fs, flags);
-            return -1;
-        }
-        (*fs).wl = (*(*fs).s).curw;
-        (*fs).idx = (*(*fs).wl).idx;
-        (*fs).w = (*(*fs).wl).window;
-        (*fs).wp = (*(*fs).w).active;
-
-        cmd_find_log_state(c!("cmd_find_from_nothing"), fs);
-    }
-    0
-}
-
-pub unsafe fn cmd_find_from_mouse(
-    fs: *mut cmd_find_state,
-    m: *mut mouse_event,
-    flags: cmd_find_flags,
-) -> i32 {
-    unsafe {
-        cmd_find_clear_state(fs, flags);
-
-        if !(*m).valid {
-            return -1;
-        }
-
-        (*fs).wp = transmute_ptr(cmd_mouse_pane(m, &raw mut (*fs).s, &raw mut (*fs).wl));
-        if (*fs).wp.is_null() {
-            cmd_find_clear_state(fs, flags);
-            return -1;
-        }
-        (*fs).w = (*(*fs).wl).window;
-
-        cmd_find_log_state(c!("cmd_find_from_mouse"), fs);
-    }
-    0
-}
-
-pub unsafe fn cmd_find_from_client(
-    fs: *mut cmd_find_state,
-    c: *mut client,
-    flags: cmd_find_flags,
-) -> i32 {
-    let __func__ = c!("cmd_find_from_client");
-    unsafe {
-        'unknown_pane: {
-            if c.is_null() {
-                return cmd_find_from_nothing(fs, flags);
+            if flags.intersects(cmd_find_flags::CMD_FIND_CANFAIL) {
+                flags |= cmd_find_flags::CMD_FIND_QUIET;
             }
 
-            if !(*c).session.is_null() {
-                cmd_find_clear_state(fs, flags);
+            if crate::log::log_is_open() {
+                let s = match type_ {
+                    cmd_find_type::CMD_FIND_PANE => "pane",
+                    cmd_find_type::CMD_FIND_WINDOW => "window",
+                    cmd_find_type::CMD_FIND_SESSION => "session",
+                };
+                log_debug!(
+                    "{}: target {}, type {}, item {:p}, flags {}",
+                    __func__,
+                    String::from_utf8_lossy(target.unwrap_or(b"none")),
+                    s,
+                    id_bits(item),
+                    cmd_find_flags_names(flags),
+                );
+            }
 
-                (*fs).wp = (*(*(*(*c).session).curw).window).active;
-                if (*fs).wp.is_null() {
-                    cmd_find_from_session(fs, (*c).session, flags);
-                    return 0;
+            *self = Self::cleared(flags);
+
+            let current: Self;
+            if server_check_marked() && flags.intersects(cmd_find_flags::CMD_FIND_DEFAULT_MARKED) {
+                current = marked_state();
+                log_debug!("{}: current is marked pane", __func__);
+            } else if cmdq_get_current_id(item).is_valid() {
+                current = cmdq_get_current_id(item);
+                log_debug!("{}: current is from queue", __func__);
+            } else if let Some(from_client) = Self::from_client_id(cmdq_get_client_id(item), flags)
+            {
+                current = from_client;
+                log_debug!("{}: current is from client", __func__);
+            } else {
+                if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
+                    cmdq_error_id!(item, "no current target");
                 }
-                (*fs).s = (*c).session;
-                (*fs).wl = (*(*fs).s).curw;
-                (*fs).w = (*(*fs).wl).window;
-
-                cmd_find_log_state(__func__, fs);
-                return 0;
+                return_error!(self, flags);
             }
-            cmd_find_clear_state(fs, flags);
-
-            let wp = cmd_find_inside_pane(c);
-            if wp.is_null() {
-                break 'unknown_pane;
+            if !current.is_valid() {
+                fatalx("invalid current find state");
             }
 
-            (*fs).w = (*wp).window;
-            if cmd_find_best_session_with_window(fs) != 0 {
-                break 'unknown_pane;
+            // An empty or NULL target is the current.
+            let Some(target) = target else {
+                current!(self, current, flags);
+            };
+            if target.is_empty() {
+                current!(self, current, flags);
             }
-            (*fs).wl = (*(*fs).s).curw;
-            (*fs).w = (*(*fs).wl).window;
-            (*fs).wp = (*(*fs).w).active;
 
-            cmd_find_log_state(__func__, fs);
-            return 0;
-        }
-        // unknown_pane
-        cmd_find_from_nothing(fs, flags)
-    }
-}
-
-pub unsafe fn cmd_find_target(
-    fs: *mut cmd_find_state,
-    item: *mut cmdq_item,
-    target: Option<&str>,
-    type_: cmd_find_type,
-    mut flags: cmd_find_flags,
-) -> i32 {
-    let __func__ = "cmd_find_target";
-
-    macro_rules! current {
-        ($fs:expr, $flags:expr) => {
-            cmd_find_copy_state($fs, (*$fs).current);
-            if $flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
-                (*$fs).idx = -1;
+            // The current window or active pane of the client.
+            const CURRENT_TARGETS: [&[u8]; 3] = [b"@", b"{active}", b"{current}"];
+            if CURRENT_TARGETS.contains(&target) {
+                let s = cmdq_get_client_id(item)
+                    .and_then(|c| with_state(|st| st.clients.with_any(c, client_session_id)))
+                    .flatten();
+                let Some(s) = s else {
+                    cmdq_error_id!(item, "no current client");
+                    return_error!(self, flags);
+                };
+                self.s = Some(s);
+                let wl = session_curw(s);
+                self.wl = wl;
+                self.w = wl.and_then(winlink_window);
+                self.wp = self.w.and_then(window_active_pane);
+                found!(self);
             }
-            found!($fs)
-        };
-    }
 
-    unsafe {
-        let m: *mut mouse_event;
-        let mut current: cmd_find_state = zeroed();
-
-        let sizeof_tmp = 256;
-        let mut tmp: [u8; 256] = [0; 256];
-
-        let mut window_only = false;
-        let mut pane_only = false;
-
-        if flags.intersects(cmd_find_flags::CMD_FIND_CANFAIL) {
-            flags |= cmd_find_flags::CMD_FIND_QUIET;
-        }
-
-        let s = match type_ {
-            cmd_find_type::CMD_FIND_PANE => "pane",
-            cmd_find_type::CMD_FIND_WINDOW => "window",
-            cmd_find_type::CMD_FIND_SESSION => "session",
-        };
-
-        tmp[0] = b'\0';
-        if flags.intersects(cmd_find_flags::CMD_FIND_PREFER_UNATTACHED) {
-            strlcat(tmp.as_mut_ptr(), c!("PREFER_UNATTACHED,"), sizeof_tmp);
-        }
-        if flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-            strlcat(tmp.as_mut_ptr(), c!("QUIET,"), sizeof_tmp);
-        }
-        if flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
-            strlcat(tmp.as_mut_ptr(), c!("WINDOW_INDEX,"), sizeof_tmp);
-        }
-        if flags.intersects(cmd_find_flags::CMD_FIND_DEFAULT_MARKED) {
-            strlcat(tmp.as_mut_ptr(), c!("DEFAULT_MARKED,"), sizeof_tmp);
-        }
-        if flags.intersects(cmd_find_flags::CMD_FIND_EXACT_SESSION) {
-            strlcat(tmp.as_mut_ptr(), c!("EXACT_SESSION,"), sizeof_tmp);
-        }
-        if flags.intersects(cmd_find_flags::CMD_FIND_EXACT_WINDOW) {
-            strlcat(tmp.as_mut_ptr(), c!("EXACT_WINDOW,"), sizeof_tmp);
-        }
-        if flags.intersects(cmd_find_flags::CMD_FIND_CANFAIL) {
-            strlcat(tmp.as_mut_ptr(), c!("CANFAIL,"), sizeof_tmp);
-        }
-        if tmp[0] != b'\0' {
-            tmp[strlen(tmp.as_mut_ptr()) - 1] = b'\0';
-        } else {
-            strlcat(tmp.as_mut_ptr(), c!("NONE"), sizeof_tmp);
-        }
-        log_debug!(
-            "{}: target {}, type {}, item {:p}, flags {}",
-            __func__,
-            target.unwrap_or("none"),
-            s,
-            item,
-            _s(tmp.as_ptr()),
-        );
-
-        cmd_find_clear_state(fs, flags);
-
-        if server_check_marked() && flags.intersects(cmd_find_flags::CMD_FIND_DEFAULT_MARKED) {
-            (*fs).current = &raw mut MARKED_PANE;
-            log_debug!("{}: current is marked pane", __func__);
-        } else if cmd_find_valid_state(cmdq_get_current(item)) {
-            (*fs).current = cmdq_get_current(item);
-            log_debug!("{}: current is from queue", __func__);
-        } else if cmd_find_from_client(&raw mut current, cmdq_get_client(item), flags) == 0 {
-            (*fs).current = &raw mut current;
-            log_debug!("{}: current is from client", __func__);
-        } else {
-            if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                cmdq_error!(item, "no current target");
-            }
-            return_error!(fs, flags);
-        }
-        if !cmd_find_valid_state((*fs).current) {
-            fatalx("invalid current find state");
-        }
-
-        // An empty or NULL target is the current.
-        let Some(target) = target else {
-            current!(fs, flags);
-        };
-        if target.is_empty() {
-            current!(fs, flags);
-        }
-
-        // The current window or active pane of the client.
-        const CURRENT_TARGETS: [&str; 3] = ["@", "{active}", "{current}"];
-        if CURRENT_TARGETS.contains(&target) {
-            let c = cmdq_get_client(item);
-            if c.is_null() || (*c).session.is_null() {
-                cmdq_error!(item, "no current client");
-                return_error!(fs, flags);
-            }
-            (*fs).s = (*c).session;
-            (*fs).wl = (*(*c).session).curw;
-            (*fs).wp = (*(*(*(*c).session).curw).window).active;
-            (*fs).w = (*(*(*c).session).curw).window;
-            found!(fs);
-        }
-
-        // Mouse target is a plain = or {mouse}.
-        if target == "=" || target == "{mouse}" {
-            m = &raw mut (*cmdq_get_event(item)).m;
-            match type_ {
-                cmd_find_type::CMD_FIND_PANE => {
-                    (*fs).wp =
-                        transmute_ptr(cmd_mouse_pane(m, &raw mut (*fs).s, &raw mut (*fs).wl));
-                    if !(*fs).wp.is_null() {
-                        (*fs).w = (*(*fs).wl).window;
-                    } else {
-                        // FALLTHROUGH; copied from below
-                        (*fs).wl = transmute_ptr(cmd_mouse_window(m, &raw mut (*fs).s));
-                        if (*fs).wl.is_null() && !(*fs).s.is_null() {
-                            (*fs).wl = (*(*fs).s).curw;
+            // Mouse target is a plain = or {mouse}.
+            if target == b"=" || target == b"{mouse}" {
+                let m = cmdq_get_event_id(item).map_or_else(mouse_event::default, |e| e.m);
+                match type_ {
+                    cmd_find_type::CMD_FIND_PANE => {
+                        // The session is set also when the pane is not found, the winlink only
+                        // when the lookup went to its end.
+                        let found = mouse_pane(&m);
+                        if let Some(found) = found {
+                            self.s = Some(found.session);
+                            self.wl = found.winlink.or(self.wl);
                         }
-                        if !(*fs).wl.is_null() {
-                            (*fs).w = (*(*fs).wl).window;
-                            (*fs).wp = (*(*fs).w).active;
+                        self.wp = found.and_then(|found| found.pane);
+                        if self.wp.is_some() {
+                            self.w = self.wl.and_then(winlink_window);
+                        } else {
+                            // FALLTHROUGH; copied from below
+                            self.take_mouse_window(&m);
                         }
                     }
-                }
-                cmd_find_type::CMD_FIND_WINDOW | cmd_find_type::CMD_FIND_SESSION => {
-                    (*fs).wl = transmute_ptr(cmd_mouse_window(m, &raw mut (*fs).s));
-                    if (*fs).wl.is_null() && !(*fs).s.is_null() {
-                        (*fs).wl = (*(*fs).s).curw;
-                    }
-                    if !(*fs).wl.is_null() {
-                        (*fs).w = (*(*fs).wl).window;
-                        (*fs).wp = (*(*fs).w).active;
+                    cmd_find_type::CMD_FIND_WINDOW | cmd_find_type::CMD_FIND_SESSION => {
+                        self.take_mouse_window(&m);
                     }
                 }
-            }
-            if (*fs).wp.is_null() {
-                if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                    cmdq_error!(item, "no mouse target");
+                if self.wp.is_none() {
+                    if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
+                        cmdq_error_id!(item, "no mouse target");
+                    }
+                    return_error!(self, flags);
                 }
-                return_error!(fs, flags);
+                found!(self);
             }
-            found!(fs);
-        }
 
-        if target == "~" || target == "{marked}" {
-            if !server_check_marked() {
-                if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                    cmdq_error!(item, "no marked target");
+            if target == b"~" || target == b"{marked}" {
+                if !server_check_marked() {
+                    if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
+                        cmdq_error_id!(item, "no marked target");
+                    }
+                    return_error!(self, flags);
                 }
-                return_error!(fs, flags);
+                self.copy_from(&marked_state());
+                found!(self);
             }
-            cmd_find_copy_state(fs, &raw mut MARKED_PANE);
-            found!(fs);
-        }
 
-        let copy = target; // No need to make copy due to rust slice
-        let colon = copy.find(':');
-        let period = if let Some(colon) = colon {
-            copy[colon + 1..].find('.').map(|i| colon + 1 + i)
-        } else {
-            copy.find('.')
-        };
+            let copy = target; // No need to make copy due to rust slice
+            let colon = copy.iter().position(|&b| b == b':');
+            let period = if let Some(colon) = colon {
+                copy[colon + 1..]
+                    .iter()
+                    .position(|&b| b == b'.')
+                    .map(|i| colon + 1 + i)
+            } else {
+                copy.iter().position(|&b| b == b'.')
+            };
 
-        let mut session: Option<&str> = None;
-        let mut window: Option<&str> = None;
-        let mut pane: Option<&str> = None;
-        match (colon, period) {
-            (Some(colon), Some(period)) => {
-                session = Some(&copy[..colon]);
-                window = Some(&copy[colon + 1..period]);
-                window_only = true;
-                pane = Some(&copy[period + 1..]);
-                pane_only = true;
-            }
-            (Some(colon), None) => {
-                session = Some(&copy[..colon]);
-                window = Some(&copy[colon + 1..]);
-                window_only = true;
-            }
-            (None, Some(period)) => {
-                window = Some(&copy[..period]);
-                pane = Some(&copy[period + 1..]);
-                pane_only = true;
-            }
-            (None, None) => match copy.chars().next() {
-                Some('$') => session = Some(copy),
-                Some('@') => window = Some(copy),
-                Some('%') => pane = Some(copy),
-                _ => match type_ {
-                    cmd_find_type::CMD_FIND_SESSION => session = Some(copy),
-                    cmd_find_type::CMD_FIND_WINDOW => window = Some(copy),
-                    cmd_find_type::CMD_FIND_PANE => pane = Some(copy),
+            let mut session: Option<&[u8]> = None;
+            let mut window: Option<&[u8]> = None;
+            let mut pane: Option<&[u8]> = None;
+            match (colon, period) {
+                (Some(colon), Some(period)) => {
+                    session = Some(&copy[..colon]);
+                    window = Some(&copy[colon + 1..period]);
+                    window_only = true;
+                    pane = Some(&copy[period + 1..]);
+                    pane_only = true;
+                }
+                (Some(colon), None) => {
+                    session = Some(&copy[..colon]);
+                    window = Some(&copy[colon + 1..]);
+                    window_only = true;
+                }
+                (None, Some(period)) => {
+                    window = Some(&copy[..period]);
+                    pane = Some(&copy[period + 1..]);
+                    pane_only = true;
+                }
+                (None, None) => match copy.first() {
+                    Some(b'$') => session = Some(copy),
+                    Some(b'@') => window = Some(copy),
+                    Some(b'%') => pane = Some(copy),
+                    _ => match type_ {
+                        cmd_find_type::CMD_FIND_SESSION => session = Some(copy),
+                        cmd_find_type::CMD_FIND_WINDOW => window = Some(copy),
+                        cmd_find_type::CMD_FIND_PANE => pane = Some(copy),
+                    },
                 },
-            },
-        }
-
-        if session.is_some_and(|s| s.starts_with('=')) {
-            session = session.map(|s| &s[1..]);
-            (*fs).flags |= cmd_find_flags::CMD_FIND_EXACT_SESSION;
-        }
-        if window.is_some_and(|w| w.starts_with('=')) {
-            window = window.map(|w| &w[1..]);
-            (*fs).flags |= cmd_find_flags::CMD_FIND_EXACT_WINDOW;
-        }
-
-        if session.is_some_and(str::is_empty) {
-            session = None;
-        }
-        if window.is_some_and(str::is_empty) {
-            window = None;
-        }
-        if pane.is_some_and(str::is_empty) {
-            pane = None;
-        }
-
-        if session.is_some() {
-            session = Some(cmd_find_map_table(
-                &CMD_FIND_SESSION_TABLE,
-                session.unwrap(),
-            ));
-        }
-        if window.is_some() {
-            window = Some(cmd_find_map_table(&CMD_FIND_WINDOW_TABLE, window.unwrap()));
-        }
-        if pane.is_some() {
-            pane = Some(cmd_find_map_table(&CMD_FIND_PANE_TABLE, pane.unwrap()));
-        }
-
-        if session.is_some() || window.is_some() || pane.is_some() {
-            log_debug!(
-                "{}: target {} is {}{}{}{}{}{}",
-                __func__,
-                target,
-                if session.is_none() { "" } else { "session " },
-                session.unwrap_or_default(),
-                if window.is_none() { "" } else { "window " },
-                window.unwrap_or_default(),
-                if pane.is_none() { "" } else { "pane " },
-                pane.unwrap_or_default(),
-            );
-        }
-
-        if pane.is_some() && flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
-            if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                cmdq_error!(item, "can't specify pane here");
             }
-            return_error!(fs, flags);
-        }
 
-        if let Some(session) = session {
-            if cmd_find_get_session(fs, session) != 0 {
-                no_session!(item, session, fs, flags);
+            if session.is_some_and(|s| s.first() == Some(&b'=')) {
+                session = session.map(|s| &s[1..]);
+                self.flags |= cmd_find_flags::CMD_FIND_EXACT_SESSION;
+            }
+            if window.is_some_and(|w| w.first() == Some(&b'=')) {
+                window = window.map(|w| &w[1..]);
+                self.flags |= cmd_find_flags::CMD_FIND_EXACT_WINDOW;
+            }
+
+            if session.is_some_and(<[u8]>::is_empty) {
+                session = None;
+            }
+            if window.is_some_and(<[u8]>::is_empty) {
+                window = None;
+            }
+            if pane.is_some_and(<[u8]>::is_empty) {
+                pane = None;
+            }
+
+            let session = session.map(|s| cmd_find_map_table(&CMD_FIND_SESSION_TABLE, s));
+            let window = window.map(|w| cmd_find_map_table(&CMD_FIND_WINDOW_TABLE, w));
+            let pane = pane.map(|p| cmd_find_map_table(&CMD_FIND_PANE_TABLE, p));
+
+            if session.is_some() || window.is_some() || pane.is_some() {
+                log_debug!(
+                    "{}: target {} is {}{}{}{}{}{}",
+                    __func__,
+                    String::from_utf8_lossy(target),
+                    if session.is_none() { "" } else { "session " },
+                    String::from_utf8_lossy(session.unwrap_or_default()),
+                    if window.is_none() { "" } else { "window " },
+                    String::from_utf8_lossy(window.unwrap_or_default()),
+                    if pane.is_none() { "" } else { "pane " },
+                    String::from_utf8_lossy(pane.unwrap_or_default()),
+                );
+            }
+
+            if pane.is_some() && flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
+                if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
+                    cmdq_error_id!(item, "can't specify pane here");
+                }
+                return_error!(self, flags);
+            }
+
+            if let Some(session) = session {
+                if !self.get_session(session) {
+                    no_session!(item, session, self, flags);
+                }
+
+                match (window, pane) {
+                    (None, None) => {
+                        let wl = self.s.and_then(session_curw);
+                        self.wl = wl;
+                        self.idx = -1;
+                        self.w = wl.and_then(winlink_window);
+                        self.wp = self.w.and_then(window_active_pane);
+                        found!(self);
+                    }
+                    (Some(window), None) => {
+                        if !self.get_window_with_session(window) {
+                            no_window!(item, window, self, flags);
+                        }
+                        if let Some(wl) = self.wl {
+                            self.wp = winlink_window(wl).and_then(window_active_pane);
+                        }
+                        found!(self);
+                    }
+                    (None, Some(pane)) => {
+                        if !self.get_pane_with_session(pane) {
+                            no_pane!(item, pane, self, flags);
+                        }
+                        found!(self);
+                    }
+                    (Some(window), Some(pane)) => {
+                        if !self.get_window_with_session(window) {
+                            no_window!(item, window, self, flags);
+                        }
+                        if !self.get_pane_with_window(pane) {
+                            no_pane!(item, pane, self, flags);
+                        }
+                        found!(self);
+                    }
+                }
             }
 
             match (window, pane) {
-                (None, None) => {
-                    (*fs).wl = (*(*fs).s).curw;
-                    (*fs).idx = -1;
-                    (*fs).w = (*(*fs).wl).window;
-                    (*fs).wp = (*(*fs).w).active;
-                    found!(fs);
+                (Some(window), Some(pane)) => {
+                    if !self.get_window(&current, window, window_only) {
+                        no_window!(item, window, self, flags);
+                    }
+                    if !self.get_pane_with_window(pane) {
+                        no_pane!(item, pane, self, flags);
+                    }
+                    found!(self);
                 }
                 (Some(window), None) => {
-                    if cmd_find_get_window_with_session(fs, window) != 0 {
-                        no_window!(item, window, fs, flags);
+                    if !self.get_window(&current, window, window_only) {
+                        no_window!(item, window, self, flags);
                     }
-                    if !(*fs).wl.is_null() {
-                        (*fs).wp = (*(*(*fs).wl).window).active;
+                    if let Some(wl) = self.wl {
+                        self.wp = winlink_window(wl).and_then(window_active_pane);
                     }
-                    found!(fs);
+                    found!(self);
                 }
                 (None, Some(pane)) => {
-                    if cmd_find_get_pane_with_session(fs, pane) != 0 {
-                        no_pane!(item, pane, fs, flags);
+                    if !self.get_pane(&current, pane, pane_only) {
+                        no_pane!(item, pane, self, flags);
                     }
-                    found!(fs);
+                    found!(self);
                 }
-                (Some(window), Some(pane)) => {
-                    if cmd_find_get_window_with_session(fs, window) != 0 {
-                        no_window!(item, window, fs, flags);
-                    }
-                    if cmd_find_get_pane_with_window(fs, pane) != 0 {
-                        no_pane!(item, pane, fs, flags);
-                    }
-                    found!(fs);
+                (None, None) => {
+                    current!(self, current, flags);
                 }
             }
-        }
 
-        match (window, pane) {
-            (Some(window), Some(pane)) => {
-                if cmd_find_get_window(fs, window, window_only) != 0 {
-                    no_window!(item, window, fs, flags);
-                }
-                if cmd_find_get_pane_with_window(fs, pane) != 0 {
-                    no_pane!(item, pane, fs, flags);
-                }
-                found!(fs);
-            }
-            (Some(window), None) => {
-                if cmd_find_get_window(fs, window, window_only) != 0 {
-                    no_window!(item, window, fs, flags);
-                }
-                if !(*fs).wl.is_null() {
-                    (*fs).wp = (*(*(*fs).wl).window).active;
-                }
-                found!(fs);
-            }
-            (None, Some(pane)) => {
-                if cmd_find_get_pane(fs, pane, pane_only) != 0 {
-                    no_pane!(item, pane, fs, flags);
-                }
-                found!(fs);
-            }
-            (None, None) => {
-                current!(fs, flags);
-            }
-        }
-
-        macro_rules! found {
-            ($fs:expr) => {
-                (*$fs).current = null_mut();
-                cmd_find_log_state(c!("cmd_find_target"), $fs);
-                return 0;
-            };
-        }
-        use found;
-
-        macro_rules! no_pane {
-            ($item:expr, $pane:expr, $fs:expr, $flags:expr) => {
-                if !$flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                    cmdq_error!($item, "can't find pane: {}", $pane);
-                }
-                return_error!($fs, $flags);
-            };
-        }
-        use no_pane;
-
-        macro_rules! no_session {
-            ($item:expr, $session:expr, $fs:expr, $flags:expr) => {
-                if !$flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                    cmdq_error!($item, "can't find session: {}", $session);
-                }
-                return_error!($fs, $flags);
-            };
-        }
-        use no_session;
-
-        macro_rules! no_window {
-            ($item:expr, $window:expr, $fs:expr, $flags:expr) => {
-                if !$flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                    cmdq_error!($item, "can't find window: {}", $window);
-                }
-                return_error!($fs, $flags);
-            };
-        }
-        use no_window;
-
-        macro_rules! return_error {
-            ($fs:expr, $flags:expr) => {
-                (*$fs).current = null_mut();
-                log_debug!("cmd_find_target: error");
-
-                if $flags.intersects(cmd_find_flags::CMD_FIND_CANFAIL) {
+            macro_rules! found {
+                ($fs:expr) => {
+                    $fs.log("cmd_find_target");
                     return 0;
-                } else {
-                    return -1;
-                }
-            };
+                };
+            }
+            use found;
+
+            macro_rules! no_pane {
+                ($item:expr, $pane:expr, $fs:expr, $flags:expr) => {
+                    if !$flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
+                        cmd_find_cant_find($item, "pane", $pane);
+                    }
+                    return_error!($fs, $flags);
+                };
+            }
+            use no_pane;
+
+            macro_rules! no_session {
+                ($item:expr, $session:expr, $fs:expr, $flags:expr) => {
+                    if !$flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
+                        cmd_find_cant_find($item, "session", $session);
+                    }
+                    return_error!($fs, $flags);
+                };
+            }
+            use no_session;
+
+            macro_rules! no_window {
+                ($item:expr, $window:expr, $fs:expr, $flags:expr) => {
+                    if !$flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
+                        cmd_find_cant_find($item, "window", $window);
+                    }
+                    return_error!($fs, $flags);
+                };
+            }
+            use no_window;
+
+            macro_rules! return_error {
+                ($fs:expr, $flags:expr) => {
+                    log_debug!("cmd_find_target: error");
+
+                    if $flags.intersects(cmd_find_flags::CMD_FIND_CANFAIL) {
+                        return 0;
+                    } else {
+                        return -1;
+                    }
+                };
+            }
+            use return_error;
         }
-        use return_error;
     }
 }
 
-pub unsafe fn cmd_find_current_client(item: *mut cmdq_item, quiet: i32) -> *mut client {
+/// The client of a command that has no target: the client of the item if it has a session, else
+/// the best client. No item (or an item that is gone) is the same as an item with no client.
+pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> Option<ClientId> {
     let __func__ = "cmd_find_current_client";
-    unsafe {
-        let mut c: *mut client = null_mut();
-        let wp;
-        let mut fs: cmd_find_state = zeroed();
 
-        if !item.is_null() {
-            c = cmdq_get_client(item);
-        }
-        if !c.is_null() && !(*c).session.is_null() {
-            return c;
-        }
-
-        let mut found: *mut client = null_mut();
-        if !c.is_null()
-            && ({
-                wp = cmd_find_inside_pane(c);
-                !wp.is_null()
-            })
-        {
-            cmd_find_clear_state(&raw mut fs, cmd_find_flags::CMD_FIND_QUIET);
-            fs.w = (*wp).window;
-            if cmd_find_best_session_with_window(&raw mut fs) == 0 {
-                found = cmd_find_best_client(fs.s);
-            }
-        } else {
-            let s = cmd_find_best_session(null_mut(), 0, cmd_find_flags::CMD_FIND_QUIET);
-            if !s.is_null() {
-                found = cmd_find_best_client(s);
-            }
-        }
-        if found.is_null() && !item.is_null() && quiet == 0 {
-            cmdq_error!(item, "no current client");
-        }
-        log_debug!("{}: no target, return {:p}", __func__, found);
-        found
+    let c = item.and_then(cmdq_get_client_id);
+    if let Some(c) = c
+        && with_state(|st| st.clients.with_any(c, client_session_id))
+            .flatten()
+            .is_some()
+    {
+        return Some(c);
     }
+
+    // The client of the item, if it still has an entry.
+    let inside = c.and_then(cmd_find_inside_pane);
+    let found = if let Some(wp) = inside {
+        let mut fs = cmd_find_state::cleared(cmd_find_flags::CMD_FIND_QUIET);
+        fs.w = pane_window_id(wp);
+        if fs.best_session_with_window() {
+            cmd_find_best_client_id(fs.s)
+        } else {
+            None
+        }
+    } else {
+        cmd_find_best_session(None, cmd_find_flags::CMD_FIND_QUIET)
+            .and_then(|s| cmd_find_best_client_id(Some(s)))
+    };
+    if let Some(item) = item
+        && found.is_none()
+        && quiet == 0
+    {
+        cmdq_error_id!(item, "no current client");
+    }
+    log_debug!(
+        "{}: no target, return {:p}",
+        __func__,
+        client_log_addr(found)
+    );
+    found
 }
 
-pub unsafe fn cmd_find_client(
-    item: *mut cmdq_item,
-    target: Option<&str>,
+/// The address of a client, for the text of the log only (null if there is none or it is gone).
+/// Nothing is read through it.
+fn client_log_addr(c: Option<ClientId>) -> *const client {
+    c.and_then(|c| with_state(|st| st.clients.with_any(c, std::ptr::from_ref)))
+        .unwrap_or(std::ptr::null())
+}
+
+/// Report that a session, window, pane or client is not found, with the bytes of its target (as
+/// they are, also when they are not valid UTF-8).
+fn cmd_find_cant_find(item: CmdqItemId, what: &str, target: &[u8]) {
+    let mut text = format!("can't find {what}: ").into_bytes();
+    text.extend_from_slice(target);
+    cmdq_error_bytes_id(item, &text);
+}
+
+/// True if the client has a session, and the target is its name, its tty or its tty without
+/// "/dev/".
+fn cmd_find_client_matches(c: &client, target: &[u8]) -> bool {
+    if client_session_id(c).is_none() {
+        return false;
+    }
+    // SAFETY: the name of a client is a C string.
+    if c.name.as_deref() == Some(target) {
+        return true;
+    }
+
+    let ttyname = c.ttyname.as_deref().unwrap_or_default();
+    if ttyname.is_empty() {
+        return false;
+    }
+    if ttyname == target {
+        return true;
+    }
+    // The tty name without "/dev/".
+    ttyname.strip_prefix(b"/dev/") == Some(target)
+}
+
+/// Find the client that a command names (`None` is the current client). No item, or an item
+/// that is gone, gets no error text.
+pub fn cmd_find_client(
+    item: Option<CmdqItemId>,
+    target: Option<&[u8]>,
     quiet: i32,
-) -> *mut client {
+) -> Option<ClientId> {
     let __func__ = "cmd_find_client";
-    unsafe {
-        // struct client *c;
-        // char *copy;
-        // size_t size;
 
-        // A NULL argument means the current client.
-        let Some(target) = target else {
-            return cmd_find_current_client(item, quiet);
+    // A NULL argument means the current client.
+    let Some(target) = target else {
+        return cmd_find_current_client(item, quiet);
+    };
+
+    // Trim a single trailing colon if any.
+    let copy = target.strip_suffix(b":").unwrap_or(target);
+
+    // Check name and path of each client.
+    let c = all_client_ids().find(|&c| {
+        with_state(|st| st.clients.with(c, |c| cmd_find_client_matches(c, copy))) == Some(true)
+    });
+
+    if let Some(item) = item
+        && c.is_none()
+        && quiet == 0
+    {
+        cmd_find_cant_find(item, "client", copy);
+    }
+
+    log_debug!(
+        "{}: target {}, return {:p}",
+        __func__,
+        String::from_utf8_lossy(target),
+        client_log_addr(c)
+    );
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Some structs that hold a state start with the default state: it has to be the empty state.
+    #[test]
+    fn default_state_is_empty() {
+        let fs = cmd_find_state::default();
+        assert!(fs.is_empty());
+        assert_eq!(fs.idx, 0);
+        assert!(fs.flags.is_empty());
+    }
+
+    /// A state with no object is not valid, and clearing keeps the flags and sets no index.
+    #[test]
+    fn cleared_state() {
+        let mut fs = cmd_find_state::default();
+        fs.store(None, cmd_find_flags::CMD_FIND_QUIET);
+        assert!(fs.flags == cmd_find_flags::CMD_FIND_QUIET);
+        assert_eq!(fs.idx, -1);
+        assert!(!fs.is_valid());
+        assert!(fs.is_empty());
+    }
+
+    /// A copy takes the objects and the index, and keeps the flags of the target.
+    #[test]
+    fn copy_keeps_flags() {
+        let mut dst = cmd_find_state::cleared(cmd_find_flags::CMD_FIND_QUIET);
+        let src = cmd_find_state {
+            s: Some(SessionId(3)),
+            idx: 7,
+            ..cmd_find_state::default()
         };
-
-        // Trim a single trailing colon if any.
-        let copy = target.strip_suffix(':').unwrap_or(target);
-
-        // Check name and path of each client.
-        let c: *mut client = all_clients()
-            .map(NonNull::as_ptr)
-            .find(|&c| {
-                if (*c).session.is_null() {
-                    return false;
-                }
-                if streq_((*c).name, copy) {
-                    return true;
-                }
-
-                if *(*c).ttyname == b'\0' {
-                    return false;
-                }
-                if streq_((*c).ttyname, copy) {
-                    return true;
-                }
-                if libc::strncmp((*c).ttyname, _PATH_DEV, SIZEOF_PATH_DEV - 1) != 0 {
-                    return false;
-                }
-                streq_((*c).ttyname.add(SIZEOF_PATH_DEV - 1), copy)
-            })
-            .unwrap_or(null_mut());
-
-        if c.is_null() && quiet == 0 {
-            cmdq_error!(item, "can't find client: {}", copy);
-        }
-
-        log_debug!("{}: target {}, return {:p}", __func__, target, c);
-        c
+        dst.copy_from(&src);
+        assert_eq!(dst.s, Some(SessionId(3)));
+        assert_eq!(dst.idx, 7);
+        assert!(dst.flags == cmd_find_flags::CMD_FIND_QUIET);
+        assert!(!dst.is_empty());
     }
 }

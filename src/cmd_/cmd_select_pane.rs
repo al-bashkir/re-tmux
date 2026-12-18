@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::queue::{tailq_first, tailq_next, tailq_prev};
-use crate::options_::*;
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_SELECT_PANE_ENTRY: cmd_entry = cmd_entry {
@@ -25,7 +25,7 @@ pub static CMD_SELECT_PANE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::empty(),
-    exec: cmd_select_pane_exec,
+    exec: CmdExec::Safe(cmd_select_pane_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -43,252 +43,302 @@ pub static CMD_LAST_PANE_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: cmd_select_pane_exec,
+    exec: CmdExec::Safe(cmd_select_pane_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-pub unsafe fn cmd_select_pane_redraw(w: *mut window) {
-    unsafe {
-        // Redraw entire window if it is bigger than the client (the
-        // offset may change), otherwise just draw borders.
+fn cmd_select_pane_redraw(w: WindowId) {
+    // Redraw entire window if it is bigger than the client (the
+    // offset may change), otherwise just draw borders.
 
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session.is_null() || ((*c).flags.intersects(client_flag::CONTROL)) {
-                continue;
+    for c in all_client_ids() {
+        // The client has a session and is not a control client: does it show the window as its
+        // current window, and is the window bigger than its terminal?
+        let seen = with_state(|st| {
+            st.clients
+                .with(c, |cl| {
+                    let s = client_session_id(cl)?;
+                    if cl.flags.intersects(client_flag::CONTROL) {
+                        return None;
+                    }
+                    let shows = client_shows_window(st, cl, w);
+                    let bigger = shows
+                        && st
+                            .windows
+                            .with_any(w, |win| {
+                                cl.tty.sx.wrapping_sub(sidebar_width(cl)) < win.sx
+                                    || cl.tty.sy.wrapping_sub(status_line_size_in(st, cl)) < win.sy
+                            })
+                            .unwrap_or(false);
+                    Some((s, shows, bigger))
+                })
+                .flatten()
+        });
+        let Some((s, shows, bigger)) = seen else {
+            continue;
+        };
+
+        if shows && bigger {
+            server_redraw_client_id(c);
+        } else {
+            if shows {
+                with_state(|st| {
+                    st.clients
+                        .with_mut(c, |c| c.flags |= client_flag::REDRAWBORDERS)
+                });
             }
-            if (*(*(*c).session).curw).window == w && tty_window_bigger(&*c) {
-                server_redraw_client(c);
-            } else {
-                if (*(*(*c).session).curw).window == w {
-                    (*c).flags |= client_flag::REDRAWBORDERS;
-                }
-                if session_has((*c).session, w) {
-                    (*c).flags |= client_flag::REDRAWSTATUS;
-                }
+            if session_has_window(s, w) {
+                server_status_client_id(c);
             }
         }
+    }
+}
+
+/// Turn the input of a pane off or on, and redraw its borders and the status.
+fn cmd_select_pane_input(wp: PaneId, off: bool) {
+    if off {
+        window_pane_set_flags_id(wp, window_pane_flags::PANE_INPUTOFF);
+    } else {
+        window_pane_clear_flags_id(wp, window_pane_flags::PANE_INPUTOFF);
+    }
+    if let Some(w) = pane_window_id(wp) {
+        server_redraw_window_borders_id(w);
+        server_status_window_id(w);
+    }
+}
+
+/// Redraw a pane that is marked or was marked, with its borders and the status.
+fn cmd_select_pane_redraw_marked(wp: PaneId) {
+    window_pane_set_flags_id(
+        wp,
+        window_pane_flags::PANE_REDRAW
+            | window_pane_flags::PANE_STYLECHANGED
+            | window_pane_flags::PANE_THEMECHANGED,
+    );
+    if let Some(w) = pane_window_id(wp) {
+        server_redraw_window_borders_id(w);
+        server_status_window_id(w);
     }
 }
 
 /// select-pane -m or -M: change the marked pane and fire the event with the pane that is marked
 /// now (if there is one) and the pane that was marked before.
-unsafe fn cmd_select_pane_marked_pane(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let wl = (*target).wl;
-        let wp = (*target).wp;
-        let s = (*target).s;
-        let mut lwp = null_mut();
+fn cmd_select_pane_marked_pane(self_: &cmd, s: SessionId, wl: WinlinkId, wp: PaneId) -> cmd_retval {
+    let args = &self_.args;
 
-        if args_has(args, 'm') && !window_pane_is_visible(wp) {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        if server_check_marked() {
-            lwp = MARKED_PANE.wp;
-        }
+    if args.has(b'm') && !window_pane_is_visible_id(wp) {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    let marked = marked_state();
+    let lwp = marked.is_valid().then_some(marked.wp).flatten();
 
-        if args_has(args, 'M') || server_is_marked(s, wl, wp) {
-            server_clear_marked();
-        } else {
-            server_set_marked(s, wl, wp);
-        }
-        let mwp = MARKED_PANE.wp;
+    let is_marked =
+        marked.s == Some(s) && marked.wl == Some(wl) && marked.wp == Some(wp) && marked.is_valid();
+    if args.has(b'M') || is_marked {
+        set_marked_state(cmd_find_state {
+            idx: -1,
+            ..cmd_find_state::default()
+        });
+    } else {
+        set_marked_state(cmd_find_state {
+            idx: -1,
+            s: Some(s),
+            wl: Some(wl),
+            w: winlink_window(wl),
+            wp: Some(wp),
+            ..cmd_find_state::default()
+        });
+    }
+    // The pane that is marked now (the state is not checked here, as in C).
+    let mwp = marked_state().wp.filter(|&p| pane_exists_any(p));
 
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-        if !mwp.is_null() {
-            cmd_find_from_pane(&raw mut fs, mwp, cmd_find_flags::empty());
-        } else if !lwp.is_null() {
-            cmd_find_from_pane(&raw mut fs, lwp, cmd_find_flags::empty());
-        } else {
-            cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+    let mut ep = event_payload_create();
+    let fs_pane = mwp.or(lwp).unwrap_or(wp);
+    let fs = cmd_find_state::from_pane(fs_pane, cmd_find_flags::empty())
+        .unwrap_or_else(|| cmd_find_state::cleared(cmd_find_flags::empty()));
+    event_payload_set_target(&mut ep, &fs);
+    if let Some(mwp) = mwp {
+        event_payload_set_pane_id(&mut ep, "pane", mwp);
+        event_payload_set_pane_id(&mut ep, "new_pane", mwp);
+        if let Some(w) = pane_window_id(mwp) {
+            event_payload_set_window_id(&mut ep, "window", w);
         }
-        event_payload_set_target(&mut ep, &raw const fs);
-        if !mwp.is_null() {
-            event_payload_set_pane(&mut ep, "pane", mwp);
-            event_payload_set_pane(&mut ep, "new_pane", mwp);
-            event_payload_set_window(&mut ep, "window", (*mwp).window);
-        } else if !lwp.is_null() {
-            event_payload_set_pane(&mut ep, "pane", lwp);
-            event_payload_set_window(&mut ep, "window", (*lwp).window);
-        } else {
-            event_payload_set_pane(&mut ep, "pane", wp);
-            event_payload_set_window(&mut ep, "window", (*wp).window);
+    } else {
+        let pane = lwp.unwrap_or(wp);
+        event_payload_set_pane_id(&mut ep, "pane", pane);
+        if let Some(w) = pane_window_id(pane) {
+            event_payload_set_window_id(&mut ep, "window", w);
         }
-        if !lwp.is_null() {
-            event_payload_set_pane(&mut ep, "old_pane", lwp);
-        }
-        event_payload_set_int(&mut ep, "marked", !mwp.is_null() as i32);
-        events_fire("marked-pane-changed", ep);
+    }
+    if let Some(lwp) = lwp {
+        event_payload_set_pane_id(&mut ep, "old_pane", lwp);
+    }
+    event_payload_set_int(&mut ep, "marked", i32::from(mwp.is_some()));
+    events_fire("marked-pane-changed", ep);
 
-        if !lwp.is_null() {
-            (*lwp).flags |= window_pane_flags::PANE_REDRAW
-                | window_pane_flags::PANE_STYLECHANGED
-                | window_pane_flags::PANE_THEMECHANGED;
-            server_redraw_window_borders((*lwp).window);
-            server_status_window((*lwp).window);
-        }
-        if !mwp.is_null() {
-            (*mwp).flags |= window_pane_flags::PANE_REDRAW
-                | window_pane_flags::PANE_STYLECHANGED
-                | window_pane_flags::PANE_THEMECHANGED;
-            server_redraw_window_borders((*mwp).window);
-            server_status_window((*mwp).window);
-        }
-        if window_pane_is_floating(wp) {
-            window_redraw_active_switch((*wp).window, wp);
-            window_set_active_pane((*wp).window, wp, 1);
-        }
+    for pane in [lwp, mwp].into_iter().flatten() {
+        cmd_select_pane_redraw_marked(pane);
+    }
+    if layout_pane_is_floating(wp)
+        && let Some(w) = pane_window_id(wp)
+    {
+        window_redraw_active_switch_id(w, wp);
+        window_set_active_pane_id(w, wp, true);
     }
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let entry = cmd_get_entry(self_);
-        let current = cmdq_get_current(item);
-        let target = cmdq_get_target(item);
-        let wl = (*target).wl;
-        let w = (*wl).window;
-        let s = (*target).s;
-        let mut wp = (*target).wp;
-        let oo = (*wp).options;
-        let zflag = args_has(args, 'Z');
-
-        let mut lastwp: *mut window_pane;
-
-        if std::ptr::eq(entry, &CMD_LAST_PANE_ENTRY) || args_has(args, 'l') {
-            // Check for no last pane found in case the other pane was
-            // spawned without being visited (for example split-window -d).
-            lastwp = tailq_first(&raw mut (*w).last_panes);
-            if lastwp.is_null() && window_count_panes(w, true) == 2 {
-                lastwp = tailq_prev::<_, _, discr_entry>((*w).active);
-                if lastwp.is_null() {
-                    lastwp = tailq_next::<_, _, discr_entry>((*w).active);
-                }
-            }
-            if lastwp.is_null() {
-                cmdq_error!(item, "no last pane");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            if args_has(args, 'e') {
-                (*lastwp).flags &= !window_pane_flags::PANE_INPUTOFF;
-                server_redraw_window_borders((*lastwp).window);
-                server_status_window((*lastwp).window);
-            } else if args_has(args, 'd') {
-                (*lastwp).flags |= window_pane_flags::PANE_INPUTOFF;
-                server_redraw_window_borders((*lastwp).window);
-                server_status_window((*lastwp).window);
-            } else {
-                let visible = if !(*w).modal.is_null() && lastwp != (*w).modal {
-                    true
-                } else {
-                    window_pane_is_visible(lastwp)
-                };
-                if !visible && window_push_zoom(w, false, zflag) {
-                    server_redraw_window(w);
-                }
-                window_redraw_active_switch(w, lastwp);
-                if window_set_active_pane(w, lastwp, 1) != 0 {
-                    cmd_find_from_winlink(current, wl, cmd_find_flags::empty());
-                    cmd_select_pane_redraw(w);
-                }
-                if !visible && window_pop_zoom(w) {
-                    server_redraw_window(w);
-                }
-            }
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if args_has(args, 'm') || args_has(args, 'M') {
-            return cmd_select_pane_marked_pane(self_, item);
-        }
-
-        let style = args_get(args, b'P');
-        if !style.is_null() {
-            let o = options_set_string!(oo, "window-style", false, "{}", _s(style));
-            if o.is_null() {
-                cmdq_error!(item, "bad style: {}", _s(style));
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            options_set_string!(oo, "window-active-style", false, "{}", _s(style),);
-            (*wp).flags |= window_pane_flags::PANE_REDRAW
-                | window_pane_flags::PANE_STYLECHANGED
-                | window_pane_flags::PANE_THEMECHANGED;
-        }
-        if args_has(args, 'g') {
-            cmdq_print!(item, "{}", _s(options_get_string_(oo, "window-style")),);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if args_has(args, 'L') {
-            window_push_zoom(w, false, true);
-            wp = window_pane_find_left(wp);
-            window_pop_zoom(w);
-        } else if args_has(args, 'R') {
-            window_push_zoom(w, false, true);
-            wp = window_pane_find_right(wp);
-            window_pop_zoom(w);
-        } else if args_has(args, 'U') {
-            window_push_zoom(w, false, true);
-            wp = window_pane_find_up(wp);
-            window_pop_zoom(w);
-        } else if args_has(args, 'D') {
-            window_push_zoom(w, false, true);
-            wp = window_pane_find_down(wp);
-            window_pop_zoom(w);
-        }
-        if wp.is_null() {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if args_has(args, 'e') {
-            (*wp).flags &= !window_pane_flags::PANE_INPUTOFF;
-            server_redraw_window_borders((*wp).window);
-            server_status_window((*wp).window);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        if args_has(args, 'd') {
-            (*wp).flags |= window_pane_flags::PANE_INPUTOFF;
-            server_redraw_window_borders((*wp).window);
-            server_status_window((*wp).window);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if args_has(args, 'T') {
-            let title = format_single_from_target(item, args_get_(args, 'T'));
-            if screen_set_title(&raw mut (*wp).base, title, false) != 0 {
-                input_fire_pane_title_changed(wp, title);
-                server_redraw_window_borders((*wp).window);
-                server_status_window((*wp).window);
-            }
-            free_(title);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if wp == (*w).active {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        let visible = if !(*w).modal.is_null() && wp != (*w).modal {
-            true
-        } else {
-            window_pane_is_visible(wp)
-        };
-        if !visible && window_push_zoom(w, false, zflag) {
-            server_redraw_window(w);
-        }
-        window_redraw_active_switch(w, wp);
-        if window_set_active_pane(w, wp, 1) != 0 {
-            cmd_find_from_winlink_pane(current, wl, wp, cmd_find_flags::empty());
-        }
-        cmdq_insert_hook!(s, item, current, "after-select-pane");
-        cmd_select_pane_redraw(w);
-        if !visible && window_pop_zoom(w) {
-            server_redraw_window(w);
-        }
-
-        cmd_retval::CMD_RETURN_NORMAL
+/// Make the pane the active pane of its window, with the zoom rules of select-pane.
+fn cmd_select_pane_activate(item: CmdqItemId, wl: WinlinkId, w: WindowId, wp: PaneId, zflag: bool) {
+    let modal = window_modal_id(w);
+    let visible = if modal.is_some() && Some(wp) != modal {
+        true
+    } else {
+        window_pane_is_visible_id(wp)
+    };
+    if !visible && window_push_zoom_id(w, false, zflag) {
+        server_redraw_window_id(w);
     }
+    window_redraw_active_switch_id(w, wp);
+    if window_set_active_pane_id(w, wp, true) {
+        cmdq_set_current_id(
+            item,
+            cmd_find_state::from_winlink_pane(wl, wp, cmd_find_flags::empty()),
+        );
+    }
+    let current = cmdq_get_current_id(item);
+    cmdq_insert_hook_id(item, Some(&current), format_args!("after-select-pane"));
+    cmd_select_pane_redraw(w);
+    if !visible && window_pop_zoom_id(w) {
+        server_redraw_window_id(w);
+    }
+}
+
+fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let (Some(s), Some(wl), Some(target_wp)) = (target.s, target.wl, target.wp) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(w) = winlink_window(wl) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let zflag = args.has(b'Z');
+
+    if std::ptr::eq(self_.entry, &raw const CMD_LAST_PANE_ENTRY) || args.has(b'l') {
+        // Check for no last pane found in case the other pane was
+        // spawned without being visited (for example split-window -d).
+        let mut lastwp = pane_list_first(w, PaneList::LastPanes).map(|i| i.id);
+        if lastwp.is_none() && window_count_panes_id(w, true) == 2 {
+            let active = window_active_id(w);
+            lastwp = active
+                .and_then(|a| pane_list_neighbour(w, PaneList::Panes, a, false))
+                .or_else(|| active.and_then(|a| pane_list_neighbour(w, PaneList::Panes, a, true)))
+                .map(|i| i.id);
+        }
+        let Some(lastwp) = lastwp else {
+            cmdq_error_id!(item, "no last pane");
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+        if args.has(b'e') {
+            cmd_select_pane_input(lastwp, false);
+        } else if args.has(b'd') {
+            cmd_select_pane_input(lastwp, true);
+        } else {
+            let modal = window_modal_id(w);
+            let visible = if modal.is_some() && Some(lastwp) != modal {
+                true
+            } else {
+                window_pane_is_visible_id(lastwp)
+            };
+            if !visible && window_push_zoom_id(w, false, zflag) {
+                server_redraw_window_id(w);
+            }
+            window_redraw_active_switch_id(w, lastwp);
+            if window_set_active_pane_id(w, lastwp, true) {
+                cmdq_set_current_id(
+                    item,
+                    cmd_find_state::from_winlink(wl, cmd_find_flags::empty()),
+                );
+                cmd_select_pane_redraw(w);
+            }
+            if !visible && window_pop_zoom_id(w) {
+                server_redraw_window_id(w);
+            }
+        }
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    if args.has(b'm') || args.has(b'M') {
+        return cmd_select_pane_marked_pane(self_, s, wl, target_wp);
+    }
+
+    if let Some(style) = args.flag_values(b'P').last().and_then(args_value::as_bytes) {
+        if !window_pane_set_string_option_id(target_wp, "window-style", style) {
+            cmdq_error_bytes_id(item, &[b"bad style: ", style].concat());
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        window_pane_set_string_option_id(target_wp, "window-active-style", style);
+        window_pane_set_flags_id(
+            target_wp,
+            window_pane_flags::PANE_REDRAW
+                | window_pane_flags::PANE_STYLECHANGED
+                | window_pane_flags::PANE_THEMECHANGED,
+        );
+    }
+    if args.has(b'g') {
+        let style = window_pane_string_option_id(target_wp, "window-style").unwrap_or_default();
+        cmdq_print_bytes_id(item, &style);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    let mut wp = Some(target_wp);
+    if args.has(b'L') {
+        window_push_zoom_id(w, false, true);
+        wp = wp.and_then(window_pane_find_left_id);
+        window_pop_zoom_id(w);
+    } else if args.has(b'R') {
+        window_push_zoom_id(w, false, true);
+        wp = wp.and_then(window_pane_find_right_id);
+        window_pop_zoom_id(w);
+    } else if args.has(b'U') {
+        window_push_zoom_id(w, false, true);
+        wp = wp.and_then(window_pane_find_up_id);
+        window_pop_zoom_id(w);
+    } else if args.has(b'D') {
+        window_push_zoom_id(w, false, true);
+        wp = wp.and_then(window_pane_find_down_id);
+        window_pop_zoom_id(w);
+    }
+    let Some(wp) = wp else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+
+    if args.has(b'e') {
+        cmd_select_pane_input(wp, false);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    if args.has(b'd') {
+        cmd_select_pane_input(wp, true);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    if let Some(template) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
+        let title = format_single_from_target_bytes(item, template);
+        if window_pane_set_title_id(wp, &title) {
+            window_pane_fire_title_changed_id(wp, &title);
+            if let Some(w) = pane_window_id(wp) {
+                server_redraw_window_borders_id(w);
+                server_status_window_id(w);
+            }
+        }
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    if window_active_id(w) == Some(wp) {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    cmd_select_pane_activate(item, wl, w, wp, zflag);
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

@@ -11,16 +11,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::{
-    queue::{
-        tailq_concat, tailq_first, tailq_foreach, tailq_init_, tailq_insert_tail, tailq_next,
-        tailq_remove,
-    },
-    strlcat, strlcpy,
-};
-use crate::libc::{strchr, strlen, strncmp};
+
+#![forbid(unsafe_code)]
+
+use std::rc::Rc;
+
 use crate::options_::*;
-use crate::xmalloc::{xrealloc_, xreallocarray_};
 use crate::*;
 
 pub mod cmd_attach_session;
@@ -277,246 +273,173 @@ pub static CMD_TABLE: [&cmd_entry; 96] = [
 ];
 
 // Instance of a command.
-#[repr(C)]
 pub struct cmd {
     pub entry: &'static cmd_entry,
-    pub args: *mut args,
+    pub args: args,
     pub group: u32,
-    pub file: *mut u8,
+    /// The name of the file the command was read from.
+    pub file: Option<Rc<[u8]>>,
     pub line: u32,
     pub parse_flags: cmd_parse_input_flags,
-
-    pub qentry: tailq_entry<cmd>,
 }
-pub type cmds = tailq_head<cmd>;
 
-pub struct qentry;
-impl Entry<cmd, qentry> for cmd {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<cmd> {
-        unsafe { &raw mut (*this).qentry }
+impl cmd {
+    /// The text of the command: its name, then its arguments.
+    pub fn print(&self) -> Vec<u8> {
+        let mut out = self.entry.name.as_bytes().to_vec();
+        let args = self.args.print();
+        if !args.is_empty() {
+            out.push(b' ');
+            out.extend_from_slice(&args);
+        }
+        out
     }
+
+    /// The file and line the command was read from.
+    pub fn source(&self) -> (Option<&[u8]>, u32) {
+        (self.file.as_deref(), self.line)
+    }
+
+    /// Copy the command, and put the arguments of the caller in its strings.
+    pub fn copy(&self, argv: &[&[u8]]) -> cmd {
+        let args = self.args.copy(argv);
+        cmd {
+            entry: self.entry,
+            args,
+            group: 0,
+            file: self.file.clone(),
+            line: self.line,
+            parse_flags: cmd_parse_input_flags::empty(),
+        }
+    }
+}
+
+/// List of commands. A list is built as an owned value, then shared as an `Rc` that holds the
+/// references; nobody changes it after it is shared.
+pub struct cmd_list {
+    pub group: u32,
+    pub cmds: Vec<cmd>,
 }
 
 /// Next group number for new command list.
 static CMD_LIST_NEXT_GROUP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
-macro_rules! cmd_log_argv {
-   ($argc:expr, $argv:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_log_argv_($argc, $argv, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmd_log_argv;
+/// An argument vector that does not pack or unpack.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ArgvError;
 
-// Log an argument vector.
-pub unsafe fn cmd_log_argv_(argc: i32, argv: *mut *mut u8, args: std::fmt::Arguments) {
-    unsafe {
-        let prefix = args.to_string();
-        for i in 0..argc {
-            log_debug!("{}: argv[{}]{}", prefix, i, _s(*argv.add(i as usize)));
-        }
+/// Log an argument vector.
+pub fn argv_log<A: AsRef<[u8]>>(prefix: &str, argv: &[A]) {
+    for (i, arg) in argv.iter().enumerate() {
+        log_debug!("{}: argv[{}]{}", prefix, i, _b(arg.as_ref()));
     }
 }
 
-pub unsafe fn cmd_append_argv(argc: *mut c_int, argv: *mut *mut *mut u8, arg: *const u8) {
-    unsafe {
-        *argv = xreallocarray_::<*mut u8>(*argv, (*argc) as usize + 1).as_ptr();
-        *(*argv).add((*argc) as usize) = xstrdup(arg).as_ptr();
-        *argc += 1;
+/// Pack the arguments in `buf` as C strings, one after the other. The text and the NUL of each one
+/// must fit in what is left of `buf`.
+pub fn argv_pack<A: AsRef<[u8]>>(argv: &[A], buf: &mut [u8]) -> Result<(), ArgvError> {
+    if argv.is_empty() {
+        return Ok(());
     }
-}
+    argv_log("cmd_pack_argv", argv);
 
-pub unsafe fn cmd_pack_argv(
-    argc: c_int,
-    argv: *mut *mut u8,
-    mut buf: *mut u8,
-    mut len: usize,
-) -> c_int {
-    unsafe {
-        //
-        if argc == 0 {
-            return 0;
-        }
-        cmd_log_argv!(argc, argv, "cmd_pack_argv");
-
-        *buf = b'\0';
-        for i in 0..argc {
-            if strlcpy(buf, *argv.add(i as usize), len) >= len {
-                return -1;
-            }
-            let arglen = strlen(*argv.add(i as usize)) + 1;
-            buf = buf.add(arglen);
-            len -= arglen;
-        }
-
-        0
+    let mut rest = buf;
+    for arg in argv {
+        let arg = until_nul(arg.as_ref());
+        let Some((out, tail)) = rest.split_at_mut_checked(arg.len() + 1) else {
+            return Err(ArgvError);
+        };
+        let (nul, text) = out.split_last_mut().ok_or(ArgvError)?;
+        text.copy_from_slice(arg);
+        *nul = b'\0';
+        rest = tail;
     }
+    Ok(())
 }
 
-pub unsafe fn cmd_unpack_argv(
-    mut buf: *mut u8,
-    mut len: usize,
-    argc: c_int,
-    argv: *mut *mut *mut u8,
-) -> c_int {
-    unsafe {
-        if argc == 0 {
-            return 0;
-        }
-        if !(0..=1000).contains(&argc) {
-            return -1;
-        }
-        // There must be a byte to terminate the last string with.
-        if len == 0 {
-            return -1;
-        }
-        *argv = xcalloc_::<*mut u8>(argc as usize).as_ptr();
-
-        *buf.add(len - 1) = b'\0';
-        for i in 0..argc {
-            if len == 0 {
-                cmd_free_argv(argc, *argv);
-                return -1;
-            }
-
-            let arglen = strlen(buf) + 1;
-            *(*argv).add(i as usize) = xstrdup(buf).as_ptr();
-
-            buf = buf.add(arglen);
-            len -= arglen;
-        }
-        cmd_log_argv!(argc, *argv, "cmd_unpack_argv");
-
-        0
+/// Unpack `argc` C strings from `buf`. The last byte of `buf` is made a NUL, so that the last
+/// string ends there.
+pub fn argv_unpack(buf: &mut [u8], argc: c_int) -> Result<Vec<Vec<u8>>, ArgvError> {
+    if argc == 0 {
+        return Ok(Vec::new());
     }
-}
-
-pub unsafe fn cmd_copy_argv(argc: c_int, argv: *const *mut u8) -> *mut *mut u8 {
-    unsafe {
-        if argc == 0 {
-            return null_mut();
-        }
-        let new_argv: *mut *mut u8 = xcalloc(argc as usize + 1, size_of::<*mut u8>())
-            .cast()
-            .as_ptr();
-        for i in 0..argc {
-            if !(*argv.add(i as usize)).is_null() {
-                *new_argv.add(i as usize) = xstrdup(*argv.add(i as usize)).as_ptr();
-            }
-        }
-        new_argv
+    if !(0..=1000).contains(&argc) {
+        return Err(ArgvError);
     }
-}
+    // There must be a byte to terminate the last string with.
+    let last = buf.last_mut().ok_or(ArgvError)?;
+    *last = b'\0';
 
-pub unsafe fn cmd_free_argv(argc: c_int, argv: *mut *mut u8) {
-    unsafe {
-        if argc == 0 {
-            return;
+    let mut argv = Vec::with_capacity(argc as usize);
+    let mut rest: &[u8] = buf;
+    for _ in 0..argc {
+        if rest.is_empty() {
+            return Err(ArgvError);
         }
-        for i in 0..argc {
-            free(*argv.add(i as usize) as _);
-        }
-        free(argv as _);
+        let (arg, tail) = rest.split_at(rest.iter().position(|&b| b == 0).unwrap_or(rest.len()));
+        argv.push(arg.to_vec());
+        rest = tail.get(1..).unwrap_or_default();
     }
+    argv_log("cmd_unpack_argv", &argv);
+
+    Ok(argv)
 }
 
-pub unsafe fn cmd_stringify_argv(argc: c_int, argv: *mut *mut u8) -> String {
-    unsafe {
-        if argc == 0 {
-            return String::new();
+/// The arguments as one line, each one quoted so that it reads back as one argument.
+pub fn argv_stringify<A: AsRef<[u8]>>(argv: &[A]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for (i, arg) in argv.iter().enumerate() {
+        let arg = arg.as_ref();
+        let s = args_escape_bytes(arg);
+        log_debug!("{}: {} {} = {}", "cmd_stringify_argv", i, _b(arg), _b(&s));
+
+        if i != 0 {
+            buf.push(b' ');
         }
-
-        let mut buf = String::new();
-        for i in 0..argc {
-            let s = args_escape(*argv.add(i as usize));
-            log_debug!(
-                "{}: {} {} = {}",
-                "cmd_stringify_argv",
-                i,
-                _s(*argv.add(i as usize)),
-                _s(s)
-            );
-
-            if i != 0 {
-                buf.push(' ');
-            }
-            buf.push_str(&cstr_to_str(s));
-
-            free(s as _);
-        }
-        buf
+        buf.extend_from_slice(&s);
     }
+    buf
 }
 
-pub unsafe fn cmd_get_entry(cmd: *const cmd) -> &'static cmd_entry {
-    unsafe { (*cmd).entry }
+/// The text that the alias `name` stands for: an item `name=text` of the option `command-alias`.
+pub fn cmd_get_alias(name: &[u8]) -> Option<Vec<u8>> {
+    let name = until_nul(name);
+
+    options_read(&[OptionsOwner::Server], |sets| {
+        sets[0]
+            .array_strings("command-alias")?
+            .into_iter()
+            .find_map(|item| {
+                let n = item.iter().position(|&b| b == b'=')?;
+                let (key, [_, value @ ..]) = item.split_at(n) else {
+                    return None;
+                };
+                (key == name).then(|| value.to_vec())
+            })
+    })
+    .flatten()
 }
 
-pub unsafe fn cmd_get_args(cmd: *mut cmd) -> *mut args {
-    unsafe { (*cmd).args }
-}
-
-pub unsafe fn cmd_get_group(cmd: *const cmd) -> c_uint {
-    unsafe { (*cmd).group }
-}
-
-pub unsafe fn cmd_get_source(cmd: *mut cmd, file: *mut *const u8, line: &AtomicU32) {
-    unsafe {
-        if !file.is_null() {
-            *file = (*cmd).file;
-        }
-        line.store((*cmd).line, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// Get parse flags for command.
-pub unsafe fn cmd_get_parse_flags(cmd: *mut cmd) -> cmd_parse_input_flags {
-    unsafe { (*cmd).parse_flags }
-}
-
-pub unsafe fn cmd_get_alias(name: *const u8) -> *mut u8 {
-    unsafe {
-        let o = options_get_only(GLOBAL_OPTIONS, "command-alias");
-        if o.is_null() {
-            return null_mut();
-        }
-        let wanted = strlen(name);
-
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let ov = options_array_item_value(a);
-
-            let equals = strchr((*ov).string, b'=' as i32);
-            if !equals.is_null() {
-                let n = equals.addr() - (*ov).string.addr();
-                if n == wanted && strncmp(name, (*ov).string, n) == 0 {
-                    return xstrdup(equals.add(1)).as_ptr();
-                }
-            }
-
-            a = options_array_next(a);
-        }
-        null_mut()
-    }
-}
-
-pub fn cmd_find(name: &str) -> Result<&'static cmd_entry, String> {
+/// The command that a name stands for (its name, a prefix of it that no other command has, or its
+/// alias), or the text of why there is none. The text has the bytes of the name as they are.
+pub fn cmd_find(name: &[u8]) -> Result<&'static cmd_entry, Vec<u8>> {
     let mut found = None;
     let mut ambiguous: bool = false;
 
     for entry in CMD_TABLE {
-        if entry.alias.is_some_and(|alias| alias == name) {
+        if entry.alias.is_some_and(|alias| alias.as_bytes() == name) {
             ambiguous = false;
             found = Some(entry);
             break;
         }
 
-        if entry.name.starts_with(name) {
+        if entry.name.as_bytes().starts_with(name) {
             if found.is_some() {
                 ambiguous = true;
             }
             found = Some(entry);
 
-            if entry.name == name {
+            if entry.name.as_bytes() == name {
                 break;
             }
         }
@@ -525,19 +448,19 @@ pub fn cmd_find(name: &str) -> Result<&'static cmd_entry, String> {
     if !ambiguous {
         match found {
             Some(value) => {
-                log_debug!("cmd_find: {name} found");
+                log_debug!("cmd_find: {} found", _b(name));
                 Ok(value)
             }
-            None => Err(format!("unknown command: {name}")),
+            None => Err([b"unknown command: ", name].concat()),
         }
     } else {
-        let mut msg = format!("ambiguous command: {name}, could be: ");
+        let mut msg = [b"ambiguous command: ", name, b", could be: "].concat();
 
         // TODO, once https://github.com/rust-lang/rust/issues/79524 is stabilized rewrite
         for entry in CMD_TABLE {
-            if entry.name.starts_with(name) {
-                msg.push_str(entry.name);
-                msg.push_str(", ");
+            if entry.name.as_bytes().starts_with(name) {
+                msg.extend_from_slice(entry.name.as_bytes());
+                msg.extend_from_slice(b", ");
             }
         }
 
@@ -548,262 +471,144 @@ pub fn cmd_find(name: &str) -> Result<&'static cmd_entry, String> {
     }
 }
 
-pub unsafe fn cmd_parse(
-    values: *mut args_value,
-    count: c_uint,
-    file: Option<&str>,
+/// Make a command from its arguments (the first is its name), or the text of why it is not one.
+pub fn cmd_parse(
+    values: &[args_value],
+    file: Option<&[u8]>,
     line: c_uint,
     parse_flags: cmd_parse_input_flags,
-) -> Result<*mut cmd, String> {
-    unsafe {
-        let mut error: *mut u8 = null_mut();
+) -> Result<cmd, Vec<u8>> {
+    let Some(name) = values.first().and_then(args_value::as_c_str) else {
+        return Err(b"no command".to_vec());
+    };
+    let entry = cmd_find(name.to_bytes())?;
 
-        if count == 0 || (*values).type_ != args_type::ARGS_STRING {
-            return Err("no command".to_string());
+    let args = match args_parse(&entry.args, values) {
+        Ok(args) => args,
+        Err(ArgsError::Usage) => {
+            return Err(format!("usage: {} {}", entry.name, entry.usage).into_bytes());
         }
-        let entry = cmd_find(&cstr_to_str((*values).union_.string))?;
-
-        let args = args_parse(&entry.args, values, count, &raw mut error);
-        if args.is_null() && error.is_null() {
-            return Err(format!("usage: {} {}", entry.name, entry.usage));
+        Err(ArgsError::Cause(cause)) => {
+            return Err([b"command ", entry.name.as_bytes(), b": ", &cause].concat());
         }
-        if args.is_null() {
-            let cause = format!("command {}: {}", entry.name, _s(error));
-            free(error as _);
-            return Err(cause);
-        }
+    };
 
-        let cmd: *mut cmd = Box::leak(Box::new(cmd {
-            entry,
-            args,
-            group: 0,
-            file: null_mut(),
-            line: 0,
-            parse_flags,
-            qentry: tailq_entry {
-                tqe_next: null_mut(),
-                tqe_prev: null_mut(),
-            },
-        }));
-
-        if let Some(file) = file {
-            let mut file = file.to_string();
-            file.push('\0');
-            (*cmd).file = file.leak().as_mut_ptr().cast();
-        }
-        (*cmd).line = line;
-
-        Ok(cmd)
-    }
+    Ok(cmd {
+        entry,
+        args,
+        group: 0,
+        file: file.map(Rc::from),
+        line,
+        parse_flags,
+    })
 }
 
-pub unsafe fn cmd_free(cmd: *mut cmd) {
-    unsafe {
-        free((*cmd).file as _);
-
-        args_free((*cmd).args);
-        free(cmd as _);
-    }
-}
-
-pub unsafe fn cmd_copy(cmd: *mut cmd, argc: c_int, argv: *mut *mut u8) -> *mut cmd {
-    unsafe {
-        let new_cmd: *mut cmd = Box::leak(Box::new(cmd {
-            entry: (*cmd).entry,
-            args: args_copy((*cmd).args, argc, argv),
-            group: 0,
-            file: null_mut(),
-            line: 0,
-            parse_flags: cmd_parse_input_flags::empty(),
-            qentry: tailq_entry {
-                tqe_next: null_mut(),
-                tqe_prev: null_mut(),
-            },
-        }));
-
-        if !(*cmd).file.is_null() {
-            (*new_cmd).file = xstrdup((*cmd).file).as_ptr();
-        }
-        (*new_cmd).line = (*cmd).line;
-
-        new_cmd
-    }
-}
-
-pub unsafe fn cmd_print(cmd: *mut cmd) -> *mut u8 {
-    unsafe {
-        let s = args_print((*cmd).args);
-        let out = if *s != b'\0' {
-            format_nul!("{} {}", (*cmd).entry.name, _s(s))
-        } else {
-            xstrdup__((*cmd).entry.name)
-        };
-        free(s as _);
-
-        out
-    }
-}
-
-pub fn cmd_list_new<'a>() -> &'a mut cmd_list {
+pub fn cmd_list_new() -> cmd_list {
     let group = CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-    let list = Box::leak(Box::new(tailq_head {
-        tqh_first: null_mut(),
-        tqh_last: null_mut(),
-    }));
-    tailq_init_(list);
-
-    Box::leak(Box::new(cmd_list {
-        references: 1,
+    cmd_list {
         group,
-        list: list as _,
-    }))
-}
-
-pub unsafe fn cmd_list_append(cmdlist: *mut cmd_list, cmd: *mut cmd) {
-    unsafe {
-        (*cmd).group = (*cmdlist).group;
-        tailq_insert_tail::<_, qentry>((*cmdlist).list, cmd);
-    }
-}
-
-pub unsafe fn cmd_list_append_all(cmdlist: *mut cmd_list, from: *mut cmd_list) {
-    unsafe {
-        for cmd in tailq_foreach::<_, qentry>((*from).list).map(NonNull::as_ptr) {
-            (*cmd).group = (*cmdlist).group;
-        }
-        tailq_concat::<_, qentry>((*cmdlist).list, (*from).list);
-    }
-}
-
-pub unsafe fn cmd_list_move(cmdlist: *mut cmd_list, from: *mut cmd_list) {
-    unsafe {
-        tailq_concat::<_, qentry>((*cmdlist).list, (*from).list);
-        (*cmdlist).group = CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-pub unsafe fn cmd_list_free(cmdlist: *mut cmd_list) {
-    unsafe {
-        (*cmdlist).references -= 1;
-        if (*cmdlist).references != 0 {
-            return;
-        }
-
-        for cmd in tailq_foreach::<_, qentry>((*cmdlist).list).map(NonNull::as_ptr) {
-            tailq_remove::<_, qentry>((*cmdlist).list, cmd);
-            cmd_free(cmd);
-        }
-        free_((*cmdlist).list);
-        free_(cmdlist);
-    }
-}
-
-pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8) -> *mut cmd_list {
-    unsafe {
-        let mut group: u32 = cmdlist.group;
-        let s = cmd_list_print(cmdlist, 0);
-        log_debug!("{}: {}", "cmd_list_copy", _s(s));
-        free(s as _);
-
-        let new_cmdlist = cmd_list_new();
-        for cmd in tailq_foreach_const(cmdlist.list).map(NonNull::as_ptr) {
-            if (*cmd).group != group {
-                new_cmdlist.group =
-                    CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                group = (*cmd).group;
-            }
-            let new_cmd = cmd_copy(cmd, argc, argv);
-            cmd_list_append(new_cmdlist, new_cmd);
-        }
-
-        let s = cmd_list_print(new_cmdlist, 0);
-        log_debug!("{}: {}", "cmd_list_copy", _s(s));
-        free(s as _);
-
-        new_cmdlist
+        cmds: Vec::new(),
     }
 }
 
 pub const CMD_LIST_PRINT_ESCAPED: c_int = 0x1;
 pub const CMD_LIST_PRINT_NO_GROUPS: c_int = 0x2;
 
-pub fn cmd_list_print(cmdlist: &cmd_list, flags: c_int) -> *mut u8 {
-    unsafe {
-        let mut len = 1;
-        let mut buf: *mut u8 = xcalloc(1, len).cast().as_ptr();
+impl cmd_list {
+    /// Add a command at the end, in the group of the list.
+    pub fn append(&mut self, mut cmd: cmd) {
+        cmd.group = self.group;
+        self.cmds.push(cmd);
+    }
+
+    /// Move all the commands of `from` to the end, in the group of the list.
+    pub fn append_all(&mut self, from: &mut cmd_list) {
+        for cmd in &mut from.cmds {
+            cmd.group = self.group;
+        }
+        self.cmds.append(&mut from.cmds);
+    }
+
+    /// Move all the commands of `from` to the end (they keep their groups), then start a new
+    /// group.
+    pub fn move_from(&mut self, from: &mut cmd_list) {
+        self.cmds.append(&mut from.cmds);
+        self.group = CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The text of the list: the commands, one group after the other.
+    pub fn print(&self, flags: c_int) -> Vec<u8> {
         let escaped = flags & CMD_LIST_PRINT_ESCAPED;
         let no_groups = flags & CMD_LIST_PRINT_NO_GROUPS;
 
-        let single_separator = if escaped != 0 { c!(" \\; ") } else { c!(" ; ") };
-        let double_separator = if escaped != 0 {
-            c!(" \\;\\; ")
-        } else {
-            c!(" ;; ")
-        };
+        let single_separator: &[u8] = if escaped != 0 { b" \\; " } else { b" ; " };
+        let double_separator: &[u8] = if escaped != 0 { b" \\;\\; " } else { b" ;; " };
 
-        for cmd in tailq_foreach_const::<_, qentry>(cmdlist.list).map(NonNull::as_ptr) {
-            let this = cmd_print(cmd);
+        let mut buf = Vec::new();
+        for (i, cmd) in self.cmds.iter().enumerate() {
+            buf.extend_from_slice(&cmd.print());
 
-            len += strlen(this) + 6;
-            buf = xrealloc_(buf, len).as_ptr();
-
-            strlcat(buf, this, len);
-
-            let next = tailq_next::<_, _, qentry>(cmd);
-            if !next.is_null() {
-                let separator = if no_groups == 0 && (*cmd).group != (*next).group {
+            if let Some(next) = self.cmds.get(i + 1) {
+                buf.extend_from_slice(if no_groups == 0 && cmd.group != next.group {
                     double_separator
                 } else {
                     single_separator
-                };
-                strlcat(buf, separator, len);
+                });
             }
-
-            free_(this);
         }
-
         buf
     }
-}
 
-pub unsafe fn cmd_list_first(cmdlist: *mut cmd_list) -> *mut cmd {
-    unsafe { tailq_first((*cmdlist).list) }
-}
+    /// Whether every command has one of the flags.
+    pub fn all_have(&self, flag: cmd_flag) -> bool {
+        self.cmds.iter().all(|cmd| cmd.entry.flags.intersects(flag))
+    }
 
-pub unsafe fn cmd_list_next(cmd: *mut cmd) -> *mut cmd {
-    unsafe { tailq_next::<_, _, qentry>(cmd) }
-}
-
-pub unsafe fn cmd_list_all_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool {
-    unsafe {
-        tailq_foreach((*cmdlist).list).all(|cmd| (*cmd.as_ptr()).entry.flags.intersects(flag))
+    /// Whether some command has one of the flags.
+    pub fn any_have(&self, flag: cmd_flag) -> bool {
+        self.cmds.iter().any(|cmd| cmd.entry.flags.intersects(flag))
     }
 }
 
-pub unsafe fn cmd_list_any_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool {
-    unsafe {
-        tailq_foreach((*cmdlist).list).any(|cmd| (*cmd.as_ptr()).entry.flags.intersects(flag))
+/// Copy a list, and put the arguments of the command in the strings of its commands.
+pub fn cmd_list_copy(cmdlist: &cmd_list, argv: &[&[u8]]) -> cmd_list {
+    let mut group: u32 = cmdlist.group;
+    log_debug!("{}: {}", "cmd_list_copy", _b(&cmdlist.print(0)));
+
+    let mut new_cmdlist = cmd_list_new();
+    for cmd in &cmdlist.cmds {
+        if cmd.group != group {
+            new_cmdlist.group =
+                CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            group = cmd.group;
+        }
+        let new_cmd = cmd.copy(argv);
+        new_cmdlist.append(new_cmd);
     }
+
+    log_debug!("{}: {}", "cmd_list_copy", _b(&new_cmdlist.print(0)));
+
+    new_cmdlist
 }
 
-/// The cell of the pane that the mouse event points at (x, y), or None when the pointer is outside
-/// the pane. With `last` the previous position of the pointer counts.
-pub fn mouse_at(wp: &window_pane, m: &mouse_event, last: bool) -> Option<(u32, u32)> {
-    let x: u32;
-    let mut y: u32;
-
-    // The window area starts after the sidebar; a drag that goes into it stays at the left edge.
-    if last {
-        x = m.lx.saturating_sub(m.sidebar) + m.ox;
-        y = m.ly + m.oy;
-    } else {
-        x = m.x.saturating_sub(m.sidebar) + m.ox;
-        y = m.y + m.oy;
-    }
+/// The place of a mouse event in a pane that has the offsets `xoff` and `yoff` and the size `sx`
+/// and `sy`: the column and the line in the pane, or none if the event is not in the pane. The
+/// last event is the one before it (`last`). The window area starts after the sidebar; a drag that
+/// goes into it stays at the left edge.
+fn mouse_at_in(
+    (xoff, yoff, sx, sy): (i32, i32, u32, u32),
+    m: &mouse_event,
+    last: bool,
+) -> Option<(u32, u32)> {
+    // C `u_int` sums, which wrap.
+    let x = if last { m.lx } else { m.x }
+        .saturating_sub(m.sidebar)
+        .wrapping_add(m.ox);
+    let mut y = if last { m.ly } else { m.y }.wrapping_add(m.oy);
     log_debug!(
         "{}: x={}, y={}{}",
-        "mouse_at",
+        "cmd_mouse_at",
         x,
         y,
         if last { " (last)" } else { "" }
@@ -814,111 +619,95 @@ pub fn mouse_at(wp: &window_pane, m: &mouse_event, last: bool) -> Option<(u32, u
     }
 
     // The offsets are signed and may be negative; the positions are not.
-    if (x as i32) < wp.xoff || (x as i32) >= wp.xoff.wrapping_add(wp.sx as i32) {
+    if (x as i32) < xoff || (x as i32) >= xoff.wrapping_add(sx as i32) {
+        return None;
+    }
+    if (y as i32) < yoff || (y as i32) >= yoff.wrapping_add(sy as i32) {
         return None;
     }
 
-    if (y as i32) < wp.yoff || (y as i32) >= wp.yoff.wrapping_add(wp.sy as i32) {
+    Some((x.wrapping_sub(xoff as u32), y.wrapping_sub(yoff as u32)))
+}
+
+/// The column and the line of a mouse event in a pane (live or closed), or none if the event is
+/// not in the pane.
+pub fn mouse_at(wp: PaneId, m: &mouse_event, last: bool) -> Option<(u32, u32)> {
+    let place = with_state(|st| st.panes.with_any(wp, |wp| (wp.xoff, wp.yoff, wp.sx, wp.sy)))?;
+    mouse_at_in(place, m, last)
+}
+
+/// The session of a mouse event, and its winlink: the current one, or the one that shows the
+/// window of the event. There is no result if the event is not valid or has no session, or if its
+/// session or window is gone. The winlink is none if the session has no current winlink, or does
+/// not show the window.
+pub fn mouse_window(m: &mouse_event) -> Option<(SessionId, Option<WinlinkId>)> {
+    if !m.valid || m.s == -1 {
         return None;
     }
+    let s = SessionId(m.s as u32);
+    session_exists(s).then_some(())?;
 
-    Some((
-        x.wrapping_sub(wp.xoff as u32),
-        y.wrapping_sub(wp.yoff as u32),
-    ))
+    let wl = if m.w == -1 {
+        session_curw(s)
+    } else {
+        let w = WindowId(m.w as u32);
+        window_exists(w).then_some(())?;
+        session_winlink_ids(s).find(|&wl| winlink_window(wl) == Some(w))
+    };
+    Some((s, wl))
 }
 
-/// Adapter of `mouse_at` for the callers that keep the C shape: 0 and the position in `xp` and
-/// `yp` (each may be null), or -1.
-pub unsafe fn cmd_mouse_at(
-    wp: *mut window_pane,
-    m: *mut mouse_event,
-    xp: *mut c_uint,
-    yp: *mut c_uint,
-    last: c_int,
-) -> c_int {
-    // SAFETY: the caller gives a valid pane and mouse event, and xp and yp are null or valid.
-    unsafe {
-        let Some((x, y)) = mouse_at(&*wp, &*m, last != 0) else {
-            return -1;
-        };
-        if !xp.is_null() {
-            *xp = x;
+/// The pane of a mouse event in the window of a winlink: the pane of the event or the active pane
+/// (which can be none). There is no result if the pane is gone or not in the window, or if another
+/// pane is modal.
+pub fn mouse_pane_in(wl: WinlinkId, m: &mouse_event) -> Option<Option<PaneId>> {
+    let w = winlink_window(wl)?;
+    let (active, modal) = with_state(|st| st.windows.with_any(w, |w| (w.active_id, w.modal_id)))?;
+
+    let wp = if m.wp == -1 {
+        active
+    } else {
+        let wp = PaneId(m.wp as u32);
+        pane_exists(wp).then_some(())?;
+        if !window_has_pane_id(w, wp) {
+            return None;
         }
-        if !yp.is_null() {
-            *yp = y;
-        }
-        0
+        Some(wp)
+    };
+    if modal.is_some() && wp != modal {
+        return None;
     }
+    Some(wp)
 }
 
-pub unsafe fn cmd_mouse_window(
-    m: *mut mouse_event,
-    sp: *mut *mut session,
-) -> Option<NonNull<winlink>> {
-    unsafe {
-        let s: *mut session;
-
-        if !(*m).valid {
-            return None;
-        }
-        if (*m).s == -1
-            || ({
-                s = transmute_ptr(session_find_by_id((*m).s as u32));
-                s.is_null()
-            })
-        {
-            return None;
-        }
-        let wl = if (*m).w == -1 {
-            NonNull::new((*s).curw)
-        } else {
-            let w = window_find_by_id((*m).w as u32);
-            if w.is_null() {
-                return None;
-            }
-            winlink_find_by_window(&raw mut (*s).windows, w)
-        };
-        if !sp.is_null() {
-            *sp = s;
-        }
-        wl
-    }
+/// What a mouse event is on (`mouse_pane`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MousePane {
+    /// The session of the event, also when the pane is not found.
+    pub session: SessionId,
+    /// The winlink of the event: only if the pane lookup went to its end.
+    pub winlink: Option<WinlinkId>,
+    /// The pane of the event, or the active pane of its window.
+    pub pane: Option<PaneId>,
 }
 
-pub unsafe fn cmd_mouse_pane(
-    m: *mut mouse_event,
-    sp: *mut *mut session,
-    wlp: *mut *mut winlink,
-) -> Option<NonNull<window_pane>> {
-    unsafe {
-        let wl = cmd_mouse_window(m, sp)?;
-        let wp;
-
-        if (*m).wp == -1 {
-            wp = NonNull::new((*(*wl.as_ptr()).window).active);
-        } else {
-            wp = Some(NonNull::new(window_pane_find_by_id((*m).wp as u32))?);
-            if !window_has_pane((*wl.as_ptr()).window, wp.unwrap().as_ptr()) {
-                return None;
-            }
-        }
-        let modal = (*(*wl.as_ptr()).window).modal;
-        if !modal.is_null() && wp.map(NonNull::as_ptr) != Some(modal) {
-            return None;
-        }
-
-        if !wlp.is_null() {
-            *wlp = wl.as_ptr();
-        }
-        wp
-    }
+/// The session, the winlink and the pane of a mouse event. There is no result if the event has no
+/// session (see `mouse_window`). If the session has no winlink for the event, or the pane is not
+/// valid (see `mouse_pane_in`), the result has the session only.
+pub fn mouse_pane(m: &mouse_event) -> Option<MousePane> {
+    let (session, wl) = mouse_window(m)?;
+    let found = wl.and_then(|wl| Some((wl, mouse_pane_in(wl, m)?)));
+    Some(MousePane {
+        session,
+        winlink: found.map(|(wl, _)| wl),
+        pane: found.and_then(|(_, wp)| wp),
+    })
 }
 
 /// Replace the first %% or any %idx in template by s. %% is intended for use in single quotes, so
 /// ' is escaped. %%% and %idx% are for double quotes, so a list of special characters is escaped.
 /// %idx is left unescaped.
-pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_int) -> *mut u8 {
+pub fn template_replace(template: &[u8], s: Option<&[u8]>, idx: c_int) -> Vec<u8> {
     #[derive(PartialEq)]
     enum Quote {
         Nq,
@@ -926,82 +715,71 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
         Dq,
     }
 
-    unsafe {
-        let dquote = c!("\"\\$;~");
+    // The text and the template are C strings: they end at the first NUL.
+    let template = until_nul(template);
+    let s = until_nul(s.unwrap_or_default());
 
-        if strchr(template, b'%' as i32).is_null() {
-            return xstrdup(template).as_ptr();
-        }
-
-        let mut buf: *mut u8 = xcalloc1::<u8>();
-        let mut len = 0;
-        let mut replaced = 0;
-
-        let mut ptr = template;
-        'outer: while *ptr != b'\0' {
-            let ch = *ptr;
-            ptr = ptr.add(1);
-            'switch: {
-                if matches!(ch, b'%') {
-                    let mut quote;
-                    if *ptr >= b'1' && *ptr <= b'9' && *ptr as i32 - b'0' as i32 == idx {
-                        ptr = ptr.add(1);
-                        quote = Quote::Nq;
-                        if *ptr == b'%' {
-                            quote = Quote::Dq;
-                            ptr = ptr.add(1);
-                        }
-                    } else {
-                        if *ptr != b'%' || replaced != 0 {
-                            break 'switch;
-                        }
-                        replaced = 1;
-                        ptr = ptr.add(1);
-                        quote = Quote::Sq;
-                        if *ptr == b'%' {
-                            quote = Quote::Dq;
-                            ptr = ptr.add(1);
-                        }
-                    }
-
-                    let slen = s.map_or(0, str::len);
-                    if slen >= usize::MAX / 4 || len > usize::MAX - (slen * 4) - 1 {
-                        fatalx("argument too long");
-                    }
-                    buf = xrealloc_(buf, len + (slen * 4) + 1).as_ptr();
-                    // The bytes of the text, as C: a character of more than one byte is not one
-                    // of the quote set.
-                    for c in s.unwrap_or_default().bytes() {
-                        if quote == Quote::Sq && c == b'\'' {
-                            for b in *b"'\\''" {
-                                *buf.add(len) = b;
-                                len += 1;
-                            }
-                            continue;
-                        }
-                        if quote == Quote::Dq && !strchr(dquote, c as i32).is_null() {
-                            *buf.add(len) = b'\\';
-                            len += 1;
-                        }
-                        *buf.add(len) = c;
-                        len += 1;
-                    }
-                    *buf.add(len) = b'\0';
-                    continue 'outer;
-                }
-            } // 'switch
-            if len > usize::MAX - 2 {
-                fatalx("argument too long");
-            }
-            buf = xrealloc_(buf, len + 2).as_ptr();
-            *buf.add(len) = ch;
-            len += 1;
-            *buf.add(len) = b'\0';
-        }
-
-        log_debug!("cmd_template_replace: {} -> {}", _s(template), _s(buf));
-        buf
+    if !template.contains(&b'%') {
+        return template.to_vec();
     }
+
+    let mut out = Vec::with_capacity(template.len() + s.len());
+    let mut replaced = false;
+
+    let mut rest = template;
+    while let Some((&ch, tail)) = rest.split_first() {
+        rest = tail;
+        if ch != b'%' {
+            out.push(ch);
+            continue;
+        }
+
+        // %idx is not quoted, %idx% is for double quotes; the first %% is for single quotes,
+        // %%% for double quotes. A % that is none of these stays as it is.
+        let quote = match rest.split_first() {
+            Some((&digit @ b'1'..=b'9', tail)) if i32::from(digit - b'0') == idx => {
+                rest = tail;
+                match rest.split_first() {
+                    Some((b'%', tail)) => {
+                        rest = tail;
+                        Quote::Dq
+                    }
+                    _ => Quote::Nq,
+                }
+            }
+            Some((b'%', tail)) if !replaced => {
+                replaced = true;
+                rest = tail;
+                match rest.split_first() {
+                    Some((b'%', tail)) => {
+                        rest = tail;
+                        Quote::Dq
+                    }
+                    _ => Quote::Sq,
+                }
+            }
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+
+        // The bytes of the text, as C: a character of more than one byte is not one of the quote
+        // set.
+        for &c in s {
+            if quote == Quote::Sq && c == b'\'' {
+                out.extend_from_slice(b"'\\''");
+                continue;
+            }
+            if quote == Quote::Dq && b"\"\\$;~".contains(&c) {
+                out.push(b'\\');
+            }
+            out.push(c);
+        }
+    }
+
+    log_debug!("cmd_template_replace: {} -> {}", _b(template), _b(&out));
+    out
 }
 
 #[cfg(test)]
@@ -1010,22 +788,14 @@ mod test {
 
     /// Unpack `buf` (kept as is) as `argc` arguments: the return value and the arguments.
     fn unpack(buf: &[u8], argc: c_int) -> (c_int, Vec<String>) {
-        let mut copy = buf.to_vec();
-        let mut argv: *mut *mut u8 = null_mut();
-        // SAFETY: copy is a writable buffer of the length passed; the arguments are freed.
-        unsafe {
-            let rc = cmd_unpack_argv(copy.as_mut_ptr(), copy.len(), argc, &raw mut argv);
-            let args = if rc == 0 && argc > 0 {
-                (0..argc as usize)
-                    .map(|i| cstr_to_str(*argv.add(i)).into_owned())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if rc == 0 {
-                cmd_free_argv(argc, argv);
-            }
-            (rc, args)
+        match argv_unpack(&mut buf.to_vec(), argc) {
+            Ok(argv) => (
+                0,
+                argv.iter()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect(),
+            ),
+            Err(ArgvError) => (-1, Vec::new()),
         }
     }
 
@@ -1043,6 +813,104 @@ mod test {
         assert_eq!(unpack(&b"a\0".repeat(1000), 1000).0, 0);
     }
 
+    #[test]
+    fn argv_unpack_on_slices() {
+        let unpack = |buf: &[u8], argc| argv_unpack(&mut buf.to_vec(), argc);
+        assert_eq!(
+            unpack(b"a\0bc\0", 2),
+            Ok(vec![b"a".to_vec(), b"bc".to_vec()])
+        );
+        assert_eq!(unpack(b"", 0), Ok(vec![]));
+        assert_eq!(unpack(b"a\0", 2), Err(ArgvError));
+        assert_eq!(unpack(b"", 1), Err(ArgvError));
+        assert_eq!(unpack(b"a\0", -1), Err(ArgvError));
+        assert_eq!(unpack(&b"a\0".repeat(1001), 1001), Err(ArgvError));
+        // The last byte is made a NUL, so the last string ends there.
+        assert_eq!(unpack(b"abc", 1), Ok(vec![b"ab".to_vec()]));
+    }
+
+    /// The data of `MSG_COMMAND` is outside data: any bytes and any count give an error or exactly
+    /// `argc` strings, and what `argv_pack` writes comes back.
+    #[test]
+    fn argv_unpack_never_panics() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..2000 {
+            let len = next() % 40;
+            let mut buf: Vec<u8> = (0..len)
+                .map(|_| {
+                    if next() % 4 == 0 {
+                        0
+                    } else {
+                        b'a' + (next() % 26) as u8
+                    }
+                })
+                .collect();
+            let argc = (next() % 1100) as c_int - 50;
+            if let Ok(argv) = argv_unpack(&mut buf, argc) {
+                assert_eq!(argv.len(), argc.max(0) as usize);
+            }
+
+            let words: Vec<Vec<u8>> = (0..next() % 5)
+                .map(|_| {
+                    (0..next() % 6)
+                        .map(|_| b'a' + (next() % 26) as u8)
+                        .collect()
+                })
+                .collect();
+            let mut packed = vec![0; words.iter().map(|word| word.len() + 1).sum()];
+            assert_eq!(argv_pack(&words, &mut packed), Ok(()));
+            assert_eq!(argv_unpack(&mut packed, words.len() as c_int), Ok(words));
+        }
+    }
+
+    #[test]
+    fn argv_pack_on_slices() {
+        let pack = |argv: &[&[u8]], len: usize| {
+            let mut buf = vec![b'x'; len];
+            argv_pack(argv, &mut buf).map(|()| buf)
+        };
+        assert_eq!(pack(&[b"a", b"bc"], 5), Ok(b"a\0bc\0".to_vec()));
+        // The text and its NUL must fit; the bytes after the last string stay as they are.
+        assert_eq!(pack(&[b"a", b"bc"], 6), Ok(b"a\0bc\0x".to_vec()));
+        assert_eq!(pack(&[b"a", b"bc"], 4), Err(ArgvError));
+        assert_eq!(pack(&[b"a"], 0), Err(ArgvError));
+        assert_eq!(pack(&[], 0), Ok(vec![]));
+        // A string ends at its first NUL.
+        assert_eq!(pack(&[b"a\0b"], 2), Ok(b"a\0".to_vec()));
+    }
+
+    #[test]
+    fn argv_stringify_quotes_each_argument() {
+        assert_eq!(argv_stringify::<&[u8]>(&[]), b"");
+        assert_eq!(
+            argv_stringify(&[b"a".as_slice(), b"b c", b""]),
+            b"a \"b c\" ''"
+        );
+        // A byte that is not UTF-8 is written as its octal escape.
+        assert_eq!(argv_stringify(&[b"\xffz".as_slice()]), b"\\377z");
+    }
+
+    #[test]
+    fn template_replace_on_bytes() {
+        assert_eq!(
+            template_replace(b"no percent", Some(b"x"), 1),
+            b"no percent"
+        );
+        // Bytes that are not UTF-8 stay as they are, and quotes are put in around them.
+        assert_eq!(template_replace(b"a%%b", Some(b"\xff'"), 1), b"a\xff'\\''b");
+        // A % that is none of the forms stays, also at the end.
+        assert_eq!(template_replace(b"%2 %", Some(b"x"), 1), b"%2 %");
+        // The text is a C string: it ends at its first NUL.
+        assert_eq!(template_replace(b"%1", Some(b"a\0b"), 1), b"a");
+        assert_eq!(template_replace(b"%1", None, 1), b"");
+    }
+
     /// A pane at (xoff, yoff) of sx by sy cells, and a mouse event at (x, y) with the window
     /// scrolled by (ox, oy) and `statuslines` status lines at the top (statusat 0).
     fn mouse_in_pane(
@@ -1051,13 +919,11 @@ mod test {
         scroll: (u32, u32),
         statuslines: u32,
     ) -> Option<(u32, u32)> {
-        // SAFETY: an all-zero pane and mouse event are valid; only the fields set here are read.
-        let (mut wp, mut m): (window_pane, mouse_event) = unsafe { (zeroed(), zeroed()) };
-        (wp.xoff, wp.yoff, wp.sx, wp.sy) = pane;
+        let mut m = mouse_event::default();
         (m.x, m.y, m.ox, m.oy) = (mouse.0, mouse.1, scroll.0, scroll.1);
         (m.lx, m.ly) = (mouse.0 + 1, mouse.1 + 1);
         m.statuslines = statuslines;
-        mouse_at(&wp, &m, false)
+        mouse_at_in(pane, &m, false)
     }
 
     #[test]
@@ -1095,60 +961,44 @@ mod test {
 
     #[test]
     fn the_window_area_starts_after_the_sidebar() {
-        // SAFETY: as in mouse_in_pane.
-        let (mut wp, mut m): (window_pane, mouse_event) = unsafe { (zeroed(), zeroed()) };
-        (wp.xoff, wp.sx, wp.sy) = (10, 20, 5);
-        m.sidebar = 26;
+        let mut m = mouse_event {
+            sidebar: 26,
+            ..mouse_event::default()
+        };
         (m.x, m.lx) = (26 + 12, 26 + 15);
-        assert_eq!(mouse_at(&wp, &m, false), Some((2, 0)));
-        assert_eq!(mouse_at(&wp, &m, true), Some((5, 0)));
+        assert_eq!(mouse_at_in((10, 0, 20, 5), &m, false), Some((2, 0)));
+        assert_eq!(mouse_at_in((10, 0, 20, 5), &m, true), Some((5, 0)));
         // A drag that goes into the sidebar stays at the left edge of the window.
         (m.x, m.lx) = (3, 3);
-        wp.xoff = 0;
-        assert_eq!(mouse_at(&wp, &m, false), Some((0, 0)));
+        assert_eq!(mouse_at_in((0, 0, 20, 5), &m, false), Some((0, 0)));
     }
 
     #[test]
     fn the_last_position_of_the_mouse_can_be_used() {
-        // SAFETY: as in mouse_in_pane.
-        let (mut wp, mut m): (window_pane, mouse_event) = unsafe { (zeroed(), zeroed()) };
-        (wp.sx, wp.sy) = (5, 5);
+        let mut m = mouse_event::default();
         (m.x, m.y, m.lx, m.ly) = (1, 1, 3, 4);
-        assert_eq!(mouse_at(&wp, &m, true), Some((3, 4)));
-        assert_eq!(mouse_at(&wp, &m, false), Some((1, 1)));
+        assert_eq!(mouse_at_in((0, 0, 5, 5), &m, true), Some((3, 4)));
+        assert_eq!(mouse_at_in((0, 0, 5, 5), &m, false), Some((1, 1)));
     }
 
     // <https://github.com/richardscollin/tmux-rs/issues/50>
     #[test]
     fn test_template_replace() {
-        unsafe {
-            let out = cmd_template_replace(c"%1".as_ptr().cast(), Some("resize-pane -D 3"), 1);
+        let out = template_replace(b"%1", Some(b"resize-pane -D 3"), 1);
 
-            let m = libc::strlen(b"resize-pane -D 3\0junk".as_ptr().cast());
+        let m = until_nul(b"resize-pane -D 3\0junk").len();
 
-            // note the real test is that the return value is properly nul terminated
-            let n = libc::strlen(out);
+        // the result has no bytes after the text
+        let n = out.len();
 
-            free_(out);
-
-            assert_eq!(n, m);
-        }
+        assert_eq!(n, m);
     }
 
     /// A text of more than one byte per character comes through as it is, and a quoted one gets
     /// a backslash only before the characters of the quote set.
     #[test]
     fn template_replace_keeps_the_bytes_of_a_character() {
-        let replace = |template: &[u8], s: &str| {
-            let template = [template, b"\0"].concat();
-            // SAFETY: the template is NUL-terminated; the result is freed.
-            unsafe {
-                let out = cmd_template_replace(template.as_ptr(), Some(s), 1);
-                let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
-                free_(out);
-                bytes
-            }
-        };
+        let replace = |template: &[u8], s: &str| template_replace(template, Some(s.as_bytes()), 1);
         assert_eq!(
             replace(b"set '%%'", "a\u{e9}\u{4e16}b"),
             "set 'a\u{e9}\u{4e16}b'".as_bytes()
@@ -1168,16 +1018,7 @@ mod test {
     /// %% escapes a single quote, %%% and %1% escape the double quote set, %1 escapes nothing.
     #[test]
     fn template_replace_quotes() {
-        let replace = |template: &[u8], s: &str| {
-            let template = [template, b"\0"].concat();
-            // SAFETY: the template is NUL-terminated; the result is freed.
-            unsafe {
-                let out = cmd_template_replace(template.as_ptr(), Some(s), 1);
-                let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
-                free_(out);
-                bytes
-            }
-        };
+        let replace = |template: &[u8], s: &str| template_replace(template, Some(s.as_bytes()), 1);
         assert_eq!(
             replace(b"set '%%'", "it's \"$x\""),
             b"set 'it'\\''s \"$x\"'"
@@ -1193,5 +1034,52 @@ mod test {
         assert_eq!(replace(b"set %1", "it's \"$x\""), b"set it's \"$x\"");
         // Only the first %% is replaced; another index is left alone.
         assert_eq!(replace(b"'%%' '%%' %2", "a'b"), b"'a'\\''b' '%%' %2");
+    }
+
+    /// A mouse event at (`x`, `y`) with the offsets and the status line given.
+    fn mouse_event_at(x: u32, y: u32, ox: u32, oy: u32, statusat: i32) -> mouse_event {
+        mouse_event {
+            valid: true,
+            ignore: 0,
+            key: 0,
+            statusat,
+            statuslines: 1,
+            sidebar: 0,
+            x,
+            y,
+            b: 0,
+            lx: 1,
+            ly: 1,
+            lb: 0,
+            ox,
+            oy,
+            s: -1,
+            w: -1,
+            wp: -1,
+            sgr_type: 0,
+            sgr_b: 0,
+        }
+    }
+
+    #[test]
+    fn mouse_place_in_a_pane() {
+        // A pane at column 41, line 2, 40 columns wide and 10 lines high.
+        let pane = (41, 2, 40, 10);
+        let at = |m: &mouse_event, last| mouse_at_in(pane, m, last);
+
+        assert_eq!(at(&mouse_event_at(41, 2, 0, 0, 1), false), Some((0, 0)));
+        assert_eq!(at(&mouse_event_at(80, 11, 0, 0, 1), false), Some((39, 9)));
+        // One column or one line outside the pane on each side.
+        assert_eq!(at(&mouse_event_at(40, 2, 0, 0, 1), false), None);
+        assert_eq!(at(&mouse_event_at(81, 2, 0, 0, 1), false), None);
+        assert_eq!(at(&mouse_event_at(41, 1, 0, 0, 1), false), None);
+        assert_eq!(at(&mouse_event_at(41, 12, 0, 0, 1), false), None);
+        // The offsets move the event; the status line at the top moves the lines back.
+        assert_eq!(at(&mouse_event_at(1, 1, 40, 1, 1), false), Some((0, 0)));
+        assert_eq!(at(&mouse_event_at(41, 3, 0, 0, 0), false), Some((0, 0)));
+        // The last event is the one in `lx` and `ly`.
+        assert_eq!(at(&mouse_event_at(41, 2, 0, 0, 1), true), None);
+        // A position that wraps (C `u_int`) is outside, and does not panic.
+        assert_eq!(at(&mouse_event_at(u32::MAX, 2, 2, 0, 1), false), None);
     }
 }

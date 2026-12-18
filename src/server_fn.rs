@@ -11,599 +11,981 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::compat::imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE};
-use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG, close, gettimeofday};
-use crate::options_::*;
+use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG};
 use crate::*;
 
 /// Fire the event for a pane that has exited or died, with its exit status or the signal that
 /// ended it. The signal is a number, as `sig2name` gives it where there is no `sys_signame`.
-unsafe fn server_fire_pane_exit(name: &str, wp: *mut window_pane) {
-    unsafe {
-        let status = (*wp).status;
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+fn server_fire_pane_exit(name: &str, wp: PaneId) {
+    let Some(status) = with_state(|st| st.panes.with_any(wp, |p| p.status)) else {
+        return;
+    };
+    let mut ep = events_pane_payload(wp);
+    if WIFEXITED(status) {
+        event_payload_set_int(&mut ep, "exit_status", WEXITSTATUS(status));
+    } else if WIFSIGNALED(status) {
+        event_payload_set_string(
+            &mut ep,
+            "exit_signal",
+            WTERMSIG(status).to_string().as_bytes(),
+        );
+    }
+    event_payload_set_int(&mut ep, "exit_success", (status == 0) as i32);
+    events_fire(name, ep);
+}
 
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_window(&mut ep, "window", (*wp).window);
-        if WIFEXITED(status) {
-            event_payload_set_int(&mut ep, "exit_status", WEXITSTATUS(status));
-        } else if WIFSIGNALED(status) {
-            event_payload_set_string(
-                &mut ep,
-                "exit_signal",
-                WTERMSIG(status).to_string().as_bytes(),
-            );
-        }
-        event_payload_set_int(&mut ep, "exit_success", (status == 0) as i32);
-        events_fire(name, ep);
+/// A number option of a session, or none if the session or its options are gone.
+pub fn session_number_option(s: SessionId, name: &str) -> Option<i64> {
+    with_state(|st| {
+        st.sessions
+            .with_any(s, |s| s.options.as_deref().map(|o| o.number(name)))
+    })
+    .flatten()
+}
+
+/// A string option of a session, or none if the session or its options are gone.
+pub fn session_string_option(s: SessionId, name: &str) -> Option<Vec<u8>> {
+    with_state(|st| {
+        st.sessions
+            .with_any(s, |s| s.options.as_deref().map(|o| o.string(name)))
+    })
+    .flatten()
+}
+
+/// Unzoom a window and note that it was zoomed, so that `server_pop_zoom` can zoom it again.
+fn server_push_zoom(w: WindowId, flag: bool) {
+    window_push_zoom_id(w, false, flag);
+}
+
+/// Zoom the pane again, if `server_push_zoom` noted a zoom.
+fn server_pop_zoom(w: WindowId) {
+    window_pop_zoom_id(w);
+}
+
+/// Set flags on a client, if it is in the table.
+pub fn server_set_client_flags(c: ClientId, flags: client_flag) {
+    with_state(|st| st.clients.with_mut_any(c, |c| c.flags |= flags));
+}
+
+/// Set flags on each client for which `shows` is true. The walk is a cursor, and `shows` reads
+/// the client and the other tables in one scope of the client table, so a client costs one
+/// lookup of the client table and no allocation.
+fn server_set_flags_where(shows: impl Fn(&ServerState, &client) -> bool, flags: client_flag) {
+    for c in all_client_ids() {
+        with_state(|st| {
+            st.clients.with_mut(c, |c| {
+                if shows(st, c) {
+                    c.flags |= flags;
+                }
+            })
+        });
     }
 }
 
-pub unsafe fn server_redraw_client(c: *mut client) {
-    unsafe {
-        (*c).flags |= CLIENT_ALLREDRAWFLAGS;
-    }
+/// True if the session of a client has this window as its current window.
+pub fn client_shows_window(st: &ServerState, c: &client, w: WindowId) -> bool {
+    let Some(s) = client_session_id(c) else {
+        return false;
+    };
+    let curw = st.sessions.with_any(s, |s| s.curw_id).flatten();
+    let window = curw.and_then(|wl| {
+        st.winlinks
+            .with(wl, |wl| wl.window_ref.as_ref().map(Held::id))
+            .flatten()
+    });
+    window == Some(w)
 }
 
-pub unsafe fn server_status_client(c: *mut client) {
-    unsafe {
-        (*c).flags |= client_flag::REDRAWSTATUS;
-    }
+/// Redraw a client.
+pub fn server_redraw_client_id(c: ClientId) {
+    server_set_client_flags(c, CLIENT_ALLREDRAWFLAGS);
 }
 
-pub unsafe fn server_redraw_session(s: *mut session) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session == s {
-                server_redraw_client(c);
+/// Redraw the status line of a client.
+pub fn server_status_client_id(c: ClientId) {
+    server_set_client_flags(c, client_flag::REDRAWSTATUS);
+}
+
+/// Redraw the clients of a session.
+pub fn server_redraw_session_id(s: SessionId) {
+    server_set_flags_where(
+        |_, c| client_session_id(c) == Some(s),
+        CLIENT_ALLREDRAWFLAGS,
+    );
+}
+
+/// Redraw the clients of the sessions of the group of a session, or of the session if it has no
+/// group.
+pub fn server_redraw_session_group_id(s: SessionId) {
+    match session_group_of(s) {
+        None => server_redraw_session_id(s),
+        Some(group) => {
+            for s in session_group_session_ids(&group) {
+                server_redraw_session_id(s);
             }
         }
     }
 }
 
-pub unsafe fn server_redraw_session_group(s: *mut session) {
-    unsafe {
-        let sg = session_group_contains(s);
-        if sg.is_null() {
-            server_redraw_session(s);
-        } else {
-            for s in tailq_foreach(&raw mut (*sg).sessions) {
-                server_redraw_session(s.as_ptr());
+/// Redraw the status line of the clients of a session.
+pub fn server_status_session_id(s: SessionId) {
+    server_set_flags_where(
+        |_, c| client_session_id(c) == Some(s),
+        client_flag::REDRAWSTATUS,
+    );
+}
+
+/// Redraw the status line of the clients of the sessions of the group of a session, or of the
+/// session if it has no group.
+pub fn server_status_session_group_id(s: SessionId) {
+    match session_group_of(s) {
+        None => server_status_session_id(s),
+        Some(group) => {
+            for s in session_group_session_ids(&group) {
+                server_status_session_id(s);
             }
         }
     }
 }
 
-pub unsafe fn server_status_session(s: *mut session) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session == s {
-                server_status_client(c);
-            }
+/// Redraw the clients that show a window as the current window of their session.
+pub fn server_redraw_window_id(w: WindowId) {
+    server_set_flags_where(|st, c| client_shows_window(st, c, w), CLIENT_ALLREDRAWFLAGS);
+}
+
+/// Redraw the menu of the clients that show a window.
+pub fn server_redraw_window_menu_id(w: WindowId) {
+    server_set_flags_where(
+        |st, c| client_shows_window(st, c, w),
+        client_flag::REDRAWMENU,
+    );
+}
+
+/// Redraw the pane borders of the clients that show a window.
+pub fn server_redraw_window_borders_id(w: WindowId) {
+    server_set_flags_where(
+        |st, c| client_shows_window(st, c, w),
+        client_flag::REDRAWBORDERS,
+    );
+}
+
+/// Redraw the status line of the clients that have a window in their session. This is slightly
+/// different: any client that has the window, not only where it is the current window.
+pub fn server_status_window_id(w: WindowId) {
+    for s in all_session_ids() {
+        if session_has_window(s, w) {
+            server_status_session_id(s);
         }
     }
 }
 
-pub unsafe fn server_status_session_group(s: *mut session) {
-    unsafe {
-        let sg = session_group_contains(s);
-        if sg.is_null() {
-            server_status_session(s);
-        } else {
-            for s in tailq_foreach(&raw mut (*sg).sessions) {
-                server_status_session(s.as_ptr());
-            }
+/// Lock all the clients that have a session.
+pub fn server_lock() {
+    for c in all_client_ids() {
+        if with_state(|st| st.clients.with(c, |c| client_session_id(c).is_some())) == Some(true) {
+            server_lock_client_id(c);
         }
     }
 }
 
-pub unsafe fn server_redraw_window(w: *mut window) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null()
-                && !(*(*c).session).curw.is_null()
-                && (*(*(*c).session).curw).window == w
+/// Lock the clients of a session.
+pub fn server_lock_session_id(s: SessionId) {
+    for c in all_client_ids() {
+        if with_state(|st| st.clients.with(c, |c| client_session_id(c) == Some(s))) == Some(true) {
+            server_lock_client_id(c);
+        }
+    }
+}
+
+/// Lock a client: stop its tty, clear the screen and tell the client to run the lock command. A
+/// control client, a suspended client, a client with no session and an empty or too long command
+/// are not locked.
+pub fn server_lock_client_id(c: ClientId) {
+    let Some((flags, s)) = with_state(|st| st.clients.with(c, |c| (c.flags, client_session_id(c))))
+    else {
+        return;
+    };
+    if flags.intersects(client_flag::CONTROL) {
+        return;
+    }
+
+    if flags.intersects(client_flag::SUSPENDED) {
+        return;
+    }
+
+    // The command is copied out: the tty and proc calls below run outside the table scopes.
+    let Some(mut cmd) = s.and_then(|s| {
+        with_state(|st| {
+            st.sessions
+                .with_any(s, |s| s.options.as_ref().map(|o| o.string("lock-command")))
+        })
+        .flatten()
+    }) else {
+        return;
+    };
+    if cmd.is_empty() || cmd.len() + 1 > MAX_IMSGSIZE - IMSG_HEADER_SIZE {
+        return;
+    }
+    cmd.push(b'\0');
+
+    // The tty writes to the terminal in a scope: it calls no server code.
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            tty_stop_tty(c);
+            if let Some(fd) = c.fd.as_deref()
+                && let Some(term) = c.tty.term.as_deref()
             {
-                server_redraw_client(c);
+                let fd = std::os::fd::AsFd::as_fd(fd);
+                tty_raw(fd, term.string(tty_code_code::TTYC_SMCUP));
+                tty_raw(fd, term.string(tty_code_code::TTYC_CLEAR));
+                tty_raw(fd, term.string(tty_code_code::TTYC_E3));
             }
-        }
+            c.flags |= client_flag::SUSPENDED;
+        })
+    });
+    // A client with no peer gets nothing.
+    client_send(c, msgtype::MSG_LOCK, &cmd);
+}
+
+/// Remove the pointer of a pane from the clients that use it.
+pub fn server_client_remove_pane_id(wp: PaneId) {
+    if with_state(|st| st.panes.with_any(wp, |_| ())).is_none() {
+        return;
+    }
+    for c in all_client_ids() {
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                if c.tty.mouse_last_pane == wp.0 as i32 {
+                    c.tty.mouse_last_pane = -1;
+                    c.tty.mouse_drag_update = MouseDragUpdate::Off;
+                    c.tty.mouse_scrolling_flag = 0;
+                }
+            })
+        });
     }
 }
 
-pub unsafe fn server_redraw_window_menu(w: *mut window) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null()
-                && !(*(*c).session).curw.is_null()
-                && (*(*(*c).session).curw).window == w
-            {
-                (*c).flags |= client_flag::REDRAWMENU;
-            }
-        }
-    }
+/// True if the client is inside this server: the environment has `$TMUX` and a pane has the
+/// terminal of the client. A client that is gone is not nested.
+pub fn server_client_check_nested_id(c: ClientId) -> bool {
+    let Some(ttyname) = with_client(c, |c| {
+        let tmux = c.environ.as_deref().and_then(|env| env.find(b"TMUX"));
+        tmux.is_some_and(|tmux| tmux.value().is_some_and(|value| !value.is_empty()))
+            .then(|| c.ttyname.clone().unwrap_or_default())
+    })
+    .flatten() else {
+        return false;
+    };
+    all_pane_ids().any(|wp| {
+        with_state(|st| st.panes.with_any(wp, |p| until_nul(&p.tty) == &*ttyname)) == Some(true)
+    })
 }
 
-pub unsafe fn server_redraw_window_borders(w: *mut window) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null()
-                && !(*(*c).session).curw.is_null()
-                && (*(*(*c).session).curw).window == w
-            {
-                (*c).flags |= client_flag::REDRAWBORDERS;
-            }
-        }
+/// The flag that a name sets on a control client, and the pause age that goes with it: `pause-after`
+/// and `pause-after=N` (N in seconds, kept in milliseconds).
+fn server_client_control_flag(next: &[u8]) -> Option<(client_flag, Option<u32>)> {
+    if next == b"pause-after" {
+        return Some((client_flag::CONTROL_PAUSEAFTER, Some(0)));
     }
+    if let Some(age) = CString::new(next)
+        .ok()
+        .and_then(|next| crate::libc::sscanf_pause_after(&next))
+    {
+        // The product wraps as an unsigned int does in C.
+        return Some((
+            client_flag::CONTROL_PAUSEAFTER,
+            Some(age.wrapping_mul(1000)),
+        ));
+    }
+    Some(match next {
+        b"no-output" => (client_flag::CONTROL_NOOUTPUT, None),
+        b"wait-exit" => (client_flag::CONTROL_WAITEXIT, None),
+        b"new-layouts" => (client_flag::CONTROL_NEWLAYOUTS, None),
+        _ => return None,
+    })
 }
 
-pub unsafe fn server_status_window(w: *mut window) {
-    unsafe {
-        // This is slightly different. We want to redraw the status line of any
-        // clients containing this window rather than anywhere it is the
-        // current window.
+/// Set the flags of a client from a list in a C string, then tell the client its flags. A name can
+/// have a `!` before it to clear the flag. A client that is gone changes nothing.
+pub fn server_client_set_flags_id(c: ClientId, flags: &CStr) {
+    for next in flags.to_bytes().split(|&b| b == b',') {
+        let (not, next) = match next.strip_prefix(b"!") {
+            Some(next) => (true, next),
+            None => (false, next),
+        };
 
-        for s in all_sessions().map(NonNull::as_ptr) {
-            if session_has(s, w) {
-                server_status_session(s);
-            }
-        }
-    }
-}
-
-pub unsafe fn server_lock() {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null() {
-                server_lock_client(c);
-            }
-        }
-    }
-}
-
-pub unsafe fn server_lock_session(s: *mut session) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session == s {
-                server_lock_client(c);
-            }
-        }
-    }
-}
-
-pub unsafe fn server_lock_client(c: *mut client) {
-    unsafe {
-        if (*c).flags.intersects(client_flag::CONTROL) {
-            return;
-        }
-
-        if (*c).flags.intersects(client_flag::SUSPENDED) {
-            return;
-        }
-
-        let cmd = options_get_string_((*(*c).session).options, "lock-command");
-        if *cmd == b'\0' || strlen(cmd) + 1 > MAX_IMSGSIZE - IMSG_HEADER_SIZE {
-            return;
-        }
-
-        tty_stop_tty(&raw mut (*c).tty);
-        tty_raw(
-            &raw mut (*c).tty,
-            tty_term_string((*c).tty.term, tty_code_code::TTYC_SMCUP),
-        );
-        tty_raw(
-            &raw mut (*c).tty,
-            tty_term_string((*c).tty.term, tty_code_code::TTYC_CLEAR),
-        );
-        tty_raw(
-            &raw mut (*c).tty,
-            tty_term_string((*c).tty.term, tty_code_code::TTYC_E3),
-        );
-
-        (*c).flags |= client_flag::SUSPENDED;
-        proc_send(
-            (*c).peer,
-            msgtype::MSG_LOCK,
-            -1,
-            cmd.cast(),
-            strlen(cmd) + 1,
-        );
-    }
-}
-
-pub unsafe fn server_kill_pane(wp: *mut window_pane) {
-    unsafe {
-        let w = (*wp).window;
-
-        if window_count_panes(w, true) == 1 {
-            server_kill_window(w, 1);
-            recalculate_sizes();
-        } else {
-            window_push_zoom(
-                w,
-                false,
-                (*wp)
+        let mut reset = false;
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                let control = c
                     .flags
-                    .intersects(window_pane_flags::PANE_FLOATOVERZOOM),
-            );
-            server_client_remove_pane(wp);
-            layout_close_pane(wp);
-            window_remove_pane(w, wp);
-            window_pop_zoom(w);
-            server_redraw_window(w);
+                    .intersects(client_flag::CONTROL)
+                    .then(|| server_client_control_flag(next))
+                    .flatten();
+                if let Some((_, Some(age))) = control {
+                    c.pause_age = age;
+                }
+                let mut flag = control.map_or(client_flag::empty(), |(flag, _)| flag);
+                match next {
+                    b"read-only" => flag = client_flag::READONLY,
+                    b"ignore-size" => flag = client_flag::IGNORESIZE,
+                    b"no-detach-on-destroy" => flag = client_flag::NO_DETACH_ON_DESTROY,
+                    _ => {}
+                }
+                if flag.is_empty() {
+                    return;
+                }
+
+                if not {
+                    if c.flags.intersects(client_flag::READONLY) {
+                        flag &= !client_flag::READONLY;
+                    }
+                    c.flags &= !flag;
+                } else {
+                    c.flags |= flag;
+                }
+                reset = flag == client_flag::CONTROL_NOOUTPUT;
+            })
+        });
+        if reset {
+            control_reset_offsets(c);
         }
+    }
+    if let Some(bits) = with_client(c, |c| c.flags.bits()) {
+        client_send(c, msgtype::MSG_FLAGS, &bits.to_ne_bytes());
     }
 }
 
-pub unsafe fn server_kill_window(w: *mut window, renumber: i32) {
-    unsafe {
-        window_add_ref(w, c!("server_kill_window"));
-        for s in all_sessions().map(NonNull::as_ptr) {
-            if !session_has(s, w) {
-                continue;
-            }
+/// Set the size of the terminal of a client. A client that is gone changes nothing.
+pub fn tty_set_size_id(c: ClientId, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
+    with_client_tty(c, |tty| tty_set_size(tty, sx, sy, xpixel, ypixel));
+}
 
-            server_unzoom_window(w);
-            while let Some(wl) = winlink_find_by_window(&raw mut (*s).windows, w) {
-                if session_detach(s, wl.as_ptr()) != 0 {
-                    server_destroy_session_group(s);
-                    break;
-                }
-                server_redraw_session_group(s);
-            }
+/// Run `f` on the terminal of a client. A client that is gone gives none. `f` runs in a scope of the
+/// table of clients: it writes to the terminal only, and calls no server code.
+pub fn with_client_tty<R>(c: ClientId, f: impl FnOnce(&mut tty) -> R) -> Option<R> {
+    with_state(|st| st.clients.with_mut_any(c, |client| f(&mut client.tty)))
+}
 
-            if renumber != 0 {
-                server_renumber_session(s);
-            }
-        }
+/// Ask the terminal of a client for its clipboard. A client that is gone changes nothing.
+pub fn tty_clipboard_query_id(c: ClientId) {
+    with_client_tty(c, tty_clipboard_query);
+}
 
+/// Make a table the key table of a client: the client takes a reference to the new table and gives
+/// up the one of the old table.
+pub fn server_client_replace_key_table_id(c: ClientId, table: KeyTableId) {
+    if with_client(c, |_| ()).is_none() || key_table_name_any(table).is_none() {
+        return;
+    }
+    key_tables_ref(table);
+    if let Some(old) = with_client(c, |c| c.keytable).flatten() {
+        key_tables_unref(old);
+    }
+    with_state(|st| st.clients.with_mut_any(c, |c| c.keytable = Some(table)));
+}
+
+/// Detach a client: it has a session and is not one that never detaches. The client then exits with
+/// the name of its session. A client that is gone does nothing.
+pub fn server_client_detach_id(c: ClientId, msgtype: msgtype) {
+    let Some((Some(s), flags)) = with_client(c, |c| (c.session, c.flags)) else {
+        return;
+    };
+    if flags.intersects(CLIENT_NODETACHFLAGS) {
+        return;
+    }
+    // The session is read before the scope of the client table starts.
+    let Some(name) = with_state(|st| {
+        st.sessions
+            .with_any(s, |s| Box::<[u8]>::from(until_nul(s.name.as_bytes())))
+    }) else {
+        return;
+    };
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            c.flags |= client_flag::EXIT;
+            c.exit_type = exit_type::CLIENT_EXIT_DETACH;
+            c.exit_msgtype = msgtype;
+            c.exit_session = Some(name);
+        })
+    });
+}
+
+/// Suspend a client: it has a session and is not one that is not attached. A client that is gone
+/// does nothing.
+pub fn server_client_suspend_id(c: ClientId) {
+    let Some((Some(_), flags)) = with_client(c, |c| (c.session, c.flags)) else {
+        return;
+    };
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+        return;
+    }
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            tty_stop_tty(c);
+            c.flags |= client_flag::SUSPENDED;
+        })
+    });
+    client_send(c, msgtype::MSG_SUSPEND, &[]);
+}
+
+/// Tell a client that it is ready, if it is not a control client.
+pub fn server_client_send_ready_id(c: ClientId) {
+    if with_client(c, |c| !c.flags.intersects(client_flag::CONTROL)) == Some(true) {
+        client_send(c, msgtype::MSG_READY, &[]);
+    }
+}
+
+/// True if the process at the other end of a client belongs to another user than the server. A
+/// client that is gone is not another user.
+pub fn server_client_is_other_user_id(c: ClientId) -> bool {
+    with_client(c, |c| client_peer_uid_or_unknown(c) != crate::sys::getuid()) == Some(true)
+}
+
+/// The working directory for a new session or a new window of a client: the directory of the
+/// client, or of its session. The result is a copy. C gives a null pointer when the client that
+/// loads the configuration has no working directory (and its callers stop on it): a client that is
+/// identified always has one, so here a client with none passes the choice on to the next place.
+pub fn server_client_get_cwd_id(c: Option<ClientId>, s: Option<SessionId>) -> CString {
+    let session_cwd = |s: SessionId| {
+        with_state(|st| {
+            st.sessions
+                .with_any(s, |s| s.cwd.as_ref().map(|cwd| cwd.to_bytes().to_vec()))
+        })
+        .flatten()
+    };
+    let client = c.and_then(|c| with_client(c, |c| (c.session, c.cwd.clone())));
+    let cwd: Vec<u8> = if !CFG_FINISHED.load(atomic::Ordering::Acquire)
+        && let Some(cwd) = cfg_client_cwd()
+    {
+        cwd
+    } else if let Some((None, Some(cwd))) = &client {
+        cwd.to_vec()
+    } else if let Some(cwd) = s.and_then(session_cwd) {
+        cwd
+    } else if let Some(cwd) = client
+        .and_then(|(session, _)| session)
+        .and_then(session_cwd)
+    {
+        cwd
+    } else if let Some(home) = find_home() {
+        home.to_bytes().to_vec()
+    } else {
+        b"/".to_vec()
+    };
+    // The bytes come from C strings and have no NUL.
+    CString::new(cwd).unwrap_or_default()
+}
+
+/// Kill a pane. The last pane of a window kills the window.
+pub fn server_kill_pane_id(wp: PaneId) {
+    let Some((w, flags)) = with_state(|st| st.panes.with_any(wp, |p| (p.window_id, p.flags)))
+    else {
+        return;
+    };
+    let Some(w) = w else {
+        return;
+    };
+
+    if window_count_panes_id(w, true) == 1 {
+        server_kill_window_id(w, true);
         recalculate_sizes();
-        window_remove_ref(w, c!("server_kill_window"));
+    } else {
+        server_push_zoom(w, flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM));
+        server_client_remove_pane_id(wp);
+        layout_close_pane(wp);
+        window_remove_pane_id(w, wp);
+        server_pop_zoom(w);
+        server_redraw_window_id(w);
     }
 }
 
-pub unsafe fn server_renumber_session(s: *mut session) {
-    unsafe {
-        if options_get_number_((*s).options, "renumber-windows") != 0 {
-            let sg = session_group_contains(s);
-            if !sg.is_null() {
-                for s in tailq_foreach(&raw mut (*sg).sessions) {
-                    session_renumber_windows(s.as_ptr());
-                }
-            } else {
-                session_renumber_windows(s);
+/// Kill a window: take it out of every session. A session that has only this window is
+/// destroyed, with its group. The sessions are renumbered if `renumber` is set.
+pub fn server_kill_window_id(w: WindowId, renumber: bool) {
+    // The reference comes first, so that it goes last, after the sizes are recalculated: the last
+    // reference destroys the window.
+    let _hold = Held::new(w, "server_kill_window");
+    for s in all_session_ids() {
+        if !session_has_window(s, w) {
+            continue;
+        }
+
+        server_unzoom_window_id(w);
+        while let Some(wl) = session_winlink_for_window(s, w) {
+            if !session_detach(s, wl) {
+                server_destroy_session_group_id(s);
+                break;
             }
+            server_redraw_session_group_id(s);
+        }
+
+        if renumber {
+            server_renumber_session_id(s);
+        }
+    }
+
+    recalculate_sizes();
+}
+
+/// Renumber the windows of a session, and of its group, if the option `renumber-windows` is set.
+pub fn server_renumber_session_id(s: SessionId) {
+    if session_number_option(s, "renumber-windows").is_some_and(|n| n != 0) {
+        match session_group_of(s) {
+            Some(group) => {
+                for s in session_group_session_ids(&group) {
+                    session_renumber_windows(s);
+                }
+            }
+            None => session_renumber_windows(s),
         }
     }
 }
 
-pub unsafe fn server_renumber_all() {
-    unsafe {
-        for s in all_sessions() {
-            server_renumber_session(s.as_ptr());
-        }
+/// Renumber the windows of every session that has the option `renumber-windows` set.
+pub fn server_renumber_all() {
+    for s in all_session_ids() {
+        server_renumber_session_id(s);
     }
 }
 
-pub unsafe fn server_link_window(
-    src: *mut session,
-    srcwl: *mut winlink,
-    dst: *mut session,
+/// Link the window of a winlink of one session into another session at an index (`-1`: the first
+/// free index from `base-index` on). With `killflag` the window at the index is unlinked first.
+/// The new window is selected if `selectflag` is set or if the window that was unlinked was the
+/// current one. The error is the text for the user.
+pub fn server_link_window_id(
+    src: SessionId,
+    srcwl: WinlinkId,
+    dst: SessionId,
     mut dstidx: i32,
     killflag: bool,
     mut selectflag: bool,
-    cause: *mut *mut u8,
-) -> i32 {
-    unsafe {
-        let mut dstwl = null_mut();
+) -> Result<(), Vec<u8>> {
+    let srcsg = session_group_of(src);
+    let dstsg = session_group_of(dst);
+    if src != dst && srcsg.is_some() && srcsg == dstsg {
+        return Err(b"sessions are grouped".to_vec());
+    }
 
-        let srcsg = session_group_contains(src);
-        let dstsg = session_group_contains(dst);
-        if src != dst && !srcsg.is_null() && !dstsg.is_null() && srcsg == dstsg {
-            *cause = format_nul!("sessions are grouped");
-            return -1;
+    let mut dstwl = None;
+    if dstidx != -1 {
+        dstwl = session_winlink_at(dst, dstidx);
+    }
+    if let Some(dstwl) = dstwl {
+        if winlink_window(dstwl) == winlink_window(srcwl) {
+            return Err(format!("same index: {dstidx}").into_bytes());
         }
+        if killflag {
+            // Can't use session_detach as it won't detach the only window.
+            events_fire_winlink_id("window-unlinked", dstwl);
+            winlink_update_flags(dstwl, |f| *f &= !WINLINK_ALERTFLAGS);
+            winlink_stack_remove_id(dst, dstwl);
+            session_winlink_remove(dst, dstwl);
 
-        if dstidx != -1 {
-            dstwl = winlink_find_by_index(&raw mut (*dst).windows, dstidx);
-        }
-        if !dstwl.is_null() {
-            if (*dstwl).window == (*srcwl).window {
-                *cause = format_nul!("same index: {}", dstidx);
-                return -1;
+            // Force select/redraw if current. The winlink has left the index, and the session
+            // still has it as the current winlink, as in C.
+            if session_curw(dst) == Some(dstwl) {
+                selectflag = true;
+                session_set_curw_id(dst, None);
             }
-            if killflag {
-                // Can't use session_detach as it won't detach the only window.
-                events_fire_winlink("window-unlinked", dstwl);
-                (*dstwl).flags &= !WINLINK_ALERTFLAGS;
-                winlink_stack_remove(&raw mut (*dst).lastw, dstwl);
-                winlink_remove(&raw mut (*dst).windows, dstwl);
+        }
+    }
 
-                // Force select/redraw if current.
-                if dstwl == (*dst).curw {
-                    selectflag = true;
-                    (*dst).curw = null_mut();
+    if dstidx == -1 {
+        dstidx = -1 - session_number_option(dst, "base-index").unwrap_or(0) as i32;
+    }
+    // The source winlink always has a window, as the source session always has the winlink.
+    let Some(w) = winlink_window(srcwl) else {
+        return Err(b"no window".to_vec());
+    };
+    let dstwl = session_attach(dst, w, dstidx)?;
+
+    if marked_winlink() == Some(srcwl) {
+        set_marked_winlink(Some(dstwl));
+    }
+    if selectflag && let Some(idx) = winlink_idx(dstwl) {
+        session_select_id(dst, idx);
+    }
+    server_redraw_session_group_id(dst);
+
+    Ok(())
+}
+
+/// Take a winlink out of a session. A session that has only this window is destroyed, with its
+/// group.
+pub fn server_unlink_window_id(s: SessionId, wl: WinlinkId) {
+    if !session_detach(s, wl) {
+        server_destroy_session_group_id(s);
+    } else {
+        server_redraw_session_group_id(s);
+    }
+}
+
+/// Close the pty and the pipe of a pane, if it has them: the output of the pane ends here.
+fn server_close_pane_files(wp: PaneId) {
+    window_pane_close_pty(wp);
+
+    // The event goes first, then the descriptor (the order of the C code).
+    let pipe = with_state(|st| {
+        st.panes
+            .with_mut_any(wp, |p| (p.pipe_event.take(), p.pipe_fd.take()))
+    });
+    drop(pipe);
+}
+
+/// Draw the text of the format at the bottom line of the pane, below the output. Nothing happens if
+/// the pane is gone.
+fn server_draw_exit_format(id: PaneId, format: &str, sx: u32, sy: u32) {
+    if !with_state(|st| st.panes.contains(id)) {
+        return;
+    }
+    let gc = GRID_DEFAULT_CELL;
+
+    // Nothing in this function removes a pane: the screen write code only draws, and the format
+    // code reads.
+    let Some(mut ctx) = screen_write_start_base_id(id) else {
+        return;
+    };
+    ctx.scrollregion(0, sy - 1);
+    ctx.cursormove(0, sy as i32 - 1, 0);
+    ctx.linefeed(true, 8);
+
+    // The text ends at its first NUL byte, and a byte that is not UTF-8 is drawn as U+FFFD.
+    let expanded = FormatTree::single(None, format.as_bytes(), None, None, None, Some(id));
+    let expanded = String::from_utf8_lossy(until_nul(&expanded));
+    format_draw(&mut ctx, &gc, sx, expanded.as_bytes(), None, false);
+
+    ctx.stop();
+}
+
+/// A pane that has exited or died: close its files, then keep it with the text of
+/// `remain-on-exit-format` or remove it. A window with no pane is killed. `notify` is set to fire
+/// the events "pane-died" and "pane-exited".
+pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
+    let Some(w) = with_state(|st| st.panes.with_any(wp, |p| p.window_id)) else {
+        return;
+    };
+    let (sx, sy) = with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            let grid = p.base.grid();
+            (grid.sx, grid.sy)
+        })
+    })
+    .unwrap_or_default();
+
+    server_close_pane_files(wp);
+
+    let Some((flags, status, remain_on_exit)) = with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            let remain = p.options.as_deref().map(|o| o.number("remain-on-exit"));
+            (p.flags, p.status, remain.unwrap_or(0))
+        })
+    }) else {
+        return;
+    };
+    if !flags.intersects(window_pane_flags::PANE_STATUSREADY) {
+        return;
+    }
+    'out: {
+        match remain_on_exit {
+            0 => (),
+            1..=4 => {
+                if (remain_on_exit == 2 || remain_on_exit == 4)
+                    && WIFEXITED(status)
+                    && WEXITSTATUS(status) == 0
+                {
+                    break 'out;
                 }
-            }
-        }
-
-        if dstidx == -1 {
-            dstidx = -1 - options_get_number_((*dst).options, "base-index") as i32;
-        }
-        dstwl = session_attach(dst, (*srcwl).window, dstidx, cause);
-        if dstwl.is_null() {
-            return -1;
-        }
-
-        if MARKED_PANE.wl == srcwl {
-            MARKED_PANE.wl = dstwl;
-        }
-        if selectflag {
-            session_select(dst, (*dstwl).idx);
-        }
-        server_redraw_session_group(dst);
-
-        0
-    }
-}
-
-pub unsafe fn server_unlink_window(s: *mut session, wl: *mut winlink) {
-    unsafe {
-        if session_detach(s, wl) != 0 {
-            server_destroy_session_group(s);
-        } else {
-            server_redraw_session_group(s);
-        }
-    }
-}
-
-pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
-    unsafe {
-        let w = (*wp).window;
-        let mut ctx: MaybeUninit<screen_write_ctx> = MaybeUninit::<screen_write_ctx>::uninit();
-        let ctx = ctx.as_mut_ptr();
-
-        let mut gc: MaybeUninit<grid_cell> = MaybeUninit::<grid_cell>::uninit();
-        let gc = gc.as_mut_ptr();
-
-        let sx = screen_size_x(&raw mut (*wp).base);
-        let sy = screen_size_y(&raw mut (*wp).base);
-
-        if (*wp).fd != -1 {
-            #[cfg(feature = "utempter")]
-            {
-                utempter_remove_record((*wp).fd);
-                libc::kill(libc::getpid(), libc::SIGCHLD);
-            }
-            bufferevent_free((*wp).event);
-            (*wp).event = null_mut();
-            close((*wp).fd);
-            (*wp).fd = -1;
-        }
-
-        if (*wp).pipe_fd != -1 {
-            bufferevent_free((*wp).pipe_event);
-            (*wp).pipe_event = null_mut();
-            close((*wp).pipe_fd);
-            (*wp).pipe_fd = -1;
-        }
-
-        if !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
-            return;
-        }
-        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
-        'out: {
-            match remain_on_exit {
-                0 => (),
-                1..=4 => {
-                    if (remain_on_exit == 2 || remain_on_exit == 4)
-                        && WIFEXITED((*wp).status)
-                        && WEXITSTATUS((*wp).status) == 0
-                    {
-                        break 'out;
-                    }
-                    if (*wp).flags.intersects(window_pane_flags::PANE_STATUSDRAWN) {
-                        return;
-                    }
-                    (*wp).flags |= window_pane_flags::PANE_STATUSDRAWN;
-
-                    gettimeofday(&raw mut (*wp).dead_time, null_mut());
-                    if notify != 0 {
-                        server_fire_pane_exit("pane-died", wp);
-                    }
-
-                    let s = options_get_string_((*wp).options, "remain-on-exit-format");
-                    if *s != b'\0' {
-                        screen_write_start_pane(ctx, wp, &raw mut (*wp).base);
-                        screen_write_scrollregion(ctx, 0, sy - 1);
-                        screen_write_cursormove(ctx, 0, sy as i32 - 1, 0);
-                        screen_write_linefeed(ctx, true, 8);
-                        memcpy_(gc, &raw const GRID_DEFAULT_CELL, size_of::<grid_cell>());
-
-                        let expanded = format_single(
-                            null_mut(),
-                            &cstr_to_str(s),
-                            null_mut(),
-                            null_mut(),
-                            null_mut(),
-                            wp,
-                        );
-                        format_draw(ctx, gc, sx, &cstr_to_str(expanded), null_mut(), 0);
-                        free_(expanded);
-
-                        screen_write_stop(ctx);
-                    }
-                    (*wp).base.mode &= !mode_flag::MODE_CURSOR;
-
-                    (*wp).flags |= window_pane_flags::PANE_REDRAW;
+                if flags.intersects(window_pane_flags::PANE_STATUSDRAWN) {
                     return;
                 }
-                _ => (),
+                with_state(|st| {
+                    st.panes.with_mut_any(wp, |p| {
+                        p.flags |= window_pane_flags::PANE_STATUSDRAWN;
+                        if let Some(now) = now() {
+                            p.dead_time = now;
+                        }
+                    })
+                });
+                if notify {
+                    server_fire_pane_exit("pane-died", wp);
+                }
+
+                let format = with_state(|st| {
+                    st.panes.with_any(wp, |p| {
+                        p.options.as_deref().map(|o| {
+                            String::from_utf8_lossy(&o.string("remain-on-exit-format")).into_owned()
+                        })
+                    })
+                })
+                .flatten()
+                .unwrap_or_default();
+                if !format.is_empty() {
+                    server_draw_exit_format(wp, &format, sx, sy);
+                }
+                with_state(|st| {
+                    st.panes.with_mut_any(wp, |p| {
+                        p.base.mode &= !mode_flag::MODE_CURSOR;
+                        p.flags |= window_pane_flags::PANE_REDRAW;
+                    })
+                });
+                return;
+            }
+            _ => (),
+        }
+    }
+
+    if notify {
+        server_fire_pane_exit("pane-exited", wp);
+    }
+
+    // A pane with no window cannot be removed from one (C reads a null pointer here).
+    let Some(w) = w else {
+        return;
+    };
+    let flags = with_state(|st| st.panes.with_any(wp, |p| p.flags)).unwrap_or(flags);
+    server_push_zoom(w, flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM));
+    server_client_remove_pane_id(wp);
+    layout_close_pane(wp);
+    window_remove_pane_id(w, wp);
+
+    if pane_list_is_empty(w, PaneList::Panes) {
+        server_kill_window_id(w, true);
+    } else {
+        server_pop_zoom(w);
+        server_redraw_window_id(w);
+    }
+}
+
+/// Destroy a session and the sessions of its group.
+pub fn server_destroy_session_group_id(sess: SessionId) {
+    match session_group_of(sess) {
+        None => {
+            server_destroy_session_id(sess);
+            session_destroy_id(sess, true, "server_destroy_session_group");
+        }
+        Some(group) => {
+            for s in session_group_session_ids(&group) {
+                server_destroy_session_id(s);
+                session_destroy_id(s, true, "server_destroy_session_group");
             }
         }
+    }
+}
 
-        if notify != 0 {
-            server_fire_pane_exit("pane-exited", wp);
+/// The session (not `s`) that `f` likes best: `f` is true for a session that is better than the
+/// best one so far.
+fn server_find_session(
+    s: SessionId,
+    f: fn(SessionId, Option<SessionId>) -> bool,
+) -> Option<SessionId> {
+    let mut s_out = None;
+    for s_loop in all_session_ids() {
+        if s_loop != s && f(s_loop, s_out) {
+            s_out = Some(s_loop);
+        }
+    }
+    s_out
+}
+
+/// True if a session has a later activity time than the best one so far, or if there is none.
+fn server_newer_session(s_loop: SessionId, s_out: Option<SessionId>) -> bool {
+    let Some(s_out) = s_out else {
+        return true;
+    };
+    let activity = |s| {
+        with_state(|st| {
+            st.sessions
+                .with_any(s, |s| (s.activity_time.tv_sec, s.activity_time.tv_usec))
+        })
+    };
+    activity(s_loop) > activity(s_out)
+}
+
+/// The same as `server_newer_session`, for a session that is not attached.
+fn server_newer_detached_session(s_loop: SessionId, s_out: Option<SessionId>) -> bool {
+    if with_state(|st| st.sessions.with_any(s_loop, |s| s.attached)) != Some(0) {
+        return false;
+    }
+    server_newer_session(s_loop, s_out)
+}
+
+/// Give the clients of a session another session to use, or tell them to exit, before the session
+/// is destroyed. The option `detach-on-destroy` says which session.
+pub fn server_destroy_session_id(s: SessionId) {
+    let detach_on_destroy = session_number_option(s, "detach-on-destroy").unwrap_or(1);
+    let sort_crit = sort_criteria {
+        order: SORT_NAME,
+        reversed: false,
+        order_seq: None,
+    };
+
+    let mut s_new = if detach_on_destroy == 0 {
+        server_find_session(s, server_newer_session)
+    } else if detach_on_destroy == 2 {
+        server_find_session(s, server_newer_detached_session)
+    } else if detach_on_destroy == 3 {
+        session_previous_session_id(s, &sort_crit)
+    } else if detach_on_destroy == 4 {
+        session_next_session_id(s, &sort_crit)
+    } else {
+        None
+    };
+
+    if s_new == Some(s) {
+        s_new = None;
+    }
+
+    // If no suitable new session was found above, then look for any
+    // session as an alternative in case a client needs it.
+    let mut cs_new = None;
+    if s_new.is_none() && (detach_on_destroy == 1 || detach_on_destroy == 2) {
+        cs_new = server_find_session(s, server_newer_session);
+    }
+
+    for c in all_client_ids() {
+        let Some((session, flags)) =
+            with_state(|st| st.clients.with(c, |c| (client_session_id(c), c.flags)))
+        else {
+            continue;
+        };
+        if session != Some(s) {
+            continue;
+        }
+        let mut use_s = s_new;
+        if use_s.is_none() && flags.intersects(client_flag::NO_DETACH_ON_DESTROY) {
+            use_s = cs_new;
         }
 
-        window_push_zoom(
-            w,
-            false,
-            (*wp)
-                .flags
-                .intersects(window_pane_flags::PANE_FLOATOVERZOOM),
+        client_clear_session_id(c);
+        server_client_set_session(c, use_s);
+        if use_s.is_none() {
+            server_set_client_flags(c, client_flag::EXIT);
+        }
+    }
+    recalculate_sizes();
+}
+
+/// Destroy the sessions that are not attached and have `destroy-unattached` set (`keep-last`
+/// keeps the last session of a group, and a session with no group; `keep-group` keeps the last
+/// session of a group).
+pub fn server_check_unattached() {
+    for s in all_session_ids() {
+        if with_state(|st| st.sessions.with(s, |s| s.attached)) != Some(0) {
+            continue;
+        }
+        let group_count =
+            || session_group_of(s).and_then(|g| with_session_group(&g, session_group::count));
+        match session_number_option(s, "destroy-unattached").unwrap_or(0) {
+            0 => continue, // off
+            1 => (),       // on
+            2 => {
+                // keep-last
+                if group_count().is_none_or(|n| n <= 1) {
+                    continue;
+                }
+            }
+            3 => {
+                // keep-group
+                if group_count() == Some(1) {
+                    continue;
+                }
+            }
+            _ => (),
+        }
+        server_destroy_session_id(s);
+        session_destroy_id(s, true, "server_check_unattached");
+    }
+}
+
+/// The default colour of a pane, from `pick` (the foreground or the background of its default
+/// cell). It gives none if the pane is not in the table. It runs outside any scope of the table, as
+/// it can change the pane (a style that has changed).
+pub fn pane_default_colour(wp: PaneId, pick: fn(&grid_cell) -> i32) -> Option<i32> {
+    let (fg, bg, _) = tty_default_colours(wp)?;
+    Some(pick(&grid_cell {
+        fg,
+        bg,
+        ..GRID_DEFAULT_CELL
+    }))
+}
+
+/// The flags of a winlink as text (`window_printable_flags_id`), or none if the winlink is not in
+/// the table.
+pub fn winlink_printable_flags(wl: WinlinkId, escape: i32) -> Option<String> {
+    window_printable_flags_id(wl, escape != 0)
+}
+
+/// Unzoom a window and redraw it, if it was zoomed.
+pub fn server_unzoom_window_id(w: WindowId) {
+    if window_unzoom_id(w, true) == 0 {
+        server_redraw_window_id(w);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_control_flag_is_a_name_or_pause_after_with_seconds() {
+        use client_flag as f;
+        let flag =
+            |next: &[u8]| server_client_control_flag(next).map(|(flag, age)| (flag.bits(), age));
+        assert_eq!(
+            flag(b"pause-after"),
+            Some((f::CONTROL_PAUSEAFTER.bits(), Some(0)))
         );
-        server_client_remove_pane(wp);
-        layout_close_pane(wp);
-        window_remove_pane(w, wp);
-
-        if tailq_empty(&raw mut (*w).panes) {
-            server_kill_window(w, 1);
-        } else {
-            window_pop_zoom(w);
-            server_redraw_window(w);
-        }
+        assert_eq!(
+            flag(b"pause-after=20"),
+            Some((f::CONTROL_PAUSEAFTER.bits(), Some(20_000)))
+        );
+        // The product wraps as an unsigned int does in C.
+        assert_eq!(
+            flag(b"pause-after=4294967"),
+            Some((
+                f::CONTROL_PAUSEAFTER.bits(),
+                Some(4_294_967u32.wrapping_mul(1000))
+            ))
+        );
+        assert_eq!(flag(b"no-output"), Some((f::CONTROL_NOOUTPUT.bits(), None)));
+        assert_eq!(flag(b"wait-exit"), Some((f::CONTROL_WAITEXIT.bits(), None)));
+        assert_eq!(
+            flag(b"new-layouts"),
+            Some((f::CONTROL_NEWLAYOUTS.bits(), None))
+        );
+        assert_eq!(flag(b"pause-after="), None);
+        assert_eq!(flag(b"read-only"), None);
+        assert_eq!(flag(b""), None);
     }
-}
 
-pub unsafe fn server_destroy_session_group(sess: *mut session) {
-    unsafe {
-        let sg = session_group_contains(sess);
-        if sg.is_null() {
-            server_destroy_session(sess);
-            session_destroy(sess, 1, c!("server_destroy_session_group"));
-        } else {
-            for s in tailq_foreach(&raw mut (*sg).sessions).map(NonNull::as_ptr) {
-                server_destroy_session(s);
-                session_destroy(s, 1, c!("server_destroy_session_group"));
-            }
-        }
+    #[test]
+    fn the_terminal_of_a_client_is_changed_in_a_scope_of_the_client_table() {
+        let id = ClientId(9100);
+        with_state(|st| st.clients.insert(id, client::new(9100), 0));
+        assert_eq!(
+            with_client_tty(id, |tty| {
+                tty.sx = 7;
+                tty.sx
+            }),
+            Some(7)
+        );
+        tty_set_size_id(id, 80, 24, 0, 0);
+        assert_eq!(with_client(id, |c| (c.tty.sx, c.tty.sy)), Some((80, 24)));
+        // A client that is closed but not freed has a terminal, a client that is gone has none.
+        with_state(|st| st.clients.close(id));
+        assert!(with_client_tty(id, |_| ()).is_some());
+        assert!(with_client_tty(ClientId(9101), |_| ()).is_none());
     }
-}
 
-pub unsafe fn server_find_session(
-    s: *mut session,
-    f: unsafe fn(*mut session, *mut session) -> i32,
-) -> *mut session {
-    unsafe {
-        let mut s_out: *mut session = null_mut();
-        for s_loop in all_sessions().map(NonNull::as_ptr) {
-            if s_loop != s && f(s_loop, s_out) != 0 {
-                s_out = s_loop;
-            }
-        }
-        s_out
-    }
-}
-
-pub unsafe fn server_newer_session(s_loop: *mut session, s_out: *mut session) -> i32 {
-    unsafe {
-        if s_out.is_null() {
-            return 1;
-        }
-        (timer::new(&raw const (*s_loop).activity_time)
-            > timer::new(&raw const (*s_out).activity_time)) as i32
-    }
-}
-
-pub unsafe fn server_newer_detached_session(s_loop: *mut session, s_out: *mut session) -> i32 {
-    unsafe {
-        if (*s_loop).attached != 0 {
-            return 0;
-        }
-        server_newer_session(s_loop, s_out)
-    }
-}
-
-pub unsafe fn server_destroy_session(s: *mut session) {
-    unsafe {
-        let detach_on_destroy = options_get_number_((*s).options, "detach-on-destroy");
-        let sort_crit = sort_criteria {
-            order: SORT_NAME,
-            reversed: false,
-            order_seq: None,
-        };
-
-        let mut s_new: *mut session = if detach_on_destroy == 0 {
-            server_find_session(s, server_newer_session)
-        } else if detach_on_destroy == 2 {
-            server_find_session(s, server_newer_detached_session)
-        } else if detach_on_destroy == 3 {
-            session_previous_session(s, &sort_crit)
-        } else if detach_on_destroy == 4 {
-            session_next_session(s, &sort_crit)
-        } else {
-            null_mut()
-        };
-
-        if s_new == s {
-            s_new = null_mut();
-        }
-
-        // If no suitable new session was found above, then look for any
-        // session as an alternative in case a client needs it.
-        let mut cs_new: *mut session = null_mut();
-        if s_new.is_null() && (detach_on_destroy == 1 || detach_on_destroy == 2) {
-            cs_new = server_find_session(s, server_newer_session);
-        }
-
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session != s {
-                continue;
-            }
-            let mut use_s = s_new;
-            if use_s.is_null() && (*c).flags.intersects(client_flag::NO_DETACH_ON_DESTROY) {
-                use_s = cs_new;
-            }
-
-            (*c).session = null_mut();
-            (*c).last_session = null_mut();
-            server_client_set_session(c, use_s);
-            if use_s.is_null() {
-                (*c).flags |= client_flag::EXIT;
-            }
-        }
-        recalculate_sizes();
-    }
-}
-
-pub unsafe fn server_check_unattached() {
-    unsafe {
-        for s in all_sessions().map(NonNull::as_ptr) {
-            if (*s).attached != 0 {
-                continue;
-            }
-            match options_get_number_((*s).options, "destroy-unattached") {
-                0 => continue, // off
-                1 => (),       // on
-                2 => {
-                    // keep-last
-                    let sg = session_group_contains(s);
-                    if sg.is_null() || session_group_count(sg) <= 1 {
-                        continue;
-                    }
-                }
-                3 => {
-                    // keep-group
-                    let sg = session_group_contains(s);
-                    if !sg.is_null() && session_group_count(sg) == 1 {
-                        continue;
-                    }
-                }
-                _ => (),
-            }
-            server_destroy_session(s);
-            session_destroy(s, 1, c!("server_check_unattached"));
-        }
-    }
-}
-
-pub unsafe fn server_unzoom_window(w: *mut window) {
-    unsafe {
-        if window_unzoom(w, 1) == 0 {
-            server_redraw_window(w);
-        }
+    #[test]
+    #[should_panic(expected = "with: table borrowed by with_mut")]
+    fn a_read_of_the_client_table_inside_the_terminal_scope_panics() {
+        let id = ClientId(9102);
+        with_state(|st| st.clients.insert(id, client::new(9102), 0));
+        with_client_tty(id, |_| with_client(id, |_| ()));
     }
 }

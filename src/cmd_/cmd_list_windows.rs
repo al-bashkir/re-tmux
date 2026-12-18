@@ -11,14 +11,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
-const LIST_WINDOWS_TEMPLATE: *const u8 = c!(
-    "#{window_index}: #{window_name}#{window_raw_flags} (#{window_panes} panes) [#{window_width}x#{window_height}] [layout #{window_layout}] #{window_id}#{?window_active, (active),}"
-);
-const LIST_WINDOWS_WITH_SESSION_TEMPLATE: *const u8 = c!(
-    "#{session_name}:#{window_index}: #{window_name}#{window_raw_flags} (#{window_panes} panes) [#{window_width}x#{window_height}] "
-);
+const LIST_WINDOWS_TEMPLATE: &[u8] = b"#{window_index}: #{window_name}#{window_raw_flags} (#{window_panes} panes) [#{window_width}x#{window_height}] [layout #{window_layout}] #{window_id}#{?window_active, (active),}";
+const LIST_WINDOWS_WITH_SESSION_TEMPLATE: &[u8] = b"#{session_name}:#{window_index}: #{window_name}#{window_raw_flags} (#{window_panes} panes) [#{window_width}x#{window_height}] ";
 
 pub static CMD_LIST_WINDOWS_ENTRY: cmd_entry = cmd_entry {
     name: "list-windows",
@@ -34,65 +32,47 @@ pub static CMD_LIST_WINDOWS_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_list_windows_exec,
+    exec: CmdExec::Safe(cmd_list_windows_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_list_windows_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let c = cmdq_get_client(item);
+fn cmd_list_windows_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let c = cmdq_get_client_id(item);
 
-        let mut template = args_get(args, b'F');
-        let filter = args_get(args, b'f');
+    let template = args.flag_values(b'F').last().and_then(args_value::as_bytes);
+    let filter = args.flag_values(b'f').last().and_then(args_value::as_bytes);
 
-        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
-            return cmd_retval::CMD_RETURN_ERROR;
-        };
+    let Some(sort_crit) = sort_criteria_of_args_checked(args, item) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
 
-        let l = if args_has(args, 'a') {
-            if template.is_null() {
-                template = LIST_WINDOWS_WITH_SESSION_TEMPLATE;
-            }
-            sort_get_winlinks(&sort_crit)
-        } else {
-            if template.is_null() {
-                template = LIST_WINDOWS_TEMPLATE;
-            }
-            sort_get_winlinks_session((*target).s, &sort_crit)
-        };
+    let (template, l) = if args.has(b'a') {
+        (
+            template.unwrap_or(LIST_WINDOWS_WITH_SESSION_TEMPLATE),
+            sort_get_winlink_ids(&sort_crit),
+        )
+    } else {
+        (
+            template.unwrap_or(LIST_WINDOWS_TEMPLATE),
+            target
+                .s
+                .map_or_default(|s| sort_get_winlink_ids_session(s, &sort_crit)),
+        )
+    };
 
-        // tmux 3.8 sets line to the count of the list, not the index.
-        let n = l.len();
-        for wl in l {
-            let s = (*wl).session;
-            let ft = format_create(
-                cmdq_get_client(item),
-                item,
-                FORMAT_NONE,
-                format_flags::empty(),
-            );
-            format_add!(ft, "line", "{n}");
-            format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), None);
+    // tmux 3.8 sets line to the count of the list, not the index.
+    let n = l.len();
+    for wl in l {
+        let mut ft = FormatTree::new(c, Some(item), FORMAT_NONE, format_flags::empty());
+        ft.add("line", n);
+        ft.defaults(c, winlink_session(wl), Some(wl), None);
 
-            let flag;
-            if !filter.is_null() {
-                let expanded = format_expand(ft, filter);
-                flag = format_true(expanded);
-                free_(expanded);
-            } else {
-                flag = true;
-            }
-            if flag {
-                let line = format_expand(ft, template);
-                cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
-                free_(line);
-            }
-
-            format_free(ft);
+        if filter.is_none_or(|filter| format_true_bytes(&ft.expand(filter))) {
+            cmdq_print_bytes_id(item, &ft.expand(template));
         }
-
-        cmd_retval::CMD_RETURN_NORMAL
     }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

@@ -11,6 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
+use crate::server_state::{ClientId, Held};
 use crate::*;
 
 pub static CMD_LOAD_BUFFER_ENTRY: cmd_entry = cmd_entry {
@@ -23,93 +26,64 @@ pub static CMD_LOAD_BUFFER_ENTRY: cmd_entry = cmd_entry {
     flags: cmd_flag::CMD_AFTERHOOK
         .union(cmd_flag::CMD_CLIENT_TFLAG)
         .union(cmd_flag::CMD_CLIENT_CANFAIL),
-    exec: cmd_load_buffer_exec,
+    exec: CmdExec::Safe(cmd_load_buffer_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-#[repr(C)]
-pub struct cmd_load_buffer_data {
-    pub client: *mut client,
-    pub item: *mut cmdq_item,
-    pub name: *mut u8,
+/// Can the selection of the terminal of a client be set? The client has a session and is not
+/// dead.
+fn cmd_load_buffer_client_ready(c: ClientId) -> bool {
+    with_state(|st| {
+        st.clients.with_any(c, |c| {
+            c.session.is_some() && !c.flags.intersects(client_flag::DEAD)
+        })
+    }) == Some(true)
 }
 
-unsafe fn cmd_load_buffer_done(
-    _c: *mut client,
-    path: *mut u8,
-    error: i32,
-    closed: i32,
-    buffer: *mut evbuffer,
-    data: *mut c_void,
-) {
-    unsafe {
-        let cdata = data as *mut cmd_load_buffer_data;
-        let tc = (*cdata).client;
-        let item = (*cdata).item;
-        let bdata = EVBUFFER_DATA(buffer);
-        let bsize = EVBUFFER_LENGTH(buffer);
+fn cmd_load_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let tc = cmdq_get_target_client_id(item);
+    let name = args
+        .flag_values(b'b')
+        .last()
+        .and_then(args_value::as_bytes)
+        .map(<[u8]>::to_vec);
 
-        if closed == 0 {
+    // With -w the command holds the client until the file is read.
+    let mut held = if args.has(b'w') {
+        tc.map(|tc| Held::new(tc, "cmd_load_buffer_exec"))
+    } else {
+        None
+    };
+
+    let template = args.string(0).map_or(&[][..], CStr::to_bytes);
+    let path = until_nul(&FormatTree::from_target(item).expand(template)).to_vec();
+
+    let done: FileHandler = Box::new(move |event| {
+        let FileEvent::Done(call) = event else {
             return;
-        }
-
-        if error != 0 {
-            let path = cstr_bytes(path).unwrap_or(b"(null)");
-            cmdq_error_bytes(
+        };
+        if call.error != 0 {
+            cmdq_error_bytes_id(
                 item,
-                &[strerror(error).to_string().as_bytes(), b": ", path].concat(),
+                &[strerror_text(call.error).as_bytes(), b": ", call.path].concat(),
             );
-        } else if bsize != 0 {
-            let copy = xmalloc(bsize).as_ptr();
-            memcpy_(copy, bdata as _, bsize);
-            let mut cause = null_mut();
-            if paste_set(copy as _, bsize, cstr_bytes((*cdata).name), &raw mut cause) != 0 {
-                cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
-                free_(cause);
-                free_(copy);
-            } else if !tc.is_null()
-                && !(*tc).session.is_null()
-                && !(*tc).flags.intersects(client_flag::DEAD)
+        } else if !call.buffer.is_empty() {
+            let data = call.buffer.data();
+            // The buffer keeps its own copy of the bytes.
+            if let Err(cause) = paste_set_bytes(data, name.as_deref()) {
+                cmdq_error_bytes_id(item, &cause);
+            } else if let Some(tc) = held.as_ref().map(Held::id)
+                && cmd_load_buffer_client_ready(tc)
             {
-                tty_set_selection(&raw mut (*tc).tty, c!(""), copy as _, bsize);
-            }
-            if !tc.is_null() {
-                server_client_unref(tc);
+                paste_set_selection(tc, data);
             }
         }
-        cmdq_continue(item);
-
-        free_((*cdata).name);
-        free_(cdata);
-    }
-}
-
-unsafe fn cmd_load_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let tc = cmdq_get_target_client(item);
-        let bufname = args_get(args, b'b');
-
-        let cdata = xcalloc_::<cmd_load_buffer_data>(1).as_ptr();
-        (*cdata).item = item;
-        if !bufname.is_null() {
-            (*cdata).name = xstrdup(bufname).as_ptr();
-        }
-        if args_has(args, 'w') && !tc.is_null() {
-            (*cdata).client = tc;
-            (*(*cdata).client).references += 1;
-        }
-
-        let path = format_single_from_target(item, args_string(args, 0));
-        file_read(
-            cmdq_get_client(item),
-            path,
-            Some(cmd_load_buffer_done),
-            cdata.cast(),
-        );
-        free_(path);
-    }
+        drop(held.take());
+        cmdq_continue_id(item);
+    });
+    file_read_path(cmdq_get_client_id(item), &path, Some(done));
 
     cmd_retval::CMD_RETURN_WAIT
 }

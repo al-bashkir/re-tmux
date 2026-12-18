@@ -2,6 +2,23 @@
 
 ## main
 
+## 0.3.0 - 2026-12-18
+
+- Add systemd scopes on Linux: each pane runs in its own scope, as tmux 3.8 of the distributions does, so when memory is low `systemd-oomd` can stop one pane and not the whole server
+- Add systemd socket activation on Linux, with no need for libsystemd
+- Change the default of `default-terminal` to `tmux-256color`, as in tmux 3.8 (it was `screen`)
+- Change the `git` and `hg` words of the bar: they run no code of the repository in the pane directory (filters, hooks, ssh command); `hg` must be 5.3 or later and `git` 2.26 or later
+- Fix the flicker of a pane beside the agents sidebar, or beside another pane, when a program draws its last lines again (`dnf`)
+- Fix `ssh hermes` or `man claude` showing as an agent: an argument of another program is not an agent
+- Fix `attach-session -t` with a prefix of a session name or with `=name`
+- Fix `find-window -C -N`, which showed all windows
+- Fix `run-shell -d` with a fraction of a second, which did not wait for the fraction
+- Fix the start directory when the client is in a symbolic link: the new session keeps the path of the link
+- Fix new panes losing the control characters that the terminal was set to (`stty`)
+- Fix stops of the server: `confirm-before` with an empty command, `capture-pane -p` with no client, an empty string in `user-keys`, a path of only slashes
+- Fix text that is not valid UTF-8: names, paths, options, formats and messages keep their bytes, as in tmux 3.8
+- Use less CPU time for commands, formats, layout changes, the copy mode search, and output with colours or UTF-8 text
+
 ## 0.2.3 - 2026-12-07
 
 - Fix the order of the sessions segment of the bar: the sessions are in the order of their names, as `switch-client -n` and `-p` go, not in the order they were made

@@ -1,19 +1,17 @@
 # https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions
-# The repository is private and its Actions minutes are limited. A merge to main (or a run by
-# hand) checks every platform. A pull request gets only the light part: fmt, and clippy, build
-# and unit tests on x86_64 Linux, with clippy for the macOS target from Linux (a check needs no
-# Mac). The regress suite (coverage.yml) runs only on main. Nothing runs when a change touches
-# only the docs.
+# A push to a Git Flow branch (main, develop, release/*, hotfix/*) or a run by hand checks every
+# platform; a push that touches only the docs runs nothing. A pull request gets only the light
+# part: fmt, and clippy, build and unit tests on x86_64 Linux, with clippy for the macOS target
+# from Linux (a check needs no Mac). The rulesets of main and develop require fmt, clippy and
+# build of each pull request, so they run for every pull request, also one that touches only the
+# docs. The regress suite (coverage.yml) runs on main, release/* and hotfix/*.
 on:
   push:
-    branches: [main]
+    branches: [main, develop, 'release/**', 'hotfix/**']
     paths-ignore:
       - '**.md'
       - 'docs/**'
   pull_request:
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
   workflow_dispatch:
 name: build
 

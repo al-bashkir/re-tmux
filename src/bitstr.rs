@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[repr(transparent)]
 pub struct BitStr {
     bits: Box<[u8]>,

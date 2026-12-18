@@ -11,7 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::options_::options_set_number;
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_RESIZE_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -28,112 +29,92 @@ pub static CMD_RESIZE_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_resize_window_exec,
+    exec: CmdExec::Safe(cmd_resize_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_resize_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let wl = (*target).wl;
-        let w = (*wl).window;
-        let s = (*target).s;
-        let mut cause = null_mut();
-        let mut xpixel = 0u32;
-        let mut ypixel = 0u32;
+fn cmd_resize_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let (Some(w), Some(s)) = (target.wl.and_then(winlink_window), target.s) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        let adjust = if args_count(args) == 0 {
-            1
-        } else {
-            match strtonum(args_string(args, 0), 1, i32::MAX) {
+    let adjust = match args.string(0) {
+        None => 1,
+        Some(text) => {
+            match std::str::from_utf8(text.to_bytes())
+                .map_err(|_| c"invalid")
+                .and_then(|text| strtonum_(text, 1i32, i32::MAX))
+            {
                 Ok(n) => n as u32,
                 Err(errstr) => {
-                    cmdq_error!(item, "adjustment {}", _s(errstr.as_ptr()));
+                    cmdq_error_id!(item, "adjustment {}", errstr.to_string_lossy());
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             }
-        };
+        }
+    };
 
-        let mut sx = (*w).sx;
-        let mut sy = (*w).sy;
+    let (mut sx, mut sy) =
+        with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy))).unwrap_or_default();
 
-        if args_has(args, 'x') {
-            sx = args_strtonum(
-                args,
-                b'x',
-                WINDOW_MINIMUM as _,
-                WINDOW_MAXIMUM as _,
-                &raw mut cause,
-            ) as u32;
-            if !cause.is_null() {
-                cmdq_error!(item, "width {}", _s(cause));
-                free_(cause);
+    if args.has(b'x') {
+        match args.strtonum(b'x', WINDOW_MINIMUM as _, WINDOW_MAXIMUM as _) {
+            Ok(n) => sx = n as u32,
+            Err(cause) => {
+                cmdq_error_id!(item, "width {}", cause.to_string_lossy());
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
-        if args_has(args, 'y') {
-            sy = args_strtonum(
-                args,
-                b'y',
-                WINDOW_MINIMUM as _,
-                WINDOW_MAXIMUM as _,
-                &raw mut cause,
-            ) as u32;
-            if !cause.is_null() {
-                cmdq_error!(item, "height {}", _s(cause));
-                free_(cause);
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        }
-
-        if args_has(args, 'L') {
-            if sx >= adjust {
-                sx -= adjust;
-            }
-        } else if args_has(args, 'R') {
-            sx += adjust;
-        } else if args_has(args, 'U') {
-            if sy >= adjust {
-                sy -= adjust;
-            }
-        } else if args_has(args, 'D') {
-            sy += adjust;
-        }
-
-        if args_has(args, 'A') {
-            default_window_size(
-                null_mut(),
-                s,
-                w,
-                &raw mut sx,
-                &raw mut sy,
-                &raw mut xpixel,
-                &raw mut ypixel,
-                Some(window_size_option::WINDOW_SIZE_LARGEST),
-            );
-        } else if args_has(args, 'a') {
-            default_window_size(
-                null_mut(),
-                s,
-                w,
-                &raw mut sx,
-                &raw mut sy,
-                &raw mut xpixel,
-                &raw mut ypixel,
-                Some(window_size_option::WINDOW_SIZE_SMALLEST),
-            );
-        }
-
-        options_set_number(
-            (*w).options,
-            "window-size",
-            window_size_option::WINDOW_SIZE_MANUAL as i64,
-        );
-        (*w).manual_sx = sx;
-        (*w).manual_sy = sy;
-        recalculate_size(w, 1);
-
-        cmd_retval::CMD_RETURN_NORMAL
     }
+    if args.has(b'y') {
+        match args.strtonum(b'y', WINDOW_MINIMUM as _, WINDOW_MAXIMUM as _) {
+            Ok(n) => sy = n as u32,
+            Err(cause) => {
+                cmdq_error_id!(item, "height {}", cause.to_string_lossy());
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        }
+    }
+
+    if args.has(b'L') {
+        if sx >= adjust {
+            sx -= adjust;
+        }
+    } else if args.has(b'R') {
+        sx += adjust;
+    } else if args.has(b'U') {
+        if sy >= adjust {
+            sy -= adjust;
+        }
+    } else if args.has(b'D') {
+        sy += adjust;
+    }
+
+    let default_size = |type_| default_window_size(None, s, Some(w), Some(type_));
+    if args.has(b'A') {
+        let size = default_size(window_size_option::WINDOW_SIZE_LARGEST);
+        sx = size.sx;
+        sy = size.sy;
+    } else if args.has(b'a') {
+        let size = default_size(window_size_option::WINDOW_SIZE_SMALLEST);
+        sx = size.sx;
+        sy = size.sy;
+    }
+
+    window_set_number_option_id(
+        w,
+        "window-size",
+        window_size_option::WINDOW_SIZE_MANUAL as i64,
+    );
+    with_state(|st| {
+        st.windows.with_mut_any(w, |win| {
+            win.manual_sx = sx;
+            win.manual_sy = sy;
+        })
+    });
+    recalculate_size(w, true);
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

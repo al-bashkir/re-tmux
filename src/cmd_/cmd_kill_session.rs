@@ -11,8 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use super::cmd_kill_pane::cmd_kill_filter;
-use crate::compat::tree::rb_foreach;
+#![forbid(unsafe_code)]
+
+use super::cmd_kill_pane::cmd_kill_filter_id;
 use crate::*;
 
 pub static CMD_KILL_SESSION_ENTRY: cmd_entry = cmd_entry {
@@ -30,60 +31,61 @@ pub static CMD_KILL_SESSION_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::empty(),
-    exec: cmd_kill_session_exec,
+    exec: CmdExec::Safe(cmd_kill_session_exec),
 };
 
-unsafe fn cmd_kill_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let s = (*target).s;
-        let filter = args_get_(args, 'f');
+fn cmd_kill_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let Some(s) = cmdq_get_target_id(item).s else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let filter = args.flag_values(b'f').last().and_then(args_value::as_bytes);
 
-        if !filter.is_null() && (!args_has(args, 'a') || args_has(args, 'C')) {
-            cmdq_error!(item, "-f only valid with -a");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        if args_has(args, 'C') {
-            for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-                (*(*wl).window).flags &= !WINDOW_ALERTFLAGS;
-                (*wl).flags &= !WINLINK_ALERTFLAGS;
-            }
-            server_redraw_session(s);
-        } else if args_has(args, 'a') {
-            return cmd_kill_session_all(item, filter);
-        } else if let Some(sg) =
-            NonNull::new(session_group_contains(s)).filter(|_| args_has(args, 'g'))
-        {
-            // The iterator has the next session before the current one is destroyed.
-            for sloop in tailq_foreach(&raw mut (*sg.as_ptr()).sessions).map(NonNull::as_ptr) {
-                server_destroy_session(sloop);
-                session_destroy(sloop, 1, c!("cmd_kill_session_exec"));
-            }
-        } else {
-            server_destroy_session(s);
-            session_destroy(s, 1, c!("cmd_kill_session_exec"));
-        }
-        cmd_retval::CMD_RETURN_NORMAL
+    if filter.is_some() && (!args.has(b'a') || args.has(b'C')) {
+        cmdq_error_id!(item, "-f only valid with -a");
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+
+    if args.has(b'C') {
+        for wl in session_winlink_ids(s) {
+            if let Some(w) = winlink_window(wl) {
+                with_state(|st| {
+                    st.windows
+                        .with_mut_any(w, |w| w.flags &= !WINDOW_ALERTFLAGS)
+                });
+            }
+            with_state(|st| {
+                st.winlinks
+                    .with_mut(wl, |wl| wl.flags &= !WINLINK_ALERTFLAGS)
+            });
+        }
+        server_redraw_session_id(s);
+    } else if args.has(b'a') {
+        return cmd_kill_session_all(item, s, filter);
+    } else if let Some(group) = session_group_of(s).filter(|_| args.has(b'g')) {
+        // The iterator has the next session before the current one is destroyed.
+        for sloop in session_group_session_ids(&group) {
+            server_destroy_session_id(sloop);
+            session_destroy_id(sloop, true, "cmd_kill_session_exec");
+        }
+    } else {
+        server_destroy_session_id(s);
+        session_destroy_id(s, true, "cmd_kill_session_exec");
+    }
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Kill all sessions except the target, or those of them for which `filter` is true.
-unsafe fn cmd_kill_session_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retval {
-    unsafe {
-        let s = (*cmdq_get_target(item)).s;
-
-        for sloop in all_sessions().map(NonNull::as_ptr) {
-            if sloop == s {
-                continue;
-            }
-            if !cmd_kill_filter(item, sloop, null_mut(), null_mut(), filter) {
-                continue;
-            }
-            server_destroy_session(sloop);
-            session_destroy(sloop, 1, c!("cmd_kill_session_exec"));
+fn cmd_kill_session_all(item: CmdqItemId, s: SessionId, filter: Option<&[u8]>) -> cmd_retval {
+    for sloop in all_session_ids() {
+        if sloop == s {
+            continue;
         }
-        cmd_retval::CMD_RETURN_NORMAL
+        if !cmd_kill_filter_id(item, Some(sloop), None, None, filter) {
+            continue;
+        }
+        server_destroy_session_id(sloop);
+        session_destroy_id(sloop, true, "cmd_kill_session_exec");
     }
+    cmd_retval::CMD_RETURN_NORMAL
 }

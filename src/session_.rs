@@ -11,651 +11,688 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
+use std::rc::Rc;
+
 use crate::options_::*;
 use crate::*;
 
-pub static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
-
-/// True if `s` is a live session. It compares pointers and never reads `*s`: the memory can be
-/// freed already.
-pub unsafe fn session_alive(s: *mut session) -> bool {
-    session_is_live(s)
+/// The live session with this number, as an ID (none if there is no such session).
+pub fn session_find_id(id: u32) -> Option<SessionId> {
+    let id = SessionId(id);
+    session_exists(id).then_some(id)
 }
 
-/// Find session by name.
-pub unsafe fn session_find(name: &str) -> *mut session {
-    find_session_by_name(name).map_or(null_mut(), NonNull::as_ptr)
+/// The IDs of the winlinks of a session in index order. The walk has the next winlink before the
+/// body of a loop runs, so the body can remove the current winlink (see `IdWalk`).
+pub fn session_winlink_ids(s: SessionId) -> impl Iterator<Item = WinlinkId> {
+    IdWalk::new(SessionWinlinks(s))
 }
 
-/// Find session by id parsed from a string.
-pub unsafe fn session_find_by_id_str(s: &str) -> *mut session {
-    unsafe {
-        if !s.starts_with('$') {
-            return null_mut();
-        }
+/// The index of the winlinks of a session (live or closed) as a list of IDs for `IdWalk`. Each
+/// step asks the session again, so the body of a loop can change the index.
+struct SessionWinlinks(SessionId);
 
-        let Ok(id) = strtonum_(&s[1..], 0, u32::MAX) else {
-            return null_mut();
-        };
-        transmute_ptr(session_find_by_id(id))
+impl SessionWinlinks {
+    fn with_index<R>(&self, f: impl FnOnce(&winlinks) -> R) -> Option<R> {
+        with_state(|st| st.sessions.with_any(self.0, |s| f(&s.windows)))
+    }
+
+    /// The window index of a winlink, or none if it is not in the table.
+    fn idx_of(id: WinlinkId) -> Option<i32> {
+        winlink_idx(id)
     }
 }
 
-/// Find session by id.
-pub unsafe fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
-    with_state(|st| st.sessions.find(SessionId(id)))
-}
+impl IdList for SessionWinlinks {
+    type Id = WinlinkId;
 
-impl session {
-    unsafe fn create(
-        prefix: *const u8,
-        name: Option<&str>,
-        cwd: *const u8,
-        env: *mut environ,
-        oo: *mut options,
-        tio: *mut termios,
-    ) -> Box<Self> {
-        unsafe {
-            let mut s: Box<session> = Box::new(zeroed());
-            s.references = 1;
-            s.flags = 0;
+    fn first(&self) -> Option<WinlinkId> {
+        self.with_index(|index| index.first().map(|(_, id)| id))
+            .flatten()
+    }
 
-            s.cwd = xstrdup(cwd).as_ptr();
+    fn after(&self, id: WinlinkId) -> Option<WinlinkId> {
+        let idx = Self::idx_of(id)?;
+        self.with_index(|index| index.next(&idx).map(|(_, id)| id))
+            .flatten()
+    }
 
-            tailq_init(&raw mut s.lastw);
-            rb_init(&raw mut s.windows);
-
-            s.environ = env;
-            s.options = oo;
-
-            status_update_cache(s.as_mut());
-
-            s.tio = null_mut();
-            if !tio.is_null() {
-                s.tio = Box::leak(Box::new(*tio)) as *mut termios;
-            }
-
-            if let Some(name) = name {
-                s.name = name.to_string().into();
-                s.id = NEXT_SESSION_ID.fetch_add(1, atomic::Ordering::Relaxed);
-            } else {
-                loop {
-                    s.id = NEXT_SESSION_ID.fetch_add(1, atomic::Ordering::Relaxed);
-                    s.name = if !prefix.is_null() {
-                        format!("{}-{}", _s(prefix), s.id).into()
-                    } else {
-                        format!("{}", s.id).into()
-                    };
-
-                    if find_session_by_name(&s.name).is_none() {
-                        break;
-                    }
-                }
-            }
-            log_debug!("new session {} ${}", s.name, s.id);
-
-            if libc::gettimeofday(&raw mut s.creation_time, null_mut()) != 0 {
-                fatal("gettimeofday failed");
-            }
-            session_update_activity(s.as_mut(), &raw mut s.creation_time);
-
-            s
-        }
+    fn contains(&self, id: WinlinkId) -> bool {
+        Self::idx_of(id)
+            .is_some_and(|idx| self.with_index(|index| index.get(&idx)) == Some(Some(id)))
     }
 }
 
-/// Create a new session.
-pub unsafe fn session_create(
-    prefix: *const u8,
+/// The current winlink of a session.
+pub fn session_curw(s: SessionId) -> Option<WinlinkId> {
+    with_state(|st| st.sessions.with_any(s, |s| s.curw_id)).flatten()
+}
+
+/// Set the current winlink of a session.
+pub fn session_set_curw_id(s: SessionId, wl: Option<WinlinkId>) {
+    with_state(|st| st.sessions.with_mut_any(s, |s| s.curw_id = wl));
+}
+
+/// Create a new session. The table owns it until `session_free` takes it back. `env` is the
+/// environment that the session owns from now on (`session_free` frees it).
+pub fn session_create_id(
+    prefix: Option<&str>,
     name: Option<&str>,
-    cwd: *const u8,
-    env: *mut environ,
-    oo: *mut options,
-    tio: *mut termios,
-) -> *mut session {
-    unsafe {
-        let sn = NonNull::from(Box::leak(session::create(prefix, name, cwd, env, oo, tio)));
-        // SAFETY: `sn` is a leaked Box, valid until session_free calls remove_session.
-        insert_session(SessionId((*sn.as_ptr()).id), &(*sn.as_ptr()).name, sn);
-        sn.as_ptr()
-    }
-}
-
-/// Add a reference to a session.
-pub unsafe fn session_add_ref(s: *mut session, from: *const u8) {
-    let __func__ = "session_add_ref";
-    unsafe {
-        (*s).references += 1;
-        log_debug!(
-            "{}: {} {}, now {}",
-            __func__,
-            (*s).name,
-            _s(from),
-            (*s).references
-        );
-    }
-}
-
-/// Remove a reference from a session.
-pub unsafe fn session_remove_ref(s: *mut session, from: *const u8) {
-    let __func__ = "session_remove_ref";
-    unsafe {
-        (*s).references -= 1;
-        log_debug!(
-            "{}: {} {}, now {}",
-            __func__,
-            (*s).name,
-            _s(from),
-            (*s).references
-        );
-
-        if (*s).references == 0 {
-            let arg = id_arg(SessionId((*s).id));
-            event_once(-1, EV_TIMEOUT, Some(session_free), arg, null_mut());
-        }
-    }
-}
-
-/// Free a session that has no references (`arg` is an [`id_arg`] of its ID). A session with a
-/// reference again is freed when that reference goes. When the references go 0, 1, 0, the free is
-/// scheduled twice: the second call finds no session and does nothing (C reads freed memory).
-pub unsafe extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c_void) {
-    // SAFETY: `arg` comes from id_arg in session_remove_ref, and libevent calls this once for it.
-    let id: SessionId = unsafe { take_id_arg(arg) };
-    let Some(s) = with_state(|st| st.sessions.get(id)) else {
-        return;
-    };
-    let s = s.as_ptr();
-    // SAFETY: the table holds `s` until the remove below, so it is valid here.
-    unsafe {
-        log_debug!(
-            "session {} freed ({} references)",
-            (*s).name,
-            (*s).references
-        );
-
-        if (*s).references == 0 {
-            environ_free((*s).environ);
-            options_free((*s).options);
-            (*s).name = Cow::Borrowed("");
-            let removed = remove_session(id);
-            debug_assert_eq!(removed, NonNull::new(s));
-            free_(s);
-        }
-    }
-}
-
-/// Destroy a session.
-pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
-    let __func__ = c!("session_destroy");
-    unsafe {
-        log_debug!("session {} destroyed ({})", (*s).name, _s(from));
-
-        if (*s).curw.is_null() {
-            return;
-        }
-        (*s).curw = null_mut();
-
-        close_session(SessionId((*s).id), &(*s).name);
-        if notify != 0 {
-            events_fire_session("session-closed", s);
-        }
-
-        free_((*s).tio);
-
-        if event_initialized(&raw mut (*s).lock_timer) != 0 {
-            event_del(&raw mut (*s).lock_timer);
-        }
-
-        session_group_remove(s);
-
-        while !tailq_empty(&raw mut (*s).lastw) {
-            winlink_stack_remove(&raw mut (*s).lastw, tailq_first(&raw mut (*s).lastw));
-        }
-        while !rb_empty(&raw mut (*s).windows) {
-            let wl = rb_root(&raw mut (*s).windows);
-            events_fire_winlink("window-unlinked", wl);
-            winlink_remove(&raw mut (*s).windows, wl);
-        }
-
-        free_((*s).cwd);
-
-        session_remove_ref(s, __func__);
-    }
-}
-
-/// Lock session if it has timed out.
-pub unsafe extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, s: NonNull<session>) {
-    unsafe {
-        if (*s.as_ptr()).attached == 0 {
-            return;
-        }
-
-        log_debug!(
-            "session {} locked, activity time {}",
-            (*s.as_ptr()).name,
-            (*s.as_ptr()).activity_time.tv_sec,
-        );
-
-        server_lock_session(s.as_ptr());
-        recalculate_sizes();
-    }
-}
-
-/// Update activity time.
-pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
-    unsafe {
-        if from.is_null() {
-            libc::gettimeofday(&raw mut (*s).activity_time, null_mut());
-        } else {
-            memcpy__(&raw mut (*s).activity_time, from);
-        }
-
-        log_debug!(
-            "session ${} {} activity {}.{:06}",
-            (*s).id,
-            (*s).name,
-            (*s).activity_time.tv_sec,
-            (*s).activity_time.tv_usec,
-        );
-
-        if evtimer_initialized(&raw mut (*s).lock_timer) {
-            evtimer_del(&raw mut (*s).lock_timer);
-        } else {
-            evtimer_set(
-                &raw mut (*s).lock_timer,
-                session_lock_timer,
-                NonNull::new(s).unwrap(),
-            );
-        }
-
-        if (*s).attached != 0 {
-            let tv = timeval {
-                tv_sec: options_get_number_((*s).options, "lock-after-time"),
-                tv_usec: 0,
+    cwd: &CStr,
+    env: Environ,
+    options: Option<Box<options>>,
+    tio: Option<termios>,
+) -> SessionId {
+    let (id, name): (u32, Cow<'static, str>) = if let Some(name) = name {
+        (take_next_session_id(), name.to_string().into())
+    } else {
+        loop {
+            let id = take_next_session_id();
+            let name: Cow<'static, str> = if let Some(prefix) = prefix {
+                format!("{prefix}-{id}").into()
+            } else {
+                format!("{id}").into()
             };
 
-            if tv.tv_sec != 0 {
-                evtimer_add(&raw mut (*s).lock_timer, &tv);
+            if find_session_id_by_name(&name).is_none() {
+                break (id, name);
             }
         }
+    };
+
+    let zero_time = timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut s = Box::new(session {
+        id,
+        name,
+        cwd: Some(cwd.to_owned()),
+        creation_time: zero_time,
+        last_attached_time: zero_time,
+        activity_time: zero_time,
+        last_activity_time: zero_time,
+        lock_timer: Timer::new(),
+        curw_id: None,
+        lastw: Vec::new(),
+        windows: RbIndex::new(),
+        statusat: 0,
+        statuslines: 0,
+        options,
+        flags: 0,
+        attached: 0,
+        tio: tio.map(Box::new),
+        environ: Some(env),
+    });
+    status_update_cache_of(&mut s);
+
+    log_debug!("new session {} ${}", s.name, s.id);
+
+    let Some(creation_time) = now() else {
+        fatal("gettimeofday failed");
+    };
+    s.creation_time = creation_time;
+    insert_session(s);
+
+    let id = SessionId(id);
+    session_update_activity_id(id, Some(creation_time));
+    id
+}
+
+/// The references to a session, live or closed (0 if the session is gone).
+pub fn session_references(id: SessionId) -> u32 {
+    with_state(|st| st.sessions.references(id)).unwrap_or(0)
+}
+
+/// Add a reference to a session by ID. `from` is the name of the caller for the log.
+pub fn session_add_ref_id(id: SessionId, from: impl std::fmt::Display) {
+    let Some((refs, name)) = with_state(|st| {
+        Some((
+            st.sessions.add_ref(id)?,
+            st.sessions.with_any(id, |s| s.name.clone())?,
+        ))
+    }) else {
+        return;
+    };
+    log_debug!("{}: {} {}, now {}", "session_add_ref", name, from, refs);
+}
+
+/// Remove a reference from a session by ID. At 0 the free is scheduled for the next loop pass.
+pub fn session_remove_ref_id(id: SessionId, from: impl std::fmt::Display) {
+    let Some((refs, name)) = with_state(|st| {
+        Some((
+            st.sessions.remove_ref(id)?,
+            st.sessions.with_any(id, |s| s.name.clone())?,
+        ))
+    }) else {
+        return;
+    };
+    log_debug!("{}: {} {}, now {}", "session_remove_ref", name, from, refs);
+
+    if refs == 0 {
+        // session_free looks the session up and does nothing if it is gone.
+        event_once_id(session_free, id);
     }
+}
+
+impl Counted for SessionId {
+    fn add_ref(self, from: &'static str) {
+        session_add_ref_id(self, from);
+    }
+
+    fn remove_ref(self, from: &'static str) {
+        session_remove_ref_id(self, from);
+    }
+}
+
+/// Free a session that has no references (`arg` has its ID in the bits, see `id_bits`). A session
+/// with a reference again is freed when that reference goes. When the references go 0, 1, 0, the
+/// free is scheduled twice: the second call finds no session and does nothing (C reads freed
+/// memory).
+pub extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: SessionId = id_from_bits(arg);
+    let Some(name) = with_state(|st| st.sessions.with_any(id, |s| s.name.clone())) else {
+        return;
+    };
+    let references = session_references(id);
+    log_debug!("session {} freed ({} references)", name, references);
+
+    if references == 0 {
+        let taken = with_state(|st| {
+            st.sessions
+                .with_mut_any(id, |s| (s.environ.take(), s.options.take()))
+        });
+        if let Some((env, options)) = taken {
+            // The drops free the environment and then the options here, as `environ_free` and
+            // `options_free` did.
+            drop(env);
+            drop(options);
+        }
+        // The drop frees the name and the session.
+        drop(remove_session(id));
+    }
+}
+
+/// Set the working directory of a session.
+pub fn session_set_cwd(s: SessionId, cwd: &CStr) {
+    // The old value drops outside the scope.
+    let old = with_state(|st| {
+        st.sessions
+            .with_mut_any(s, |s| s.cwd.replace(cwd.to_owned()))
+    });
+    drop(old);
+}
+
+/// Destroy a session. `from` is the name of the caller for the log.
+pub fn session_destroy_id(s: SessionId, notify: bool, from: impl std::fmt::Display) {
+    let Some(name) = with_state(|st| st.sessions.with_any(s, |s| s.name.clone())) else {
+        return;
+    };
+    log_debug!("session {} destroyed ({})", name, from);
+    if session_curw(s).is_none() {
+        return;
+    }
+    session_set_curw_id(s, None);
+
+    close_session(s, &name);
+    if notify {
+        events_fire_session("session-closed", s);
+    }
+
+    // The drops are outside the scope of the table.
+    let tio = with_state(|st| {
+        st.sessions.with_mut_any(s, |s| {
+            s.lock_timer.del();
+            s.tio.take()
+        })
+    });
+    drop(tio);
+
+    session_group_remove(s);
+
+    while let Some(wl) =
+        with_state(|st| st.sessions.with_any(s, |s| s.lastw.first().copied())).flatten()
+    {
+        winlink_stack_remove_id(s, wl);
+    }
+    // The root of the index each time, not the first index: the order of the hooks.
+    while let Some((_, wl)) =
+        with_state(|st| st.sessions.with_any(s, |s| s.windows.root())).flatten()
+    {
+        events_fire_winlink_id("window-unlinked", wl);
+        session_winlink_remove(s, wl);
+    }
+
+    let cwd = with_state(|st| st.sessions.with_mut_any(s, |s| s.cwd.take()));
+    drop(cwd);
+
+    session_remove_ref_id(s, "session_destroy");
+}
+
+/// Lock session if it has timed out (`arg` has the ID of the session in the bits, see `id_bits`).
+/// A session that is gone is not locked.
+extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: SessionId = id_from_bits(arg);
+    let Some((attached, name, activity_sec)) = with_state(|st| {
+        st.sessions
+            .with(id, |s| (s.attached, s.name.clone(), s.activity_time.tv_sec))
+    }) else {
+        return;
+    };
+    if attached == 0 {
+        return;
+    }
+
+    log_debug!("session {} locked, activity time {}", name, activity_sec);
+
+    server_lock_session_id(id);
+    recalculate_sizes();
+}
+
+/// Update activity time: to `from`, or to the time now.
+pub fn session_update_activity_id(s: SessionId, from: Option<timeval>) {
+    with_state(|st| {
+        st.sessions.with_mut_any(s, |s| {
+            if let Some(tv) = from.or_else(now) {
+                s.activity_time = tv;
+            }
+
+            log_debug!(
+                "session ${} {} activity {}.{:06}",
+                s.id,
+                s.name,
+                s.activity_time.tv_sec,
+                s.activity_time.tv_usec,
+            );
+
+            if s.lock_timer.initialized() {
+                s.lock_timer.del();
+            } else {
+                s.lock_timer
+                    .set(session_lock_timer, id_bits(SessionId(s.id)));
+            }
+
+            if s.attached != 0 {
+                let tv = timeval {
+                    tv_sec: s
+                        .options
+                        .as_ref()
+                        .map_or(0, |o| o.number("lock-after-time")),
+                    tv_usec: 0,
+                };
+
+                if tv.tv_sec != 0 {
+                    s.lock_timer.add(Some(&tv));
+                }
+            }
+        })
+    });
+}
+
+/// The session after `s` in the sort order (or before it, if `forward` is false), or none if the
+/// session is not live or no session is. The one after the last is the first, and the one before
+/// the first is the last.
+fn session_in_order(s: SessionId, sort_crit: &sort_criteria, forward: bool) -> Option<SessionId> {
+    if all_session_ids().next().is_none() || !session_exists(s) {
+        return None;
+    }
+
+    let ids = sort_get_session_ids(sort_crit);
+    let Some(i) = ids.iter().position(|&s2| s2 == s) else {
+        let name = with_state(|st| st.sessions.with_any(s, |s| s.name.clone())).unwrap_or_default();
+        fatalx_!("session {} not found in sorted list", name);
+    };
+    let n = ids.len();
+    Some(
+        ids[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }],
+    )
 }
 
 /// Find the next usable session in the sort order.
-pub unsafe fn session_next_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
-    unsafe {
-        if all_sessions().next().is_none() || !session_alive(s) {
-            return null_mut();
-        }
-
-        let l = sort_get_sessions(sort_crit);
-        let Some(i) = l.iter().position(|&s2| s2 == s) else {
-            fatalx_!("session {} not found in sorted list", (*s).name);
-        };
-        // The one after the last is the first.
-        l[(i + 1) % l.len()]
-    }
+pub fn session_next_session_id(s: SessionId, sort_crit: &sort_criteria) -> Option<SessionId> {
+    session_in_order(s, sort_crit, true)
 }
 
 /// Find the previous usable session in the sort order.
-pub unsafe fn session_previous_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
-    unsafe {
-        if all_sessions().next().is_none() || !session_alive(s) {
-            return null_mut();
-        }
-
-        let l = sort_get_sessions(sort_crit);
-        let Some(i) = l.iter().position(|&s2| s2 == s) else {
-            fatalx_!("session {} not found in sorted list", (*s).name);
-        };
-        // The one before the first is the last.
-        l[(i + l.len() - 1) % l.len()]
-    }
+pub fn session_previous_session_id(s: SessionId, sort_crit: &sort_criteria) -> Option<SessionId> {
+    session_in_order(s, sort_crit, false)
 }
 
-/// Attach a window to a session.
-pub unsafe fn session_attach(
-    s: *mut session,
-    w: *mut window,
-    idx: i32,
-    cause: *mut *mut u8,
-) -> *mut winlink {
-    unsafe {
-        let wl = winlink_add(&raw mut (*s).windows, idx);
+/// Attach a window to a session at a window index (a negative index asks for the first free index
+/// from `!idx` on). The error is the text for the user.
+pub fn session_attach(s: SessionId, w: WindowId, idx: i32) -> Result<WinlinkId, Vec<u8>> {
+    let Some(wl) = session_winlink_add(s, idx) else {
+        return Err(format!("index in use: {idx}").into_bytes());
+    };
+    winlink_set_window_id(wl, w);
+    events_fire_winlink_id("window-linked", wl);
 
-        if wl.is_null() {
-            *cause = format_nul!("index in use: {}", idx);
-            return null_mut();
-        }
-        (*wl).session = s;
-        winlink_set_window(wl, w);
-        events_fire_winlink("window-linked", wl);
-
-        session_group_synchronize_from(s);
-        wl
-    }
+    session_group_synchronize_from(s);
+    Ok(wl)
 }
 
-/// Detach a window from a session. Returns 1 if the window has not been detached - the caller
-/// must destroy the session.
-pub unsafe fn session_detach(s: *mut session, wl: *mut winlink) -> i32 {
-    unsafe {
-        if rb_min(&raw mut (*s).windows) == wl && rb_max(&raw mut (*s).windows) == wl {
-            return 1;
-        }
-
-        if (*s).curw == wl && session_last(s) != 0 && session_previous(s, false) != 0 {
-            session_next(s, false);
-        }
-
-        (*wl).flags &= !WINLINK_ALERTFLAGS;
-        events_fire_winlink("window-unlinked", wl);
-        winlink_stack_remove(&raw mut (*s).lastw, wl);
-        winlink_remove(&raw mut (*s).windows, wl);
-
-        session_group_synchronize_from(s);
-
-        0
+/// Detach a window from a session. False if the window has not been detached (it is the only
+/// window): the caller must destroy the session.
+pub fn session_detach(s: SessionId, wl: WinlinkId) -> bool {
+    if session_first_winlink(s) == Some(wl) && session_last_winlink(s) == Some(wl) {
+        return false;
     }
+
+    if session_curw(s) == Some(wl)
+        && session_last_id(s) != WindowMove::Moved
+        && session_previous_id(s, false) != WindowMove::Moved
+    {
+        session_next_id(s, false);
+    }
+
+    with_state(|st| st.winlinks.with_mut(wl, |x| x.flags &= !WINLINK_ALERTFLAGS));
+    events_fire_winlink_id("window-unlinked", wl);
+    winlink_stack_remove_id(s, wl);
+    session_winlink_remove(s, wl);
+
+    session_group_synchronize_from(s);
+
+    true
 }
 
-/// Return if session has window.
-pub unsafe fn session_has(s: *mut session, w: *mut window) -> bool {
-    unsafe {
-        tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks)
-            .any(|wl| (*wl.as_ptr()).session == s)
-    }
+/// True if a window is shown in a winlink of a session.
+pub fn session_has_window(s: SessionId, w: WindowId) -> bool {
+    with_state(|st| {
+        st.windows.with_any(w, |w| {
+            w.winlinks
+                .iter()
+                .any(|&wl| st.winlinks.with(wl, |x| x.session_id == Some(s)) == Some(true))
+        })
+    }) == Some(true)
 }
 
-/// Return 1 if a window is linked outside this session (not including session groups). The window must be in this session!
-pub unsafe fn session_is_linked(s: *mut session, w: *mut window) -> bool {
-    unsafe {
-        let sg = session_group_contains(s);
-        if !sg.is_null() {
-            return (*w).references != session_group_count(sg);
-        }
-        (*w).references != 1
-    }
+/// Return 1 if a window is linked outside this session (not including session groups). The window
+/// must be in this session!
+pub fn session_is_linked(s: SessionId, w: WindowId) -> bool {
+    // A session is not in a group, or in a group of this size.
+    let group_size = session_group_of(s).and_then(|g| with_session_group(&g, session_group::count));
+    // The C quirk stays: the references to the window are compared with the group size, and the
+    // count has the references of the payloads and of a queued alert, too.
+    window_references(w) != group_size.unwrap_or(1)
 }
 
-pub unsafe fn session_next_alert(mut wl: *mut winlink) -> *mut winlink {
-    unsafe {
-        while !wl.is_null() {
-            if (*wl).flags.intersects(WINLINK_ALERTFLAGS) {
-                break;
-            }
-            wl = winlink_next(wl);
+/// The first winlink from `wl` on, in index order, that has an alert.
+pub fn session_next_alert(mut wl: Option<WinlinkId>) -> Option<WinlinkId> {
+    while let Some(id) = wl {
+        if winlink_has_alert(id) {
+            break;
         }
+        wl = winlink_next_id(id);
     }
     wl
 }
 
-/// Move session to next window.
-pub unsafe fn session_next(s: *mut session, alert: bool) -> i32 {
-    unsafe {
-        if (*s).curw.is_null() {
-            return -1;
+/// The first winlink from `wl` back, in index order, that has an alert.
+pub fn session_previous_alert(mut wl: Option<WinlinkId>) -> Option<WinlinkId> {
+    while let Some(id) = wl {
+        if winlink_has_alert(id) {
+            break;
         }
-
-        let mut wl = winlink_next((*s).curw);
-        if alert {
-            wl = session_next_alert(wl);
-        }
-        if wl.is_null() {
-            wl = rb_min(&raw mut (*s).windows);
-            if alert
-                && ({
-                    (wl = session_next_alert(wl));
-                    wl.is_null()
-                })
-            {
-                return -1;
-            }
-        }
-        session_set_current(s, wl)
+        wl = winlink_previous_id(id);
     }
+    wl
 }
 
-pub unsafe fn session_previous_alert(mut wl: *mut winlink) -> *mut winlink {
-    unsafe {
-        while !wl.is_null() {
-            if (*wl).flags.intersects(WINLINK_ALERTFLAGS) {
-                break;
-            }
-            wl = winlink_previous(wl);
-        }
-        wl
+/// The result of a move to another window of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMove {
+    /// There is no such window, or no current window.
+    Failed,
+    /// The window is the current window now.
+    Moved,
+    /// The window was the current window already.
+    Unchanged,
+}
+
+/// Move session to next window.
+pub fn session_next_id(s: SessionId, alert: bool) -> WindowMove {
+    let Some(curw) = session_curw(s) else {
+        return WindowMove::Failed;
+    };
+
+    let mut wl = winlink_next_id(curw);
+    if alert {
+        wl = session_next_alert(wl);
     }
+    if wl.is_none() {
+        wl = session_first_winlink(s);
+        if alert {
+            wl = session_next_alert(wl);
+            if wl.is_none() {
+                return WindowMove::Failed;
+            }
+        }
+    }
+    session_set_current_id(s, wl)
 }
 
 /// Move session to previous window.
-pub unsafe fn session_previous(s: *mut session, alert: bool) -> i32 {
-    unsafe {
-        if (*s).curw.is_null() {
-            return -1;
-        }
+pub fn session_previous_id(s: SessionId, alert: bool) -> WindowMove {
+    let Some(curw) = session_curw(s) else {
+        return WindowMove::Failed;
+    };
 
-        let mut wl = winlink_previous((*s).curw);
+    let mut wl = winlink_previous_id(curw);
+    if alert {
+        wl = session_previous_alert(wl);
+    }
+    if wl.is_none() {
+        wl = session_last_winlink(s);
         if alert {
             wl = session_previous_alert(wl);
-        }
-        if wl.is_null() {
-            wl = rb_max(&raw mut (*s).windows);
-            if alert
-                && ({
-                    (wl = session_previous_alert(wl));
-                    wl.is_null()
-                })
-            {
-                return -1;
+            if wl.is_none() {
+                return WindowMove::Failed;
             }
         }
-        session_set_current(s, wl)
     }
+    session_set_current_id(s, wl)
 }
 
 /// Move session to specific window.
-pub unsafe fn session_select(s: *mut session, idx: i32) -> i32 {
-    unsafe {
-        let wl = winlink_find_by_index(&raw mut (*s).windows, idx);
-        session_set_current(s, wl)
-    }
+pub fn session_select_id(s: SessionId, idx: i32) -> WindowMove {
+    session_set_current_id(s, session_winlink_at(s, idx))
 }
 
 /// Move session to last used window.
-pub unsafe fn session_last(s: *mut session) -> i32 {
-    unsafe {
-        let wl = tailq_first(&raw mut (*s).lastw);
-        if wl.is_null() {
-            return -1;
-        }
-        if wl == (*s).curw {
-            return 1;
-        }
-
-        session_set_current(s, wl)
+pub fn session_last_id(s: SessionId) -> WindowMove {
+    let Some(wl) = session_lastw_ids(s).next() else {
+        return WindowMove::Failed;
+    };
+    if Some(wl) == session_curw(s) {
+        return WindowMove::Unchanged;
     }
+
+    session_set_current_id(s, Some(wl))
 }
 
 /// Set current winlink to wl.
-pub unsafe fn session_set_current(s: *mut session, wl: *mut winlink) -> i32 {
-    unsafe {
-        let old: *mut winlink = (*s).curw;
+pub fn session_set_current_id(s: SessionId, wl: Option<WinlinkId>) -> WindowMove {
+    let old = session_curw(s);
 
-        if wl.is_null() {
-            return -1;
-        }
-        if wl == (*s).curw {
-            return 1;
-        }
-
-        winlink_stack_remove(&raw mut (*s).lastw, wl);
-        winlink_stack_push(&raw mut (*s).lastw, (*s).curw);
-        (*s).curw = wl;
-        if options_get_number_(GLOBAL_OPTIONS, "focus-events") != 0 {
-            if !old.is_null() {
-                window_update_focus((*old).window);
-            }
-            window_update_focus((*wl).window);
-        }
-        winlink_clear_flags(wl);
-        window_update_activity(NonNull::new_unchecked((*wl).window));
-        tty_update_window_offset((*wl).window);
-        session_fire_window_changed(s, wl, old);
-        0
+    let Some(wl) = wl else {
+        return WindowMove::Failed;
+    };
+    if Some(wl) == old {
+        return WindowMove::Unchanged;
     }
+
+    winlink_stack_remove_id(s, wl);
+    if let Some(old) = old {
+        winlink_stack_push_id(s, old);
+    }
+    session_set_curw_id(s, Some(wl));
+    let window = winlink_window(wl);
+    if options_global_number("focus-events") != 0 {
+        if let Some(old_window) = old.and_then(winlink_window) {
+            window_update_focus_id(old_window);
+        }
+        if let Some(window) = window {
+            window_update_focus_id(window);
+        }
+    }
+    winlink_clear_flags_id(wl);
+    if let Some(w) = window {
+        window_update_activity(w);
+        tty_update_window_offset(w);
+    }
+    session_fire_window_changed(s, wl, old);
+    WindowMove::Moved
 }
 
 /// Fire the event for a new current window of a session, with the window that was current before.
-unsafe fn session_fire_window_changed(s: *mut session, wl: *mut winlink, old: *mut winlink) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+fn session_fire_window_changed(s: SessionId, wl: WinlinkId, old: Option<WinlinkId>) {
+    let mut ep = event_payload_create();
+    let window = winlink_window(wl);
+    let idx = winlink_idx(wl);
 
-        cmd_find_from_winlink(&raw mut fs, wl, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_session(&mut ep, "session", s);
-        event_payload_set_window(&mut ep, "window", (*wl).window);
-        event_payload_set_window(&mut ep, "new_window", (*wl).window);
-        event_payload_set_int(&mut ep, "window_index", (*wl).idx);
-        event_payload_set_int(&mut ep, "new_window_index", (*wl).idx);
-        if !old.is_null() {
-            event_payload_set_window(&mut ep, "old_window", (*old).window);
-            event_payload_set_int(&mut ep, "old_window_index", (*old).idx);
+    events_set_target_winlink_id(&mut ep, wl);
+    event_payload_set_session_id(&mut ep, "session", s);
+    if let Some(window) = window {
+        event_payload_set_window_id(&mut ep, "window", window);
+        event_payload_set_window_id(&mut ep, "new_window", window);
+    }
+    if let Some(idx) = idx {
+        event_payload_set_int(&mut ep, "window_index", idx);
+        event_payload_set_int(&mut ep, "new_window_index", idx);
+    }
+    if let Some(old) = old {
+        if let Some(window) = winlink_window(old) {
+            event_payload_set_window_id(&mut ep, "old_window", window);
         }
-        events_fire("session-window-changed", ep);
+        if let Some(idx) = winlink_idx(old) {
+            event_payload_set_int(&mut ep, "old_window_index", idx);
+        }
+    }
+    events_fire("session-window-changed", ep);
+}
+
+/// The sessions of a session group, as a list for `IdWalk`. Each step asks the group again, so the
+/// body of a loop can remove a session; the list is empty when the group is gone.
+struct GroupSessions(Rc<str>);
+
+impl GroupSessions {
+    fn with_ids<R>(&self, f: impl FnOnce(&[SessionId]) -> R) -> Option<R> {
+        with_session_group(&self.0, |g| f(&g.sessions))
     }
 }
 
-/// Find the session group containing a session.
-pub unsafe fn session_group_contains(target: *mut session) -> *mut session_group {
-    unsafe {
-        for sg in all_session_groups() {
-            for s in tailq_foreach(&raw mut (*sg.as_ptr()).sessions) {
-                if s.as_ptr() == target {
-                    return sg.as_ptr();
-                }
-            }
-        }
+impl IdList for GroupSessions {
+    type Id = SessionId;
 
-        null_mut()
+    fn first(&self) -> Option<SessionId> {
+        self.with_ids(|ids| ids.first().copied()).flatten()
+    }
+
+    fn after(&self, id: SessionId) -> Option<SessionId> {
+        self.with_ids(|ids| {
+            let pos = ids.iter().position(|&i| i == id)?;
+            ids.get(pos + 1).copied()
+        })
+        .flatten()
+    }
+
+    fn contains(&self, id: SessionId) -> bool {
+        self.with_ids(|ids| ids.contains(&id)) == Some(true)
     }
 }
 
-/// Find session group by name.
-pub unsafe fn session_group_find(name: &str) -> *mut session_group {
-    find_session_group(name).map_or(null_mut(), NonNull::as_ptr)
+/// The IDs of the sessions of a session group, in the order that they joined. The walk has the
+/// next session before the body of a loop runs, so the body can destroy the current session (see
+/// `IdWalk`).
+pub fn session_group_session_ids(name: &str) -> impl Iterator<Item = SessionId> {
+    IdWalk::new(GroupSessions(name.into()))
 }
 
-/// Create a new session group.
-pub unsafe fn session_group_new(name: &str) -> *mut session_group {
-    unsafe {
-        let mut sg = session_group_find(name);
-        if !sg.is_null() {
-            return sg;
-        }
+/// Find the session group that contains a session.
+pub fn session_group_of(s: SessionId) -> Option<Rc<str>> {
+    session_group_name_of(s)
+}
 
-        let sgn = xcalloc_::<session_group>(1);
-        sg = sgn.as_ptr();
-        std::ptr::write(&raw mut (*sg).name, name.to_string().into());
-        tailq_init(&raw mut (*sg).sessions);
-
-        insert_session_group(name, sgn);
-        sg
+/// Create a new session group. A group with this name is left as it is.
+pub fn session_group_new(name: &str) {
+    if session_group_exists(name) {
+        return;
     }
+
+    insert_session_group(Box::new(session_group {
+        name: name.to_string().into(),
+        sessions: Vec::new(),
+    }));
 }
 
-/// Add a session to a session group.
-pub unsafe fn session_group_add(sg: *mut session_group, s: *mut session) {
-    unsafe {
-        if session_group_contains(s).is_null() {
-            tailq_insert_tail(&raw mut (*sg).sessions, s);
-            session_group_fire("session-added-to-group", sg, s);
-        }
+/// Add a session to a session group, at the end of its list. A session that is in a group already
+/// is not added.
+pub fn session_group_add_id(group: &str, s: SessionId) {
+    if session_group_of(s).is_none()
+        && with_session_group_mut(group, |g| g.sessions.push(s)).is_some()
+    {
+        session_group_fire("session-added-to-group", group, s);
     }
 }
 
 /// Fire the event for a session that joined or left a session group, with the name and the size
 /// of the group.
-unsafe fn session_group_fire(name: &str, sg: *mut session_group, s: *mut session) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+fn session_group_fire(name: &str, group: &str, s: SessionId) {
+    let mut ep = event_payload_create();
+    let size = with_session_group(group, session_group::count).unwrap_or(0);
 
-        if session_alive(s) {
-            cmd_find_from_session(&raw mut fs, s, cmd_find_flags::empty());
-            event_payload_set_target(&mut ep, &raw const fs);
-        }
-        event_payload_set_session(&mut ep, "session", s);
-        event_payload_set_string(&mut ep, "group", (*sg).name.as_bytes());
-        event_payload_set_uint(&mut ep, "group_size", session_group_count(sg));
-        events_fire(name, ep);
-    }
+    events_set_target_session(&mut ep, s);
+    event_payload_set_session_id(&mut ep, "session", s);
+    event_payload_set_string(&mut ep, "group", group.as_bytes());
+    event_payload_set_uint(&mut ep, "group_size", size);
+    events_fire(name, ep);
 }
 
 /// Remove a session from its group and destroy the group if empty.
-pub unsafe fn session_group_remove(s: *mut session) {
-    unsafe {
-        let sg = session_group_contains(s);
+pub fn session_group_remove(s: SessionId) {
+    let Some(group) = session_group_of(s) else {
+        return;
+    };
 
-        if sg.is_null() {
-            return;
+    session_group_fire("session-removed-from-group", &group, s);
+    let emptied = with_session_group_mut(&group, |g| {
+        if let Some(pos) = g.sessions.iter().position(|&i| i == s) {
+            g.sessions.remove(pos);
         }
-        session_group_fire("session-removed-from-group", sg, s);
-        tailq_remove(&raw mut (*sg).sessions, s);
-        if tailq_empty(&raw mut (*sg).sessions) {
-            let removed = remove_session_group(&(*sg).name);
-            debug_assert_eq!(removed, NonNull::new(sg));
-            (*sg).name = Cow::Borrowed("");
-            free_(sg);
-        }
-    }
-}
-
-/// Count number of sessions in session group.
-pub unsafe fn session_group_count(sg: *mut session_group) -> u32 {
-    unsafe { tailq_foreach(&raw mut (*sg).sessions).count() as u32 }
-}
-
-/// Count number of clients attached to sessions in session group.
-pub unsafe fn session_group_attached_count(sg: *mut session_group) -> u32 {
-    unsafe {
-        tailq_foreach(&raw mut (*sg).sessions)
-            .map(|s| (*s.as_ptr()).attached)
-            .sum()
+        g.sessions.is_empty()
+    });
+    if emptied == Some(true) {
+        // The drop frees the name and the group.
+        drop(remove_session_group(&group));
     }
 }
 
 /// Synchronize a session to its session group.
-pub unsafe fn session_group_synchronize_to(s: *mut session) {
-    unsafe {
-        let sg = session_group_contains(s);
-        if sg.is_null() {
-            return;
-        }
+pub fn session_group_synchronize_to(s: SessionId) {
+    let Some(group) = session_group_of(s) else {
+        return;
+    };
 
-        if let Some(target) = tailq_foreach(&raw mut (*sg).sessions)
-            .map(std::ptr::NonNull::as_ptr)
-            .find(|&target| target != s)
-        {
-            session_group_synchronize1(target, s);
-        }
+    if let Some(target) = session_group_session_ids(&group).find(|&target| target != s) {
+        session_group_synchronize1(target, s);
     }
 }
 
 /// Synchronize a session group to a session.
-pub unsafe fn session_group_synchronize_from(target: *mut session) {
-    unsafe {
-        let sg = session_group_contains(target);
-        if sg.is_null() {
-            return;
-        }
+pub fn session_group_synchronize_from(target: SessionId) {
+    let Some(group) = session_group_of(target) else {
+        return;
+    };
 
-        for s in tailq_foreach(&raw mut (*sg).sessions).map(std::ptr::NonNull::as_ptr) {
-            if s != target {
-                session_group_synchronize1(target, s);
-            }
+    for s in session_group_session_ids(&group) {
+        if s != target {
+            session_group_synchronize1(target, s);
         }
     }
 }
@@ -663,188 +700,217 @@ pub unsafe fn session_group_synchronize_from(target: *mut session) {
 // Synchronize a session with a target session. This means destroying all
 // winlinks then recreating them, then updating the current window, last window
 // stack and alerts.
-pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) {
-    let mut old_windows = MaybeUninit::<winlinks>::uninit();
-    let mut old_lastw = MaybeUninit::<winlink_stack>::uninit();
+pub fn session_group_synchronize1(target: SessionId, s: SessionId) {
+    // Don't do anything if the session is empty (it'll be destroyed).
+    if session_first_winlink(target).is_none() {
+        return;
+    }
 
-    unsafe {
-        // Don't do anything if the session is empty (it'll be destroyed).
-        let ww: *mut winlinks = &raw mut (*target).windows;
-        if rb_empty(ww) {
-            return;
+    // If the current window has vanished, move to the next now.
+    if let Some(curw) = session_curw(s)
+        && let Some(idx) = winlink_idx(curw)
+        && session_winlink_at(target, idx).is_none()
+        && session_last_id(s) != WindowMove::Moved
+        && session_previous_id(s, false) != WindowMove::Moved
+    {
+        session_next_id(s, false);
+    }
+
+    // Save the old index and reset it.
+    let Some(mut old_windows) = with_state(|st| st.sessions.with_mut_any(s, |s| s.windows.take()))
+    else {
+        return;
+    };
+
+    // Link all the windows from the target.
+    for wl in session_winlink_ids(target) {
+        let (Some(idx), Some(window)) = (winlink_idx(wl), winlink_window(wl)) else {
+            continue;
+        };
+        let Some(wl2) = session_winlink_add(s, idx) else {
+            continue;
+        };
+        winlink_set_window_id(wl2, window);
+        events_fire_winlink_id("window-linked", wl2);
+        let alerts = winlink_flags_of(wl) & WINLINK_ALERTFLAGS;
+        winlink_update_flags(wl2, |f| *f |= alerts);
+    }
+
+    // Fix up the current window.
+    if let Some(curw) = session_curw(s) {
+        let wl = winlink_idx(curw).and_then(|idx| session_winlink_at(s, idx));
+        session_set_curw_id(s, wl);
+    } else if let Some(curw) = session_curw(target) {
+        let wl = winlink_idx(curw).and_then(|idx| session_winlink_at(s, idx));
+        session_set_curw_id(s, wl);
+    }
+    if session_curw(s).is_none() {
+        session_set_curw_id(s, session_first_winlink(s));
+    }
+
+    // Fix up the last window stack.
+    // The old winlinks are in `old_windows` until the end, so their IDs are in the table.
+    let old_lastw = with_state(|st| {
+        st.sessions
+            .with_mut_any(s, |s| std::mem::take(&mut s.lastw))
+    })
+    .unwrap_or_default();
+    for wl in old_lastw {
+        if let Some(wl2) = winlink_idx(wl).and_then(|idx| session_winlink_at(s, idx)) {
+            winlink_stack_append_id(s, wl2);
         }
+    }
 
-        // If the current window has vanished, move to the next now.
-        if !(*s).curw.is_null()
-            && winlink_find_by_index(ww, (*(*s).curw).idx).is_null()
-            && session_last(s) != 0
-            && session_previous(s, false) != 0
-        {
-            session_next(s, false);
+    // Then free the old winlinks list.
+    // The root of the old index each time, not the first index: the order of the hooks.
+    while let Some((idx, wl)) = old_windows.root() {
+        let wl2 = winlink_window(wl).and_then(|w| session_winlink_for_window(s, w));
+        if wl2.is_none() {
+            events_fire_winlink_id("window-unlinked", wl);
         }
-
-        // Save the old pointer and reset it.
-        memcpy__(old_windows.as_mut_ptr(), &raw mut (*s).windows);
-        rb_init(&raw mut (*s).windows);
-
-        // Link all the windows from the target.
-        for wl in rb_foreach(ww).map(std::ptr::NonNull::as_ptr) {
-            let wl2 = winlink_add(&raw mut (*s).windows, (*wl).idx);
-            (*wl2).session = s;
-            winlink_set_window(wl2, (*wl).window);
-            events_fire_winlink("window-linked", wl2);
-            (*wl2).flags |= (*wl).flags & WINLINK_ALERTFLAGS;
-        }
-
-        // Fix up the current window.
-        if !(*s).curw.is_null() {
-            (*s).curw = winlink_find_by_index(&raw mut (*s).windows, (*(*s).curw).idx);
-        } else if !(*target).curw.is_null() {
-            (*s).curw = winlink_find_by_index(&raw mut (*s).windows, (*(*target).curw).idx);
-        }
-        if (*s).curw.is_null() {
-            (*s).curw = rb_min(&raw mut (*s).windows);
-        }
-
-        // Fix up the last window stack.
-        memcpy__(old_lastw.as_mut_ptr(), &raw mut (*s).lastw);
-        tailq_init(&raw mut (*s).lastw);
-
-        for wl in
-            tailq_foreach::<_, discr_sentry>(old_lastw.as_mut_ptr()).map(std::ptr::NonNull::as_ptr)
-        {
-            if let Some(wl2) = NonNull::new(winlink_find_by_index(&raw mut (*s).windows, (*wl).idx))
-            {
-                tailq_insert_tail::<_, discr_sentry>(&raw mut (*s).lastw, wl2.as_ptr());
-                (*wl2.as_ptr()).flags |= winlink_flags::WINLINK_VISITED;
-            }
-        }
-
-        // Then free the old winlinks list.
-        while !rb_empty(old_windows.as_mut_ptr()) {
-            let wl = rb_root(old_windows.as_mut_ptr());
-            let wl2 = winlink_find_by_window_id(&raw mut (*s).windows, (*(*wl).window).id);
-            if wl2.is_null() {
-                events_fire_winlink("window-unlinked", wl);
-            }
-            winlink_remove(old_windows.as_mut_ptr(), wl);
-        }
+        winlink_remove_from(&mut old_windows, wl);
+        // The entry goes, also if the winlink is not in the table.
+        old_windows.remove(&idx);
     }
 }
 
 /// Renumber the windows across winlinks attached to a specific session.
-pub unsafe fn session_renumber_windows(s: *mut session) {
-    unsafe {
-        let mut old_wins = MaybeUninit::<winlinks>::uninit();
-        let mut old_lastw = MaybeUninit::<winlink_stack>::uninit();
-        let mut marked_idx = -1;
+pub fn session_renumber_windows(s: SessionId) {
+    let mut marked_idx = -1;
 
-        // Start renumbering from the base-index if it's set.
-        let mut new_idx = options_get_number_((*s).options, "base-index") as i32;
+    // Start renumbering from the base-index if it's set.
+    let Some(base_index) = with_state(|st| {
+        st.sessions
+            .with_any(s, |s| s.options.as_deref().map(|o| o.number("base-index")))
+    })
+    .flatten() else {
+        return;
+    };
+    let mut new_idx = base_index as i32;
 
-        // Leave the indexes alone if they do not all fit from there.
-        if winlink_count(&raw mut (*s).windows) > i32::MAX as u32 - new_idx as u32 + 1 {
-            return;
-        }
-
-        // Save and replace old window list.
-        memcpy__(old_wins.as_mut_ptr(), &raw mut (*s).windows);
-        rb_init(&raw mut (*s).windows);
-
-        let mut new_curw_idx = 0;
-
-        // Go through the winlinks and assign new indexes.
-        for wl in rb_foreach(old_wins.as_mut_ptr()).map(std::ptr::NonNull::as_ptr) {
-            let wl_new = winlink_add(&raw mut (*s).windows, new_idx);
-            (*wl_new).session = s;
-            winlink_set_window(wl_new, (*wl).window);
-            (*wl_new).flags |= (*wl).flags & WINLINK_ALERTFLAGS;
-
-            if wl == MARKED_PANE.wl {
-                marked_idx = (*wl_new).idx;
-            }
-            if wl == (*s).curw {
-                new_curw_idx = (*wl_new).idx;
-            }
-
-            if !winlink_next(wl).is_null() {
-                new_idx += 1;
-            }
-        }
-
-        // Fix the stack of last windows now.
-        memcpy__(old_lastw.as_mut_ptr(), &raw mut (*s).lastw);
-        tailq_init(&raw mut (*s).lastw);
-        for wl in
-            tailq_foreach::<_, discr_sentry>(old_lastw.as_mut_ptr()).map(std::ptr::NonNull::as_ptr)
-        {
-            (*wl).flags &= !winlink_flags::WINLINK_VISITED;
-
-            if let Some(wl_new) = winlink_find_by_window(&raw mut (*s).windows, (*wl).window) {
-                tailq_insert_tail::<_, discr_sentry>(&raw mut (*s).lastw, wl_new.as_ptr());
-                (*wl_new.as_ptr()).flags |= winlink_flags::WINLINK_VISITED;
-            }
-        }
-
-        // Set the current window.
-        if marked_idx != -1 {
-            MARKED_PANE.wl = winlink_find_by_index(&raw mut (*s).windows, marked_idx);
-            if MARKED_PANE.wl.is_null() {
-                server_clear_marked();
-            }
-        }
-        (*s).curw = winlink_find_by_index(&raw mut (*s).windows, new_curw_idx);
-
-        // Free the old winlinks (reducing window references too).
-        for wl in rb_foreach(old_wins.as_mut_ptr()).map(std::ptr::NonNull::as_ptr) {
-            winlink_remove(old_wins.as_mut_ptr(), wl);
-        }
-        persist_dirty();
+    // Leave the indexes alone if they do not all fit from there.
+    if session_winlink_count(s) > i32::MAX as u32 - new_idx as u32 + 1 {
+        return;
     }
+
+    // Save and replace old window list.
+    let Some(mut old_wins) = with_state(|st| st.sessions.with_mut_any(s, |s| s.windows.take()))
+    else {
+        return;
+    };
+
+    let mut new_curw_idx = 0;
+    let curw = session_curw(s);
+
+    // Go through the winlinks and assign new indexes. Nothing in the body changes the old index.
+    for (old_idx, wl) in old_wins.iter() {
+        let Some(window) = winlink_window(wl) else {
+            continue;
+        };
+        let Some(wl_new) = session_winlink_add(s, new_idx) else {
+            continue;
+        };
+        winlink_set_window_id(wl_new, window);
+        let alerts = winlink_flags_of(wl) & WINLINK_ALERTFLAGS;
+        winlink_update_flags(wl_new, |f| *f |= alerts);
+
+        let idx_new = winlink_idx(wl_new).unwrap_or(new_idx);
+        if marked_winlink() == Some(wl) {
+            marked_idx = idx_new;
+        }
+        if Some(wl) == curw {
+            new_curw_idx = idx_new;
+        }
+
+        // The next winlink of the old index (`wl` is not in the index of the session now).
+        if old_wins.next(&old_idx).is_some() {
+            new_idx += 1;
+        }
+    }
+
+    // Fix the stack of last windows now.
+    // The old winlinks are in `old_wins` until the end, so their IDs are in the table.
+    let old_lastw = with_state(|st| {
+        st.sessions
+            .with_mut_any(s, |s| std::mem::take(&mut s.lastw))
+    })
+    .unwrap_or_default();
+    for wl in old_lastw {
+        winlink_update_flags(wl, |f| *f &= !winlink_flags::WINLINK_VISITED);
+
+        if let Some(wl_new) = winlink_window(wl).and_then(|w| session_winlink_for_window(s, w)) {
+            winlink_stack_append_id(s, wl_new);
+        }
+    }
+
+    // Set the current window.
+    if marked_idx != -1 {
+        let marked = session_winlink_at(s, marked_idx);
+        set_marked_winlink(marked);
+        if marked.is_none() {
+            server_clear_marked();
+        }
+    }
+    session_set_curw_id(s, session_winlink_at(s, new_curw_idx));
+
+    // Free the old winlinks (reducing window references too).
+    while let Some((idx, wl)) = old_wins.first() {
+        winlink_remove_from(&mut old_wins, wl);
+        // The entry goes, also if the winlink is not in the table.
+        old_wins.remove(&idx);
+    }
+    persist_dirty();
+}
+
+/// The panes of the windows of a session, window by window in the order of the winlinks. The list
+/// is made at once: the callers change flags and history, and no list.
+fn session_panes(s: SessionId) -> Vec<PaneId> {
+    session_winlink_ids(s)
+        .filter_map(winlink_window)
+        .flat_map(window_pane_ids)
+        .collect()
 }
 
 /// Update history for all panes.
-pub unsafe fn session_update_history(s: *mut session) {
-    unsafe {
-        let limit = options_get_number_((*s).options, "history-limit") as u32;
+pub fn session_update_history(s: SessionId) {
+    let Some(limit) = with_state(|st| {
+        st.sessions.with_any(s, |s| {
+            s.options
+                .as_deref()
+                .map(|o| o.number("history-limit") as u32)
+        })
+    })
+    .flatten() else {
+        return;
+    };
 
-        for wl in rb_foreach(&raw mut (*s).windows).map(std::ptr::NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
-                .map(std::ptr::NonNull::as_ptr)
-            {
-                let gd = (*wp).base.grid;
+    for wp in session_panes(s) {
+        // The scope only changes the grid of the pane: the collect of the history calls no
+        // server code.
+        with_state(|st| {
+            st.panes.with_mut_any(wp, |p| {
+                let gd = p.base.grid_mut();
 
-                let osize = (*gd).hsize;
-                (*gd).hlimit = limit;
+                let osize = gd.hsize;
+                gd.hlimit = limit;
                 grid_collect_history(gd, true);
 
-                if (*gd).hsize != osize {
+                if gd.hsize != osize {
                     log_debug!(
                         "session_update_history: %{} {} -> {}",
-                        (*wp).id,
+                        wp.0,
                         osize,
-                        (*gd).hsize
+                        gd.hsize
                     );
                 }
-            }
-        }
+            })
+        });
     }
 }
 
 /// Set the `PANE_THEMECHANGED` flag for every pane in this session.
-pub unsafe fn session_theme_changed(s: *mut session) {
-    unsafe {
-        // A client that has not attached yet has no session.
-        if s.is_null() {
-            return;
-        }
-
-        for wl in rb_foreach(&raw mut (*s).windows).map(std::ptr::NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
-                .map(std::ptr::NonNull::as_ptr)
-            {
-                (*wp).flags |= window_pane_flags::PANE_THEMECHANGED;
-            }
-        }
+pub fn session_theme_changed(s: SessionId) {
+    for wp in session_panes(s) {
+        window_pane_set_flags_id(wp, window_pane_flags::PANE_THEMECHANGED);
     }
 }

@@ -11,479 +11,431 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::{
-    getpeereid,
-    imsg::{
-        imsg_clear, imsg_compose, imsg_flush, imsg_free, imsg_get, imsg_get_fd, imsg_init,
-        imsg_read, imsgbuf,
-    },
-    imsg_buffer::msgbuf_write,
-    queue::{tailq_foreach, tailq_init, tailq_insert_tail, tailq_remove},
-    setproctitle_,
-};
-use crate::event_::{signal_add, signal_set};
+//! The peers of a process (the sockets to the other processes of retmux), their messages, and the
+//! process itself: its signals and its loop.
+#![forbid(unsafe_code)]
+
+use crate::compat::imsg::{Imsg, ImsgBuf, ImsgHdr};
+use crate::event_::Event;
 use crate::libc::{
-    AF_UNIX, EAGAIN, PF_UNSPEC, SA_RESTART, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGINT,
-    SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, close, gid_t,
-    sigaction, sigemptyset, socketpair, uname, utsname,
+    EAGAIN, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
+    SIGUSR1, SIGUSR2, SIGWINCH, gid_t,
 };
+use crate::sys::{self, Errno, SignalAction, sigaction};
 use crate::*;
+use std::cell::{Cell, RefCell};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
-#[repr(C)]
+/// A process of retmux: the client, or the server. `proc_start` makes it and never frees it, so the
+/// functions that take it get a `&'static` reference.
 pub struct tmuxproc {
-    pub name: *const u8,
-    pub exit: i32,
+    pub name: CString,
+    /// `proc_exit` was called: the loop ends.
+    exit: Cell<bool>,
 
-    pub signalcb: Option<unsafe fn(i32)>,
+    /// The place of the signal callback of this process in `SIGNAL_CBS`. The signal events carry
+    /// it as their argument.
+    index: usize,
+    /// The events of the signals in `PROC_SIGNALS`, in that order. There are none until
+    /// `proc_set_signals`.
+    signals: RefCell<Vec<Event>>,
+}
 
-    pub ev_sigint: event,
-    pub ev_sighup: event,
-    pub ev_sigchld: event,
-    pub ev_sigcont: event,
-    pub ev_sigterm: event,
-    pub ev_sigusr1: event,
-    pub ev_sigusr2: event,
-    pub ev_sigwinch: event,
+/// The signals that a process catches with an event, in the order of C `proc_set_signals`.
+const PROC_SIGNALS: [i32; 8] = [
+    SIGINT, SIGHUP, SIGCHLD, SIGCONT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
+];
 
-    pub peers: tailq_head<tmuxpeer>,
+/// The function that handles a signal of a process (`server_signal`, `client_signal`).
+type SignalCb = fn(i32);
+
+thread_local! {
+    /// The signal callbacks of the processes of `proc_start`, by `tmuxproc.index`: the signal
+    /// events carry the index, not a pointer to the process.
+    static SIGNAL_CBS: RefCell<Vec<Option<SignalCb>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub const PEER_BAD: i32 = 0x1;
 
-impl_tailq_entry!(tmuxpeer, entry, tailq_entry<tmuxpeer>);
-#[repr(C)]
+/// A socket to the other process. The peers are in `ServerState.peers`, by ID.
 pub struct tmuxpeer {
-    pub parent: *mut tmuxproc,
-
-    pub ibuf: imsgbuf,
-    pub event: event,
+    pub ibuf: ImsgBuf,
+    /// The event of the socket of `ibuf`: none until `proc_update_event`.
+    pub event: Option<Event>,
     pub uid: uid_t,
     pub gid: gid_t,
 
     pub flags: i32,
 
-    pub dispatchcb: Option<unsafe fn(*mut imsg, *mut c_void)>,
-    pub arg: *mut c_void,
-
-    pub entry: tailq_entry<tmuxpeer>,
+    pub dispatch: PeerDispatch,
 }
 
-pub unsafe extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) {
-    unsafe {
-        let peer = arg as *mut tmuxpeer;
-        let mut imsg: MaybeUninit<imsg> = MaybeUninit::<imsg>::uninit();
-        let imsg = imsg.as_mut_ptr();
+/// What handles the messages of a peer (C: a callback and its argument).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerDispatch {
+    /// The peer of a client of the server: `server_client_dispatch` with this client.
+    ServerClient(ClientId),
+    /// The peer of the server in a client process: `client_dispatch`.
+    Client,
+}
 
-        if (*peer).flags & PEER_BAD == 0 && events & EV_READ != 0 {
-            let mut n = imsg_read(&raw mut (*peer).ibuf);
-            if (n == -1 && errno!() != EAGAIN) || n == 0 {
-                ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
+/// Is the peer with this ID in the table (it is not removed yet)?
+fn peer_exists(id: PeerId) -> bool {
+    with_state(|st| st.peers.contains(id))
+}
+
+/// Call the dispatcher of a peer. `msg` is none when the peer is lost or has an error. No table
+/// scope is open while the dispatcher runs: it can remove the peer.
+fn peer_dispatch(id: PeerId, msg: Option<&mut Imsg>) {
+    let Some(dispatch) = with_state(|st| st.peers.with(id, |peer| peer.dispatch)) else {
+        return;
+    };
+    match dispatch {
+        PeerDispatch::ServerClient(c) => server_client_dispatch(c, msg),
+        PeerDispatch::Client => client_dispatch(msg),
+    }
+}
+
+/// The libevent callback of a peer: `arg` has the ID of the peer, so a peer that a dispatcher
+/// removed is not touched. C reads the peer after the dispatcher, in the loop over the messages
+/// and after it (a use after free when the dispatcher freed the peer); here the peer is looked up
+/// again, and the callback stops when it is gone.
+pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) {
+    let id: PeerId = id_from_bits(arg);
+
+    let Some(bad) = with_state(|st| st.peers.with(id, |peer| peer.flags & PEER_BAD != 0)) else {
+        return;
+    };
+    if !bad && events & EV_READ != 0 {
+        match with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.read())) {
+            None => return,
+            Some(Err(Errno(e))) if e != EAGAIN => {
+                peer_dispatch(id, None);
                 return;
             }
-            loop {
-                n = imsg_get(&raw mut (*peer).ibuf, imsg);
-                if n == -1 {
-                    ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
+            Some(Ok(0)) => {
+                peer_dispatch(id, None);
+                return;
+            }
+            _ => {}
+        }
+        loop {
+            let mut msg = match with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.get())) {
+                None => return,
+                Some(Err(_)) => {
+                    peer_dispatch(id, None);
                     return;
                 }
-                if n == 0 {
-                    break;
-                }
-                let msgtype = msgtype::try_from((*imsg).hdr.type_);
-                log_debug!("peer {:p} message {:?}", peer, msgtype);
+                Some(Ok(None)) => break,
+                Some(Ok(Some(msg))) => msg,
+            };
+            let msgtype = msgtype::try_from(msg.hdr.type_);
+            log_debug!("peer {:p} message {:?}", id_bits(id), msgtype);
 
-                if peer_check_version(peer, imsg) != 0 {
-                    let fd = imsg_get_fd(imsg);
-                    if fd != -1 {
-                        close(fd);
-                    }
-                    imsg_free(imsg);
-                    break;
-                }
+            if peer_check_version(id, &msg.hdr) {
+                // The fd of the message is closed (C: imsg_get_fd and close).
+                drop(msg.fd.take());
+                break;
+            }
 
-                ((*peer).dispatchcb.unwrap())(imsg, (*peer).arg);
-                imsg_free(imsg);
+            peer_dispatch(id, Some(&mut msg));
+
+            // The dispatcher can have removed the peer.
+            if !peer_exists(id) {
+                return;
             }
         }
+    }
 
-        if events & EV_WRITE != 0
-            && msgbuf_write((&raw mut (*peer).ibuf.w).cast()) <= 0
-            && errno!() != EAGAIN
-        {
-            ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
+    // C: the write gave 0 or -1 and errno is not EAGAIN. A write of no bytes has errno 0.
+    if events & EV_WRITE != 0 {
+        match with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.write())) {
+            None => return,
+            Some(Ok(true) | Err(Errno(EAGAIN))) => {}
+            Some(_) => {
+                peer_dispatch(id, None);
+                return;
+            }
+        }
+    }
+
+    match with_state(|st| {
+        st.peers.with(id, |peer| {
+            peer.flags & PEER_BAD != 0 && peer.ibuf.queued() == 0
+        })
+    }) {
+        None => return,
+        Some(true) => {
+            peer_dispatch(id, None);
             return;
         }
+        Some(false) => {}
+    }
 
-        if ((*peer).flags & PEER_BAD != 0) && (*peer).ibuf.w.queued == 0 {
-            ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
-            return;
-        }
+    proc_update_event(id);
+}
 
-        proc_update_event(peer);
+/// The libevent callback of the signal events of a process: `arg` has the index of the process, and
+/// the callback of the process gets the signal. No borrow is open while it runs.
+extern "C-unwind" fn proc_signal_cb(signo: i32, _events: i16, arg: *mut c_void) {
+    let cb = SIGNAL_CBS.with_borrow(|cbs| cbs.get(arg.addr()).copied().flatten());
+    if let Some(cb) = cb {
+        cb(signo);
     }
 }
 
-pub unsafe extern "C-unwind" fn proc_signal_cb(signo: i32, _events: i16, arg: *mut c_void) {
-    unsafe {
-        let tp = arg as *mut tmuxproc;
-
-        ((*tp).signalcb.unwrap())(signo);
+/// Check the protocol version of a message of the peer. A message of another version, other than
+/// `MSG_VERSION`, gets one `MSG_VERSION` answer and makes the peer bad: the result is true.
+fn peer_check_version(id: PeerId, hdr: &ImsgHdr) -> bool {
+    let version = hdr.peerid & 0xff;
+    if hdr.type_ == msgtype::MSG_VERSION as u32 || version == PROTOCOL_VERSION as u32 {
+        return false;
     }
+    log_debug!("peer {:p} bad version {}", id_bits(id), version);
+
+    // C ignores the result.
+    let _ = proc_send_id(id, msgtype::MSG_VERSION, None, &[]);
+    with_state(|st| st.peers.with_mut(id, |peer| peer.flags |= PEER_BAD));
+    true
 }
 
-pub unsafe fn peer_check_version(peer: *mut tmuxpeer, imsg: *mut imsg) -> i32 {
-    unsafe {
-        let version = (*imsg).hdr.peerid & 0xff;
-        if (*imsg).hdr.type_ != msgtype::MSG_VERSION as u32 && version != PROTOCOL_VERSION as u32 {
-            log_debug!("peer {:p} bad version {}", peer, version);
+/// Set the event of the peer again: it waits for a read, and for a write when messages are queued.
+fn proc_update_event(id: PeerId) {
+    with_state(|st| {
+        st.peers.with_mut(id, |peer| {
+            // The old event is deleted and freed first (C: event_del). libevent runs no callback
+            // in these calls.
+            peer.event = None;
 
-            proc_send(peer, msgtype::MSG_VERSION, -1, null_mut(), 0);
-            (*peer).flags |= PEER_BAD;
-
-            return -1;
-        }
-        0
-    }
+            let mut events: i16 = EV_READ;
+            if peer.ibuf.queued() > 0 {
+                events |= EV_WRITE;
+            }
+            let ev = Event::new_fd(peer.ibuf.as_fd(), events, proc_event_cb, id_bits(id));
+            ev.add(None);
+            peer.event = Some(ev);
+        })
+    });
 }
 
-pub unsafe fn proc_update_event(peer: *mut tmuxpeer) {
-    unsafe {
-        event_del(&raw mut (*peer).event);
-
-        let mut events: i16 = EV_READ;
-        if (*peer).ibuf.w.queued > 0 {
-            events |= EV_WRITE;
-        }
-        event_set(
-            &raw mut (*peer).event,
-            (*peer).ibuf.fd,
-            events,
-            Some(proc_event_cb),
-            peer.cast(),
-        );
-
-        event_add(&raw mut (*peer).event, null_mut());
-    }
-}
-
-pub unsafe fn proc_send(
-    peer: *mut tmuxpeer,
+/// Queue a message for the peer and set its event. The queue owns the fd from here: it is closed
+/// after it was sent, or now when the message is not queued. A bad peer gets nothing (`EPIPE`),
+/// and a peer that is gone is `ENOENT`.
+pub fn proc_send_id(
+    id: PeerId,
     type_: msgtype,
-    fd: i32,
-    buf: *const c_void,
-    len: usize,
-) -> i32 {
-    unsafe {
-        let ibuf = &raw mut (*peer).ibuf;
-        let vp = buf;
-
-        if (*peer).flags & PEER_BAD != 0 {
-            return -1;
-        }
-        // log_debug_!("sending message {type_:?} to peer {peer:p} ({len} bytes)");
-
-        let retval = imsg_compose(ibuf, type_ as u32, PROTOCOL_VERSION as u32, -1, fd, vp, len);
-        if retval != 1 {
-            return -1;
-        }
-        proc_update_event(peer);
-        0
-    }
-}
-
-pub fn proc_start(name: &CStr) -> *mut tmuxproc {
-    unsafe {
-        log_open(name);
-        let name: *const u8 = name.as_ptr().cast();
-        setproctitle_(c"%s (%s)".as_ptr().cast(), name, SOCKET_PATH);
-
-        let mut u = MaybeUninit::<utsname>::uninit();
-        if uname(u.as_mut_ptr()) < 0 {
-            memset0(u.as_mut_ptr());
-        }
-        let u = u.as_mut_ptr();
-
-        log_debug!(
-            "{} started ({}): version {}, socket {}, protocol {}",
-            _s(name),
-            std::process::id(),
-            getversion(),
-            _s(SOCKET_PATH),
-            PROTOCOL_VERSION,
-        );
-        log_debug!(
-            "on {} {} {}",
-            _s((*u).sysname.as_ptr()),
-            _s((*u).release.as_ptr()),
-            _s((*u).version.as_ptr()),
-        );
-        log_debug!(
-            "using libevent {} {}",
-            _s(event_get_version()),
-            _s(event_get_method())
-        );
-        #[cfg(feature = "utf8proc")]
-        {
-            log_debug!("using utf8proc {}", _s(utf8proc_version()));
-        }
-
-        let tp = xcalloc1::<tmuxproc>();
-        tp.name = xstrdup(name).as_ptr();
-        tailq_init(&raw mut tp.peers);
-
-        tp
-    }
-}
-
-pub unsafe fn proc_loop(tp: *mut tmuxproc, loopcb: Option<unsafe fn() -> i32>) {
-    unsafe {
-        log_debug!("{} loop enter", _s((*tp).name));
-        match loopcb {
-            None => loop {
-                event_loop(EVLOOP_ONCE);
-
-                if (*tp).exit != 0 {
-                    break;
-                }
-            },
-            Some(loopcb) => loop {
-                event_loop(EVLOOP_ONCE);
-
-                if (*tp).exit != 0 {
-                    break;
-                }
-
-                if loopcb() != 0 {
-                    break;
-                }
-            },
-        }
-        log_debug!("{} loop exit", _s((*tp).name));
-    }
-}
-
-pub unsafe fn proc_exit(tp: *mut tmuxproc) {
-    unsafe {
-        for peer in tailq_foreach(&raw mut (*tp).peers).map(NonNull::as_ptr) {
-            imsg_flush(&raw mut (*peer).ibuf);
-        }
-        (*tp).exit = 1;
-    }
-}
-
-pub unsafe fn proc_set_signals(tp: *mut tmuxproc, signalcb: Option<unsafe fn(i32)>) {
-    unsafe {
-        let mut sa: sigaction = zeroed();
-
-        (*tp).signalcb = signalcb;
-
-        sigemptyset(&raw mut sa.sa_mask);
-        sa.sa_flags = SA_RESTART;
-        sa.sa_sigaction = SIG_IGN;
-
-        sigaction(SIGPIPE, &sa, null_mut());
-        sigaction(SIGTSTP, &sa, null_mut());
-        sigaction(SIGTTIN, &sa, null_mut());
-        sigaction(SIGTTOU, &sa, null_mut());
-        sigaction(SIGQUIT, &sa, null_mut());
-
-        signal_set(
-            &raw mut (*tp).ev_sigint,
-            SIGINT,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigint, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sighup,
-            SIGHUP,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sighup, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigchld,
-            SIGCHLD,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigchld, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigcont,
-            SIGCONT,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigcont, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigterm,
-            SIGTERM,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigterm, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigusr1,
-            SIGUSR1,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigusr1, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigusr2,
-            SIGUSR2,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigusr2, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigwinch,
-            SIGWINCH,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigwinch, null_mut());
-    }
-}
-
-pub unsafe fn proc_clear_signals(tp: *mut tmuxproc, defaults: i32) {
-    unsafe {
-        let mut sa: sigaction = zeroed();
-
-        sigemptyset(&raw mut sa.sa_mask);
-        sa.sa_flags = SA_RESTART;
-        sa.sa_sigaction = SIG_DFL;
-
-        sigaction(SIGPIPE, &raw mut sa, null_mut());
-        sigaction(SIGTSTP, &raw mut sa, null_mut());
-
-        event_del(&raw mut (*tp).ev_sigint);
-        event_del(&raw mut (*tp).ev_sighup);
-        event_del(&raw mut (*tp).ev_sigchld);
-        event_del(&raw mut (*tp).ev_sigcont);
-        event_del(&raw mut (*tp).ev_sigterm);
-        event_del(&raw mut (*tp).ev_sigusr1);
-        event_del(&raw mut (*tp).ev_sigusr2);
-        event_del(&raw mut (*tp).ev_sigwinch);
-
-        if defaults != 0 {
-            sigaction(SIGINT, &sa, null_mut());
-            sigaction(SIGQUIT, &sa, null_mut());
-            sigaction(SIGHUP, &sa, null_mut());
-            sigaction(SIGCHLD, &sa, null_mut());
-            sigaction(SIGCONT, &sa, null_mut());
-            sigaction(SIGTERM, &sa, null_mut());
-            sigaction(SIGUSR1, &sa, null_mut());
-            sigaction(SIGUSR2, &sa, null_mut());
-            sigaction(SIGWINCH, &sa, null_mut());
-        }
-    }
-}
-
-pub unsafe fn proc_add_peer(
-    tp: *mut tmuxproc,
-    fd: i32,
-    dispatchcb: Option<unsafe fn(*mut imsg, *mut c_void)>,
-    arg: *mut c_void,
-) -> *mut tmuxpeer {
-    unsafe {
-        let peer = xcalloc1::<tmuxpeer>() as *mut tmuxpeer;
-        (*peer).parent = tp;
-
-        (*peer).dispatchcb = dispatchcb;
-        (*peer).arg = arg;
-
-        imsg_init(&raw mut (*peer).ibuf, fd);
-        event_set(
-            &raw mut (*peer).event,
-            fd,
-            EV_READ,
-            Some(proc_event_cb),
-            peer.cast(), // TODO could be ub if this and function below both write
-        );
-
-        if getpeereid(fd, &raw mut (*peer).uid, &raw mut (*peer).gid) != 0 {
-            (*peer).uid = -1i32 as uid_t;
-            (*peer).gid = -1i32 as gid_t;
-        }
-
-        log_debug!("add peer {:p}: {} ({:p})", peer, fd, arg);
-        tailq_insert_tail(&raw mut (*tp).peers, peer);
-
-        proc_update_event(peer);
-        peer
-    }
-}
-
-pub unsafe fn proc_remove_peer(peer: *mut tmuxpeer) {
-    unsafe {
-        tailq_remove(&raw mut (*(*peer).parent).peers, peer);
-        log_debug!("remove peer {:p}", peer);
-
-        event_del(&raw mut (*peer).event);
-        imsg_clear(&raw mut (*peer).ibuf);
-
-        close((*peer).ibuf.fd);
-        free_(peer);
-    }
-}
-
-pub unsafe fn proc_kill_peer(peer: *mut tmuxpeer) {
-    unsafe {
-        (*peer).flags |= PEER_BAD;
-    }
-}
-
-pub unsafe fn proc_flush_peer(peer: *mut tmuxpeer) {
-    unsafe {
-        imsg_flush(&raw mut (*peer).ibuf);
-    }
-}
-
-pub unsafe fn proc_toggle_log(tp: *mut tmuxproc) {
-    unsafe {
-        log_toggle(CStr::from_ptr((*tp).name.cast()));
-    }
-}
-
-/// On success, the PID of the child process is returned in the parent, and 0 is returned in the child.
-pub unsafe fn proc_fork_and_daemon(fd: *mut i32) -> pid_t {
-    unsafe {
-        let mut pair: [c_int; 2] = [0; 2];
-
-        if socketpair(
-            AF_UNIX,
-            libc::SOCK_STREAM,
-            PF_UNSPEC,
-            &raw mut pair as *mut i32,
-        ) != 0
-        {
-            fatal("socketpair failed");
-        }
-
-        match libc::fork() {
-            -1 => fatal("fork failed"),
-            0 => {
-                close(pair[0]);
-                *fd = pair[1];
-                if crate::compat::daemon(1, 0) != 0 {
-                    fatal("daemon failed");
-                }
-                0
+    fd: Option<OwnedFd>,
+    data: &[u8],
+) -> Result<(), Errno> {
+    let queued = with_state(|st| {
+        st.peers.with_mut(id, |peer| {
+            if peer.flags & PEER_BAD != 0 {
+                return Err(Errno(EPIPE));
             }
-            pid => {
-                close(pair[1]);
-                *fd = pair[0];
-                pid
-            }
+            peer.ibuf
+                .compose(type_ as u32, PROTOCOL_VERSION as u32, -1, fd, data)
+        })
+    });
+    queued.unwrap_or(Err(Errno(ENOENT)))?;
+    proc_update_event(id);
+    Ok(())
+}
+
+/// Start a process of this name: open its log, set its title and log what it runs on. The base of
+/// libevent is made before this.
+pub fn proc_start(name: &CStr) -> &'static tmuxproc {
+    log_open(name);
+    // The path of the socket is a C string, or null before the start sets it.
+    let socket_path = socket_path_bytes();
+    let socket_c = socket_path
+        .as_deref()
+        .and_then(|path| CString::new(path).ok());
+    sys::setproctitle(name, socket_c.as_deref());
+
+    // C zeroes the fields when the call fails.
+    let u = sys::uname().unwrap_or_default();
+
+    log_debug!(
+        "{} started ({}): version {}, socket {}, protocol {}",
+        _b(name.to_bytes()),
+        std::process::id(),
+        getversion(),
+        _b(socket_path.as_deref().unwrap_or(b"(null)")),
+        PROTOCOL_VERSION,
+    );
+    log_debug!(
+        "on {} {} {}",
+        _b(&u.sysname),
+        _b(&u.release),
+        _b(&u.version),
+    );
+    log_debug!(
+        "using libevent {} {}",
+        _b(&sys::event_version()),
+        _b(&sys::event_method())
+    );
+    #[cfg(feature = "utf8proc")]
+    {
+        log_debug!("using utf8proc {}", _b(&sys::utf8proc_version()));
+    }
+
+    let index = SIGNAL_CBS.with_borrow_mut(|cbs| {
+        cbs.push(None);
+        cbs.len() - 1
+    });
+    // Nothing frees the process, as in C.
+    Box::leak(Box::new(tmuxproc {
+        name: name.to_owned(),
+        exit: Cell::new(false),
+        index,
+        signals: RefCell::new(Vec::new()),
+    }))
+}
+
+/// Run the event loop of the process until `proc_exit`, or until `loopcb` gives a result that is
+/// not 0. `loopcb` runs after each pass of the loop.
+pub fn proc_loop(tp: &tmuxproc, loopcb: Option<fn() -> i32>) {
+    log_debug!("{} loop enter", tp.name.to_string_lossy());
+    loop {
+        sys::event_loop_once();
+
+        if tp.exit.get() {
+            break;
+        }
+
+        if let Some(loopcb) = loopcb
+            && loopcb() != 0
+        {
+            break;
+        }
+    }
+    log_debug!("{} loop exit", tp.name.to_string_lossy());
+}
+
+/// Write the queues of the peers and end the loop of the process.
+pub fn proc_exit(tp: &tmuxproc) {
+    // The peers in ID order: the order they were added, as the C list of peers.
+    let mut after = None;
+    while let Some(id) = with_state(|st| st.peers.next_live(after)) {
+        let _ = with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.flush()));
+        after = Some(id);
+    }
+    tp.exit.set(true);
+}
+
+/// Ignore the signals that the process does not use and catch the others with `signalcb`.
+pub fn proc_set_signals(tp: &tmuxproc, signalcb: Option<SignalCb>) {
+    SIGNAL_CBS.with_borrow_mut(|cbs| {
+        if let Some(slot) = cbs.get_mut(tp.index) {
+            *slot = signalcb;
+        }
+    });
+
+    // C ignores the results of sigaction here and in proc_clear_signals.
+    for sig in [SIGPIPE, SIGTSTP, SIGTTIN, SIGTTOU, SIGQUIT] {
+        let _ = sigaction(sig, SignalAction::Ignore);
+    }
+
+    // Each event is made and added before the next one, as C does. The events of an earlier call
+    // are deleted and freed when they are replaced.
+    let mut signals = Vec::with_capacity(PROC_SIGNALS.len());
+    for sig in PROC_SIGNALS {
+        let ev = Event::new_signal(
+            sig,
+            proc_signal_cb,
+            std::ptr::without_provenance_mut(tp.index),
+        );
+        ev.add(None);
+        signals.push(ev);
+    }
+    drop(tp.signals.replace(signals));
+}
+
+/// Delete the signal events of the process and reset the signals that it ignores (and the ones that
+/// it catches, with `defaults`), for a child that runs other code.
+pub fn proc_clear_signals(tp: &tmuxproc, defaults: i32) {
+    let _ = sigaction(SIGPIPE, SignalAction::Default);
+    let _ = sigaction(SIGTSTP, SignalAction::Default);
+
+    for ev in tp.signals.borrow().iter() {
+        ev.del();
+    }
+
+    if defaults != 0 {
+        for sig in [
+            SIGINT, SIGQUIT, SIGHUP, SIGCHLD, SIGCONT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
+        ] {
+            let _ = sigaction(sig, SignalAction::Default);
         }
     }
 }
 
-pub unsafe fn proc_get_peer_uid(peer: *const tmuxpeer) -> uid_t {
-    unsafe { (*peer).uid }
+/// Add a peer for the socket `fd`, which the peer owns from here. The peer waits for a read. Its
+/// user and group are `-1` as unsigned numbers when the system does not tell them.
+pub fn proc_add_peer(fd: OwnedFd, dispatch: PeerDispatch) -> PeerId {
+    let fd_number = fd.as_raw_fd();
+    let (uid, gid) = sys::getpeereid(fd.as_fd()).unwrap_or((-1i32 as uid_t, -1i32 as gid_t));
+    let ibuf = ImsgBuf::new(fd);
+    let id = take_next_peer_id();
+    with_state(|st| {
+        st.peers.insert(
+            id,
+            Box::new(tmuxpeer {
+                ibuf,
+                event: None,
+                uid,
+                gid,
+                flags: 0,
+                dispatch,
+            }),
+            0,
+        );
+    });
+
+    log_debug!("add peer {:p}: {} ({:?})", id_bits(id), fd_number, dispatch);
+
+    proc_update_event(id);
+    id
 }
 
-pub unsafe fn proc_get_peer_gid(peer: *const tmuxpeer) -> gid_t {
-    unsafe { (*peer).gid }
+/// Remove the peer: its event is deleted, its queue is cleared, and its socket is closed.
+pub fn proc_remove_peer(id: PeerId) {
+    let removed = with_state(|st| st.peers.remove(id));
+    log_debug!("remove peer {:p}", id_bits(id));
+
+    if let Some(mut peer) = removed {
+        let p = peer.get_mut();
+        p.event = None;
+        p.ibuf.clear();
+
+        // The peer owns its socket: dropping the peer closes it (C: close, then free).
+        drop(peer);
+    }
+}
+
+/// Make the peer bad: it gets no more messages, and it is lost when its queue is written.
+pub(crate) fn proc_kill_peer_id(id: PeerId) {
+    with_state(|st| st.peers.with_mut(id, |peer| peer.flags |= PEER_BAD));
+}
+
+/// Write the queue of the peer until it is empty or a write fails.
+pub fn proc_flush_peer(id: PeerId) {
+    let _ = with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.flush()));
+}
+
+/// Open the log if it is closed and close it if it is open.
+pub fn proc_toggle_log(tp: &tmuxproc) {
+    log_toggle(&tp.name);
+}
+
+/// The user of the peer: `-1` as an unsigned number when the system did not tell it, none when the
+/// peer is gone.
+pub(crate) fn proc_peer_uid(id: PeerId) -> Option<uid_t> {
+    with_state(|st| st.peers.with(id, |peer| peer.uid))
+}
+
+/// The group of the peer: `-1` as an unsigned number when the system did not tell it, none when
+/// the peer is gone.
+pub(crate) fn proc_peer_gid(id: PeerId) -> Option<gid_t> {
+    with_state(|st| st.peers.with(id, |peer| peer.gid))
 }

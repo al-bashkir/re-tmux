@@ -24,6 +24,8 @@
 // LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
 // OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 // SUCH DAMAGE.
+#![forbid(unsafe_code)]
+
 use core::ffi::c_int;
 
 // documentation from vis(3bsd)
@@ -67,18 +69,8 @@ bitflags::bitflags! {
     }
 }
 
-/// copies into dst a string which represents the character c. If c needs no encoding, it is copied in unaltered.
-/// The string is null terminated, and a pointer to the end of the string is returned.
-pub unsafe fn vis_(dst: *mut u8, c: c_int, flag: vis_flags, nextc: c_int) -> *mut u8 {
-    let (buf, len) = encode(c as u8, flag, nextc as u8);
-    // SAFETY: the caller gives room for the longest encoding (4 bytes) and the NUL.
-    unsafe {
-        core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, len);
-        *dst.add(len) = b'\0';
-        dst.add(len)
-    }
-}
-
+/// Append to `dst` the string that represents the character `c`. If `c` needs no encoding, it is
+/// copied unaltered.
 pub fn vis__(dst: &mut Vec<u8>, c: c_int, flag: vis_flags, nextc: c_int) {
     let (buf, len) = encode(c as u8, flag, nextc as u8);
     dst.extend_from_slice(&buf[..len]);
@@ -147,56 +139,24 @@ fn encode(c: u8, flag: vis_flags, nextc: u8) -> ([u8; 4], usize) {
     (out, n)
 }
 
-pub unsafe fn strvis(mut dst: *mut u8, mut src: *const u8, flag: vis_flags) -> i32 {
-    unsafe {
-        let start = dst;
-
-        while *src != 0 {
-            dst = vis_(dst, *src as i32, flag, *src.add(1) as i32);
-            src = src.add(1);
+/// Encode `src` (up to its first NUL) into `dst` as `vis` does, and end it with a NUL.
+/// As OpenBSD `strnvis`: it writes at most `dst.len() - 1` bytes, and it does not write a part
+/// of an encoded character. Returns the number of bytes written, without the NUL.
+pub fn strnvis(dst: &mut [u8], src: &[u8], flag: vis_flags) -> usize {
+    let Some(end) = dst.len().checked_sub(1) else {
+        return 0;
+    };
+    let mut n = 0;
+    for (i, &c) in src.iter().enumerate().take_while(|&(_, &c)| c != 0) {
+        let (buf, len) = encode(c, flag, src.get(i + 1).copied().unwrap_or(0));
+        if n + len > end {
+            break;
         }
-        *dst = 0;
-
-        dst.offset_from(start) as i32
+        dst[n..n + len].copy_from_slice(&buf[..len]);
+        n += len;
     }
-}
-
-pub unsafe fn strnvis(mut dst: *mut u8, mut src: *const u8, dlen: usize, flag: vis_flags) -> i32 {
-    unsafe {
-        let mut i = 0;
-
-        while *src != 0 && i < dlen {
-            let tmp = vis_(dst, *src as i32, flag, *src.add(1) as i32);
-            i += dst.offset_from_unsigned(dst);
-            dst = tmp;
-            src = src.add(1);
-        }
-        *dst = 0;
-
-        i as i32
-    }
-}
-
-pub unsafe fn stravis(outp: *mut *mut u8, src: *const u8, flag: vis_flags) -> i32 {
-    unsafe {
-        let buf: *mut u8 = libc::calloc(4, crate::libc::strlen(src) + 1).cast();
-        if buf.is_null() {
-            return -1;
-        }
-        let len = strvis(buf, src, flag);
-        let serrno = crate::errno!();
-        *outp = libc::realloc(buf.cast(), len as usize + 1).cast();
-        if (*outp).is_null() {
-            *outp = buf;
-            crate::errno!() = serrno;
-        }
-
-        len
-    }
-}
-
-pub unsafe fn vis(dst: *mut u8, c: c_int, flag: vis_flags, nextc: c_int) -> *mut u8 {
-    unsafe { vis_(dst, c, flag, nextc) }
+    dst[n] = 0;
+    n
 }
 
 #[cfg(test)]
@@ -230,6 +190,37 @@ mod test {
     }
 
     #[test]
+    fn strnvis_limit() {
+        let f =
+            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL;
+        let run = |dlen: usize, src: &[u8]| {
+            let mut dst = vec![0xaa; dlen + 1];
+            let n = strnvis(&mut dst[..dlen], src, f);
+            // The byte after the buffer is not written.
+            assert_eq!(dst[dlen], 0xaa);
+            let end = dst.iter().position(|&b| b == 0).unwrap();
+            assert_eq!(n, end);
+            dst.truncate(end);
+            dst
+        };
+        // It writes at most dlen - 1 bytes and a NUL.
+        assert_eq!(run(128, &[b'a'; 200]), vec![b'a'; 127]);
+        assert_eq!(run(4, b"abcdef"), b"abc");
+        assert_eq!(run(6, b"ab"), b"ab");
+        // It stops at the first NUL of the input.
+        assert_eq!(run(8, b"ab\0cd"), b"ab");
+        // It does not write a part of an encoded character: "\033" has 4 bytes.
+        assert_eq!(run(5, b"a\x1bb"), b"a");
+        assert_eq!(run(6, b"a\x1bb"), b"a\\033");
+        assert_eq!(run(7, b"a\x1bb"), b"a\\033b");
+        let long = [0x1b; 60];
+        assert_eq!(run(128, &long), b"\\033".repeat(31));
+        // No room: nothing written.
+        assert_eq!(strnvis(&mut [], b"abc", f), 0);
+        assert_eq!(run(1, b"abc"), b"");
+    }
+
+    #[test]
     fn octal_and_cstyle() {
         let f = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB;
         assert_eq!(enc(0x1b, f), "\\033");
@@ -245,47 +236,101 @@ mod test {
 
     #[test]
     fn test_vis() {
-        let mut c_dst_arr: [u8; 16] = [0; 16];
-        let mut rs_dst_arr: [u8; 16] = [0; 16];
+        let mut c_dst: Vec<u8> = Vec::new();
+        let mut rs_dst: Vec<u8> = Vec::new();
 
-        let c_dst = &raw mut c_dst_arr as *mut u8;
-        let rs_dst = &raw mut rs_dst_arr as *mut u8;
-
-        unsafe {
-            for f1 in [
-                vis_flags::VIS_OCTAL,
-                vis_flags::VIS_CSTYLE,
-                vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE,
+        for f1 in [
+            vis_flags::VIS_OCTAL,
+            vis_flags::VIS_CSTYLE,
+            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE,
+        ] {
+            for f2 in [
+                vis_flags::VIS_TAB | vis_flags::VIS_NL,
+                vis_flags::VIS_TAB,
+                vis_flags::VIS_NL,
+                vis_flags::VIS_DQ,
+                vis_flags::VIS_NOSLASH,
             ] {
-                for f2 in [
-                    vis_flags::VIS_TAB | vis_flags::VIS_NL,
-                    vis_flags::VIS_TAB,
-                    vis_flags::VIS_NL,
-                    vis_flags::VIS_DQ,
-                    vis_flags::VIS_NOSLASH,
-                ] {
-                    for ch in 0..=u8::MAX {
-                        for nextc in [b'\0' as i32, b'0' as i32] {
-                            let flag = f1 | f2;
-                            let rs_out = vis_(rs_dst, ch as i32, flag, nextc);
-                            let c_out = vis(c_dst, ch as i32, flag, nextc);
+                for ch in 0..=u8::MAX {
+                    for nextc in [b'\0' as i32, b'0' as i32] {
+                        let flag = f1 | f2;
+                        vis__(&mut rs_dst, ch as i32, flag, nextc);
+                        vis__(&mut c_dst, ch as i32, flag, nextc);
 
-                            assert_eq!(
-                                c_dst_arr,
-                                rs_dst_arr,
-                                "mismatch when encoding vis(_, _, _, {ch}) => {} != {}",
-                                crate::_s(c_dst),
-                                crate::_s(rs_dst)
-                            );
+                        assert_eq!(
+                            c_dst,
+                            rs_dst,
+                            "mismatch when encoding vis(_, _, _, {ch}) => {} != {}",
+                            String::from_utf8_lossy(&c_dst),
+                            String::from_utf8_lossy(&rs_dst)
+                        );
 
-                            assert_eq!(rs_out.offset_from(rs_dst), c_out.offset_from(c_dst));
+                        assert_eq!(rs_dst.len(), c_dst.len());
 
-                            c_dst_arr.fill(0);
-                            rs_dst_arr.fill(0);
-                        }
+                        c_dst.clear();
+                        rs_dst.clear();
                     }
                 }
             }
         }
+    }
+
+    /// Random text, flags and buffer sizes: `strnvis` never panics, writes at most `dst.len() - 1`
+    /// bytes and a NUL, and its bytes are the encoding of the text up to its first NUL byte.
+    fn encode_random_inputs(rounds: usize) {
+        const FLAGS: [vis_flags; 7] = [
+            vis_flags::VIS_OCTAL,
+            vis_flags::VIS_CSTYLE,
+            vis_flags::VIS_TAB,
+            vis_flags::VIS_SAFE,
+            vis_flags::VIS_NL,
+            vis_flags::VIS_NOSLASH,
+            vis_flags::VIS_DQ,
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..rounds {
+            let mut flag = vis_flags::empty();
+            for f in FLAGS {
+                if next() % 2 == 0 {
+                    flag |= f;
+                }
+            }
+            let src: Vec<u8> = (0..next() % 40).map(|_| (next() % 256) as u8).collect();
+            let mut dst = vec![0xaa; next() % 60];
+            let n = strnvis(&mut dst, &src, flag);
+            if dst.is_empty() {
+                assert_eq!(n, 0);
+                continue;
+            }
+            assert!(n < dst.len());
+            assert_eq!(dst[n], 0);
+            let mut want = Vec::new();
+            for (i, &c) in src.iter().enumerate().take_while(|&(_, &c)| c != 0) {
+                vis__(
+                    &mut want,
+                    c as i32,
+                    flag,
+                    src.get(i + 1).copied().unwrap_or(0) as i32,
+                );
+            }
+            assert!(want.starts_with(&dst[..n]));
+        }
+    }
+
+    #[test]
+    fn encoding_random_input_does_not_panic() {
+        encode_random_inputs(20_000);
+    }
+
+    #[test]
+    #[ignore = "long: 2000000 random inputs"]
+    fn encoding_a_lot_of_random_input_does_not_panic() {
+        encode_random_inputs(2_000_000);
     }
 }

@@ -2,8 +2,11 @@
 //
 // Which agent runs in a pane: the names of the known agents, the unwrap of runtimes and shells,
 // and the walk of the foreground job of the pane.
+#![forbid(unsafe_code)]
+
 #[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
+use std::os::fd::BorrowedFd;
 #[cfg(target_os = "linux")]
 use std::{fs::File, io::Read};
 
@@ -147,11 +150,20 @@ fn label(name: &[u8], extra: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// True for the programs that run another program given on their command line: JavaScript and
-/// Python runtimes and shells. `name` is normalized.
+/// Python runtimes, the package runners npx and bunx, and shells. `name` is normalized.
 fn is_runtime(name: &[u8]) -> bool {
     matches!(
         name,
-        b"node" | b"bun" | b"python" | b"sh" | b"bash" | b"dash" | b"zsh" | b"fish"
+        b"node"
+            | b"bun"
+            | b"npx"
+            | b"bunx"
+            | b"python"
+            | b"sh"
+            | b"bash"
+            | b"dash"
+            | b"zsh"
+            | b"fish"
     ) || name
         .strip_prefix(b"python")
         .is_some_and(|rest| rest.iter().all(u8::is_ascii_digit))
@@ -172,8 +184,9 @@ fn first_word(arg: &[u8]) -> Option<&[u8]> {
 }
 
 /// The program that a runtime runs, from the words of its command line: the script of node, bun
-/// and python, the command of `sh -c`. None if the first word is not a runtime, or if the program
-/// is code on the command line (`node -e`, `python -c`, `python -m`).
+/// and python, the package of npx and bunx, the command of `sh -c` and `npx -c`. None if the first
+/// word is not a runtime, or if the program is code on the command line (`node -e`, `python -c`,
+/// `python -m`).
 fn wrapped_program<'a>(argv: &[&'a [u8]]) -> Option<&'a [u8]> {
     let runtime = normalize(argv.first()?);
     if !is_runtime(&runtime) {
@@ -216,8 +229,8 @@ fn wrapped_program<'a>(argv: &[&'a [u8]]) -> Option<&'a [u8]> {
 }
 
 /// The agent name in a command line (the words are separated by NUL), if there is one: the first
-/// word, the program that it runs if it is a runtime, or the second word (for "npx claude"). The
-/// words of `extra` (the option @agents-names) are agent names too.
+/// word, or the program that it runs if it is a runtime. An argument of another program is not an
+/// agent (`ssh hermes`). The words of `extra` (the option @agents-names) are agent names too.
 pub fn agent_name(cmdline: &[u8], extra: &[u8]) -> Option<Vec<u8>> {
     let words: Vec<&[u8]> = cmdline
         .split(|&b| b == 0)
@@ -225,7 +238,6 @@ pub fn agent_name(cmdline: &[u8], extra: &[u8]) -> Option<Vec<u8>> {
         .collect();
     label(&normalize(words.first()?), extra)
         .or_else(|| wrapped_program(&words).and_then(|word| label(&normalize(word), extra)))
-        .or_else(|| label(&normalize(words.get(1)?), extra))
 }
 
 /// The entries of `ignore` (@agents-ignore, `,` between the entries): the agent name of each
@@ -420,56 +432,31 @@ fn procargs2_argv(buf: &[u8]) -> Option<Vec<u8>> {
 #[cfg(target_os = "macos")]
 fn procargs(pid: libc::pid_t) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut size = 0;
-    // SAFETY: mib has the 3 integers that the call reads; with a null buffer the call only gives
-    // the size.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || size == 0 || size > PROCARGS_MAX {
+    let size = crate::sys::sysctl_size(&mut mib).ok()?;
+    if size == 0 || size > PROCARGS_MAX {
         return None;
     }
     let mut buf = vec![0u8; size];
-    // SAFETY: buf has `size` bytes, and the call writes at most that many and sets `size` to the
-    // number it wrote.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
+    let size = crate::sys::sysctl_read(&mut mib, &mut buf).ok()?;
     buf.truncate(size);
     procargs2_argv(&buf)
 }
 
 /// The process group of the foreground job of the terminal `fd`.
-pub fn foreground_pgrp(fd: i32) -> Option<i32> {
-    if fd == -1 {
-        return None;
-    }
-    // SAFETY: tcgetpgrp only reads the state of the descriptor, and a bad descriptor is an error.
-    let pgrp = unsafe { libc::tcgetpgrp(fd) };
+pub fn foreground_pgrp(fd: BorrowedFd<'_>) -> Option<i32> {
+    let pgrp = crate::sys::tcgetpgrp(fd).ok()?;
     (pgrp > 0).then_some(pgrp)
 }
 
 /// The agent of the foreground job of the terminal `fd`, whose shell is `shell`. `extra` is the
 /// option @agents-names, `ignore` the option @agents-ignore.
 #[cfg(target_os = "linux")]
-pub fn foreground_agent(fd: i32, shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
+pub fn foreground_agent(
+    fd: BorrowedFd<'_>,
+    shell: i32,
+    extra: &[u8],
+    ignore: &[u8],
+) -> Option<Found> {
     let pgrp = foreground_pgrp(fd)?;
     job_agent_name(
         pgrp,
@@ -490,7 +477,7 @@ pub fn foreground_agent(fd: i32, shell: i32, extra: &[u8], ignore: &[u8]) -> Opt
 /// The command line of the leader of the foreground job of the terminal `fd`: the words are
 /// separated by NUL.
 #[cfg(target_os = "linux")]
-pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
+pub fn foreground_cmdline(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
     read_proc(foreground_pgrp(fd)?, "cmdline")
 }
 
@@ -498,18 +485,15 @@ pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
 /// then the other processes of the group (at most `JOB_MAX`). The first agent found decides, as on
 /// Linux.
 #[cfg(target_os = "macos")]
-pub fn foreground_agent(fd: i32, _shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
+pub fn foreground_agent(
+    fd: BorrowedFd<'_>,
+    _shell: i32,
+    extra: &[u8],
+    ignore: &[u8],
+) -> Option<Found> {
     let pgrp = foreground_pgrp(fd)?;
     let mut pids = [0 as libc::pid_t; JOB_MAX];
-    // SAFETY: pids has the number of bytes that is given; the call writes at most that many.
-    let bytes = unsafe {
-        libc::proc_listpids(
-            PROC_PGRP_ONLY,
-            pgrp as u32,
-            pids.as_mut_ptr().cast(),
-            size_of_val(&pids) as i32,
-        )
-    };
+    let bytes = crate::sys::proc_listpids(PROC_PGRP_ONLY, pgrp as u32, &mut pids);
     // The call gives the number of bytes it wrote.
     let n = (bytes.max(0) as usize / size_of::<libc::pid_t>()).min(JOB_MAX);
     std::iter::once(pgrp)
@@ -524,20 +508,25 @@ pub fn foreground_agent(fd: i32, _shell: i32, extra: &[u8], ignore: &[u8]) -> Op
 
 /// The command line of the leader of the foreground job of the terminal `fd` on macOS.
 #[cfg(target_os = "macos")]
-pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
+pub fn foreground_cmdline(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
     procargs(foreground_pgrp(fd)?)
 }
 
 /// Other systems have no guessed agents.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn foreground_agent(fd: i32, shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
+pub fn foreground_agent(
+    fd: BorrowedFd<'_>,
+    shell: i32,
+    extra: &[u8],
+    ignore: &[u8],
+) -> Option<Found> {
     let _ = (fd, shell, extra, ignore);
     None
 }
 
 /// Other systems have no guessed agents.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
+pub fn foreground_cmdline(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
     let _ = fd;
     None
 }
@@ -582,6 +571,23 @@ mod tests {
     #[test]
     fn a_shell_that_runs_a_command_shows_the_command() {
         assert_eq!(name(b"sh\0-c\0claude\0"), some("claude"));
+    }
+
+    #[test]
+    fn an_argument_of_another_program_is_not_an_agent() {
+        assert_eq!(name(b"ssh\0hermes\0"), None);
+        assert_eq!(name(b"/usr/bin/ping\0pi\0"), None);
+        assert_eq!(name(b"man\0claude\0"), None);
+    }
+
+    #[test]
+    fn package_runners_show_the_program_they_run() {
+        assert_eq!(name(b"npx\0claude\0"), some("claude"));
+        assert_eq!(
+            name(b"npx\0-y\0@anthropic-ai/claude-code\0"),
+            some("claude-code")
+        );
+        assert_eq!(name(b"bunx\0codex\0"), some("codex"));
     }
 
     #[test]

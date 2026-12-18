@@ -30,6 +30,7 @@
 //! - `KEYC_TYPE_FUNCTION`: the key is a variant of `keyc`.
 //! - The mouse types: bits 0..=7 are the location (`key_code_mouse_location`)
 //!   and bits 8..=15 are the button.
+#![forbid(unsafe_code)]
 
 use crate::*;
 

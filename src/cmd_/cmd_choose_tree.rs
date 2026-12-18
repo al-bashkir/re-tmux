@@ -12,6 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_CHOOSE_TREE_ENTRY: cmd_entry = cmd_entry {
@@ -30,7 +32,7 @@ pub static CMD_CHOOSE_TREE_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::empty(),
-    exec: cmd_choose_tree_exec,
+    exec: CmdExec::Safe(cmd_choose_tree_exec),
 };
 
 pub static CMD_CHOOSE_CLIENT_ENTRY: cmd_entry = cmd_entry {
@@ -44,7 +46,7 @@ pub static CMD_CHOOSE_CLIENT_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::empty(),
-    exec: cmd_choose_tree_exec,
+    exec: CmdExec::Safe(cmd_choose_tree_exec),
 };
 
 pub static CMD_CHOOSE_BUFFER_ENTRY: cmd_entry = cmd_entry {
@@ -58,7 +60,7 @@ pub static CMD_CHOOSE_BUFFER_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::empty(),
-    exec: cmd_choose_tree_exec,
+    exec: CmdExec::Safe(cmd_choose_tree_exec),
 };
 
 pub static CMD_CUSTOMIZE_MODE_ENTRY: cmd_entry = cmd_entry {
@@ -72,7 +74,7 @@ pub static CMD_CUSTOMIZE_MODE_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::empty(),
-    exec: cmd_choose_tree_exec,
+    exec: CmdExec::Safe(cmd_choose_tree_exec),
 };
 
 pub static CMD_SWITCH_MODE_ENTRY: cmd_entry = cmd_entry {
@@ -86,7 +88,7 @@ pub static CMD_SWITCH_MODE_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::empty(),
-    exec: cmd_choose_tree_exec,
+    exec: CmdExec::Safe(cmd_choose_tree_exec),
 };
 
 pub static CMD_DISPLAY_PANES_ENTRY: cmd_entry = cmd_entry {
@@ -104,48 +106,46 @@ pub static CMD_DISPLAY_PANES_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_choose_tree_exec,
+    exec: CmdExec::Safe(cmd_choose_tree_exec),
 };
 
-fn cmd_choose_tree_args_parse(
-    _args: *mut args,
-    _idx: u32,
-    _cause: *mut *mut u8,
-) -> args_parse_type {
+fn cmd_choose_tree_args_parse(_args: &args, _idx: u32) -> args_parse_type {
     args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING
 }
 
-unsafe fn cmd_choose_tree_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let wp = (*target).wp;
+fn cmd_choose_tree_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let Some(wp) = target.wp else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
 
-        if sort_criteria_from_args_checked(args, item).is_none() {
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let mode = if std::ptr::eq(cmd_get_entry(self_), &CMD_CHOOSE_BUFFER_ENTRY) {
-            if paste_is_empty() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            &raw const WINDOW_BUFFER_MODE
-        } else if std::ptr::eq(cmd_get_entry(self_), &CMD_CHOOSE_CLIENT_ENTRY) {
-            if server_client_how_many() == 0 {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            &raw const WINDOW_CLIENT_MODE
-        } else if std::ptr::eq(cmd_get_entry(self_), &CMD_CUSTOMIZE_MODE_ENTRY) {
-            &raw const WINDOW_CUSTOMIZE_MODE
-        } else if std::ptr::eq(cmd_get_entry(self_), &CMD_SWITCH_MODE_ENTRY) {
-            &raw const WINDOW_SWITCH_MODE
-        } else if std::ptr::eq(cmd_get_entry(self_), &CMD_DISPLAY_PANES_ENTRY) {
-            &raw const WINDOW_PANES_MODE
-        } else {
-            &raw const WINDOW_TREE_MODE
-        };
-
-        window_pane_set_mode(wp, null_mut(), mode, item, target, args);
-        cmd_retval::CMD_RETURN_NORMAL
+    if sort_criteria_of_args_checked(args, item).is_none() {
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+
+    let entry = self_.entry;
+    let mode = if std::ptr::eq(entry, &raw const CMD_CHOOSE_BUFFER_ENTRY) {
+        if paste_is_empty() {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        &WINDOW_BUFFER_MODE
+    } else if std::ptr::eq(entry, &raw const CMD_CHOOSE_CLIENT_ENTRY) {
+        if window_client_how_many() == 0 {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        &WINDOW_CLIENT_MODE
+    } else if std::ptr::eq(entry, &raw const CMD_CUSTOMIZE_MODE_ENTRY) {
+        &WINDOW_CUSTOMIZE_MODE
+    } else if std::ptr::eq(entry, &raw const CMD_SWITCH_MODE_ENTRY) {
+        &WINDOW_SWITCH_MODE
+    } else if std::ptr::eq(entry, &raw const CMD_DISPLAY_PANES_ENTRY) {
+        &WINDOW_PANES_MODE
+    } else {
+        &WINDOW_TREE_MODE
+    };
+
+    // The mode copies the state and reads the arguments in its `init` (it keeps neither).
+    window_pane_set_mode_id(wp, None, mode, Some(item), Some(&target), Some(args));
+    cmd_retval::CMD_RETURN_NORMAL
 }

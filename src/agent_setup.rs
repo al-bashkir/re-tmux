@@ -5,6 +5,8 @@
 //! need `jq` anyway); a changed file keeps its old content in `FILE.retmux-backup` and is written
 //! in place, so a symlink or a hard link stays one.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::{CStr, OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
@@ -193,7 +195,8 @@ fn jq(input: &[u8], add: &str, filter: &str) -> Result<Vec<u8>, Fail> {
         .ok_or_else(|| Fail::Msg("jq: no stdin".into()))?;
     let data = input.to_vec();
     // A thread writes, so a large file cannot block on a full pipe while jq writes.
-    let writer = std::thread::spawn(move || stdin.write_all(&data));
+    let writer = crate::sys::spawn_thread(None, move || stdin.write_all(&data))
+        .expect("failed to spawn thread");
     let out = child
         .wait_with_output()
         .map_err(|e| Fail::Msg(format!("jq: {e}")))?;

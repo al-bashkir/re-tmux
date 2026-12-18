@@ -1,16 +1,4 @@
-pub unsafe fn strtonum<T>(
-    nptr: *const u8,
-    minval: T,
-    maxval: T,
-) -> Result<T, &'static core::ffi::CStr>
-where
-    T: Into<i64>,
-    i64: TryInto<T>,
-{
-    let buf = unsafe { std::slice::from_raw_parts(nptr, crate::libc::strlen(nptr)) };
-    let s = std::str::from_utf8(buf).map_err(|_| c"invalid")?;
-    strtonum_(s, minval, maxval)
-}
+#![forbid(unsafe_code)]
 
 pub fn strtonum_<T>(s: &str, minval: T, maxval: T) -> Result<T, &'static core::ffi::CStr>
 where

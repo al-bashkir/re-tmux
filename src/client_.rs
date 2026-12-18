@@ -11,28 +11,29 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::io::Write;
+//! The client process: it connects to the server (and starts it when it has to), tells the server
+//! who it is, sends the command, and handles the messages of the server until the server is done.
+//! The state of the process is in one struct (`ClientProcess`). The shell that the client runs gets
+//! `SHELL` in the environment of the exec, and the environment of the client does not change.
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::io::{IsTerminal, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 
 use crate::compat::{
-    WAIT_ANY, closefrom,
-    imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE, imsg},
+    WAIT_ANY,
+    imsg::{IMSG_HEADER_SIZE, Imsg, MAX_IMSGSIZE},
 };
 use crate::libc::{
-    AF_UNIX, CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENAMETOOLONG, ENOENT, HUPCL, ICRNL,
-    IXANY, LOCK_EX, LOCK_NB, O_CREAT, O_WRONLY, ONLCR, OPOST, SA_RESTART, SIG_DFL, SIG_IGN,
-    SIGCHLD, SIGCONT, SIGHUP, SIGTERM, SIGTSTP, SIGWINCH, SOCK_STREAM, STDERR_FILENO, STDIN_FILENO,
-    STDOUT_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG, cfgetispeed, cfgetospeed, cfmakeraw,
-    cfsetispeed, cfsetospeed, close, connect, dup, execl, flock, getppid, isatty, kill, memcpy,
-    memset, open, sigaction, sigemptyset, sockaddr, sockaddr_un, socket, strerror, strlen,
-    strsignal, system, tcgetattr, tcsetattr, unlink, waitpid,
+    CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENOENT, HUPCL, ICRNL, IXANY, LOCK_EX, LOCK_NB,
+    O_CREAT, O_WRONLY, ONLCR, OPOST, SIGCHLD, SIGCONT, SIGHUP, SIGTERM, SIGTSTP, SIGWINCH,
+    STDERR_FILENO, STDIN_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG,
 };
-use crate::options_::options_free;
+use crate::server_state::PeerId;
+use crate::sys::{self, Errno, SignalAction, UnixAddr, sigaction};
 use crate::*;
-
-pub static mut CLIENT_PROC: *mut tmuxproc = null_mut();
-pub static mut CLIENT_PEER: *mut tmuxpeer = null_mut();
-pub static mut CLIENT_FLAGS: client_flag = client_flag::empty();
-pub static mut CLIENT_SUSPENDED: i32 = 0;
 
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -48,864 +49,1025 @@ pub enum client_exitreason {
     CLIENT_EXIT_MESSAGE_PROVIDED,
 }
 
-pub static mut CLIENT_EXITREASON: client_exitreason = client_exitreason::CLIENT_EXIT_NONE;
-pub static mut CLIENT_EXITFLAG: i32 = 0;
-pub static mut CLIENT_EXITVAL: i32 = 0;
-static mut CLIENT_EXITTYPE: msgtype = msgtype::MSG_ZERO; // TODO
-static mut CLIENT_EXITSESSION: *mut u8 = null_mut();
-static mut CLIENT_EXITMESSAGE: *mut u8 = null_mut();
-static mut CLIENT_EXECSHELL: *mut u8 = null_mut();
-static mut CLIENT_EXECCMD: *mut u8 = null_mut();
-static mut CLIENT_ATTACHED: i32 = 0;
-static mut CLIENT_FILES: client_files = rb_initializer();
+/// The state of the client process: the process and its peer (the server), the flags, and what
+/// the server told the client about how to exit.
+struct ClientProcess {
+    /// The process of the client: `proc_start` makes it and never frees it.
+    proc_: Option<&'static tmuxproc>,
+    /// The peer of the server, in the table of peers.
+    peer: Option<PeerId>,
+    flags: client_flag,
+    /// The client was stopped by a message of the server (`MSG_SUSPEND`) and has not continued.
+    suspended: bool,
+    /// The server sent `MSG_READY`: the client shows a session.
+    attached: bool,
+    exit_reason: client_exitreason,
+    exit_flag: bool,
+    exit_val: i32,
+    exit_type: msgtype,
+    /// The name of the session that the client detached from.
+    exit_session: Option<Vec<u8>>,
+    /// The message of the server about the exit, without the NUL byte.
+    exit_message: Option<Vec<u8>>,
+    /// The shell and the command of `MSG_EXEC`, without the NUL byte.
+    exec_shell: Option<Vec<u8>>,
+    exec_cmd: Option<Vec<u8>>,
+}
 
-pub unsafe fn client_get_lock(lockfile: *mut u8) -> i32 {
-    unsafe {
-        log_debug!("lock file is {}", _s(lockfile));
-
-        let lockfd = open(lockfile, O_WRONLY | O_CREAT, 0o600);
-        if lockfd == -1 {
-            log_debug!("open failed: {}", strerror(errno!()));
-            return -1;
+impl ClientProcess {
+    const fn new() -> ClientProcess {
+        ClientProcess {
+            proc_: None,
+            peer: None,
+            flags: client_flag::empty(),
+            suspended: false,
+            attached: false,
+            exit_reason: client_exitreason::CLIENT_EXIT_NONE,
+            exit_flag: false,
+            exit_val: 0,
+            exit_type: msgtype::MSG_ZERO,
+            exit_session: None,
+            exit_message: None,
+            exec_shell: None,
+            exec_cmd: None,
         }
-
-        if flock(lockfd, LOCK_EX | LOCK_NB) == -1 {
-            log_debug!("flock failed: {}", strerror(errno!()));
-            if errno!() != EAGAIN {
-                return lockfd;
-            }
-            while flock(lockfd, LOCK_EX) == -1 && errno!() == EINTR {}
-            close(lockfd);
-            return -2;
-        }
-        log_debug!("flock succeeded");
-
-        lockfd
     }
 }
 
-pub unsafe fn client_connect(base: *mut event_base, path: *const u8, flags: client_flag) -> i32 {
-    unsafe {
-        let mut sa: sockaddr_un = zeroed();
-        let mut fd;
-        let mut lockfd = -1;
-        let mut locked: i32 = 0;
-        let mut lockfile: *mut u8 = null_mut();
+thread_local! {
+    static CLIENT: RefCell<ClientProcess> = const { RefCell::new(ClientProcess::new()) };
+}
 
-        sa.sun_family = AF_UNIX as libc::sa_family_t;
-        let size = strlcpy(&raw mut sa.sun_path as _, path, size_of_val(&sa.sun_path));
-        if size >= size_of_val(&sa.sun_path) {
-            errno!() = ENAMETOOLONG;
-            return -1;
-        }
-        log_debug!("socket is {}", _s(path));
+/// Run `f` on the state of the client process. `f` calls nothing else of the client, of `proc` or
+/// of the event loop: they can run code that needs the state.
+fn with_client<R>(f: impl FnOnce(&mut ClientProcess) -> R) -> R {
+    CLIENT.with_borrow_mut(f)
+}
 
-        'failed: {
-            'retry: loop {
-                fd = socket(AF_UNIX, SOCK_STREAM, 0);
-                if fd == -1 {
-                    return -1;
-                }
+/// The process of the client. `client_main` makes it before any code that asks for it runs (C reads
+/// a null pointer before that and crashes).
+fn client_proc() -> &'static tmuxproc {
+    with_client(|c| c.proc_).unwrap_or_else(|| fatalx("the client has no process"))
+}
 
-                log_debug!("trying connect");
-                if connect(
-                    fd,
-                    &raw const sa as *const sockaddr,
-                    size_of::<sockaddr_un>() as u32,
-                ) == -1
-                {
-                    log_debug!("connect failed: {}", strerror(errno!()));
-                    if errno!() != ECONNREFUSED && errno!() != ENOENT {
-                        break 'failed;
-                    }
-                    if flags.intersects(client_flag::NOSTARTSERVER) {
-                        break 'failed;
-                    }
-                    if !flags.intersects(client_flag::STARTSERVER) {
-                        break 'failed;
-                    }
-                    close(fd);
+/// Queue a message for the server. An error is an `Errno`: the peer is bad, or it is gone.
+fn client_send(type_: msgtype, data: &[u8]) -> Result<(), Errno> {
+    client_send_with(type_, None, data)
+}
 
-                    if locked == 0 {
-                        lockfile = format_nul!("{}.lock", _s(path));
-                        lockfd = client_get_lock(lockfile);
-                        if lockfd < 0 {
-                            log_debug!("didn't get lock ({})", lockfd);
+/// Queue a message with no data and one descriptor for the server: the queue closes the
+/// descriptor after it was sent.
+fn client_send_fd(type_: msgtype, fd: OwnedFd) -> Result<(), Errno> {
+    client_send_with(type_, Some(fd), &[])
+}
 
-                            free_(lockfile);
-                            lockfile = null_mut();
-
-                            if lockfd == -2 {
-                                continue 'retry;
-                            }
-                        }
-                        log_debug!("got lock ({})", lockfd);
-
-                        locked = 1;
-                        continue 'retry;
-                    }
-
-                    if lockfd >= 0 && unlink(path) != 0 && errno!() != ENOENT {
-                        free_(lockfile);
-                        close(lockfd);
-                        return -1;
-                    }
-                    fd = server_start(CLIENT_PROC, flags, base, lockfd, lockfile);
-                }
-
-                break 'retry;
-            }
-
-            if locked != 0 && lockfd >= 0 {
-                free_(lockfile);
-                close(lockfd);
-            }
-            setblocking(fd, 0);
-            return fd;
-        }
-
-        // failed:
-        if locked != 0 {
-            free_(lockfile as _);
-            close(lockfd);
-        }
-        close(fd);
-        -1
+fn client_send_with(type_: msgtype, fd: Option<OwnedFd>, data: &[u8]) -> Result<(), Errno> {
+    match with_client(|c| c.peer) {
+        Some(peer) => proc_send_id(peer, type_, fd, data),
+        None => Err(Errno(ENOENT)),
     }
 }
 
-pub unsafe fn client_exit_message() -> Cow<'static, str> {
-    match unsafe { CLIENT_EXITREASON } {
-        client_exitreason::CLIENT_EXIT_DETACHED => {
-            unsafe {
-                if !CLIENT_EXITSESSION.is_null() {
-                    return format!("detached (from session {})", _s(CLIENT_EXITSESSION),).into();
+/// End the loop of the client process, after the queues of its peers are written.
+fn client_proc_exit() {
+    proc_exit(client_proc());
+}
+
+fn client_flags() -> client_flag {
+    with_client(|c| c.flags)
+}
+
+/// What `client_get_lock` found.
+enum ClientLock {
+    /// The lock file is open. It is locked, or the lock failed with an error other than "busy".
+    Held(OwnedFd),
+    /// Another process held the lock and has let it go: the client connects again.
+    Waited,
+    /// The lock file could not be opened.
+    Failed,
+}
+
+impl ClientLock {
+    /// The number of the result in C: the descriptor, or -1 or -2.
+    fn code(&self) -> i32 {
+        match self {
+            ClientLock::Held(fd) => fd.as_raw_fd(),
+            ClientLock::Waited => -2,
+            ClientLock::Failed => -1,
+        }
+    }
+}
+
+/// Take the lock of the file that guards the start of the server. A lock that another process
+/// holds is waited for, and then let go.
+fn client_get_lock(lockfile: &CStr) -> ClientLock {
+    log_debug!("lock file is {}", _b(lockfile.to_bytes()));
+
+    let lockfd = match sys::open(lockfile, O_WRONLY | O_CREAT, 0o600) {
+        Ok(fd) => fd,
+        Err(e) => {
+            log_debug!("open failed: {}", e);
+            return ClientLock::Failed;
+        }
+    };
+
+    if let Err(e) = sys::flock(lockfd.as_fd(), LOCK_EX | LOCK_NB) {
+        log_debug!("flock failed: {}", e);
+        if e.0 != EAGAIN {
+            return ClientLock::Held(lockfd);
+        }
+        while sys::flock(lockfd.as_fd(), LOCK_EX) == Err(Errno(EINTR)) {}
+        return ClientLock::Waited;
+    }
+    log_debug!("flock succeeded");
+
+    ClientLock::Held(lockfd)
+}
+
+/// Connect to the server at `path` (bytes up to the first NUL), and start the server when the
+/// flags say so and nobody listens. The socket is not blocking. The error is the errno of the
+/// call that failed. `base` is the event base of the client process. The client process must be
+/// started (`client_main` did it): the server is made from it, and the call stops with a panic if
+/// a thread was started.
+pub fn client_connect(base: &EventBase, path: &[u8], flags: client_flag) -> Result<OwnedFd, Errno> {
+    let path = until_nul(path);
+    let addr = UnixAddr::new(path)?;
+    log_debug!("socket is {}", _b(path));
+    let path_c = CString::new(path).unwrap_or_default();
+    let lockname = CString::new([path, b".lock"].concat()).unwrap_or_default();
+
+    let mut locked = false;
+    let mut lockfd: Option<OwnedFd> = None;
+    let sock = loop {
+        let sock = sys::socket_unix_stream()?;
+
+        log_debug!("trying connect");
+        let Err(e) = sys::connect(sock.as_fd(), &addr) else {
+            break sock;
+        };
+        log_debug!("connect failed: {}", e);
+        if e.0 != ECONNREFUSED && e.0 != ENOENT {
+            return Err(e);
+        }
+        if flags.intersects(client_flag::NOSTARTSERVER) {
+            return Err(e);
+        }
+        if !flags.intersects(client_flag::STARTSERVER) {
+            return Err(e);
+        }
+        drop(sock);
+
+        if !locked {
+            let lock = client_get_lock(&lockname);
+            if !matches!(lock, ClientLock::Held(_)) {
+                log_debug!("didn't get lock ({})", lock.code());
+
+                if matches!(lock, ClientLock::Waited) {
+                    continue;
                 }
             }
-            "detached".into()
+            log_debug!("got lock ({})", lock.code());
+            lockfd = match lock {
+                ClientLock::Held(fd) => Some(fd),
+                ClientLock::Waited | ClientLock::Failed => None,
+            };
+
+            locked = true;
+            continue;
         }
-        client_exitreason::CLIENT_EXIT_DETACHED_HUP => {
-            unsafe {
-                if !CLIENT_EXITSESSION.is_null() {
-                    let tmp = CLIENT_EXITSESSION;
-                    return format!("detached and SIGHUP (from session {})", _s(tmp),).into();
-                }
-            }
-            "detached and SIGHUP".into()
+
+        if lockfd.is_some()
+            && let Err(e) = sys::unlink(&path_c)
+            && e.0 != ENOENT
+        {
+            return Err(e);
         }
-        client_exitreason::CLIENT_EXIT_LOST_TTY => "lost tty".into(),
-        client_exitreason::CLIENT_EXIT_TERMINATED => "terminated".into(),
-        client_exitreason::CLIENT_EXIT_LOST_SERVER => "server exited unexpectedly".into(),
-        client_exitreason::CLIENT_EXIT_EXITED => "exited".into(),
-        client_exitreason::CLIENT_EXIT_SERVER_EXITED => "server exited".into(),
-        client_exitreason::CLIENT_EXIT_MESSAGE_PROVIDED => unsafe {
-            cstr_to_str(CLIENT_EXITMESSAGE).to_string().into()
+        // The lock file and its path go to the server: the server process removes the file and
+        // closes it, and does not return; the parent process closes it when the call returns.
+        let lock = lockfd
+            .take()
+            .map(|fd| ServerLock::File(fd, lockname.clone()));
+        break server_start(client_proc(), flags, base, lock);
+    };
+
+    drop(lockfd);
+    // C ignores the result.
+    let _ = sys::setblocking(sock.as_fd(), false);
+    Ok(sock)
+}
+
+/// The text of the reason that the client exits, as bytes.
+pub fn client_exit_message() -> Vec<u8> {
+    with_client(|c| match c.exit_reason {
+        client_exitreason::CLIENT_EXIT_DETACHED => match &c.exit_session {
+            Some(session) => [b"detached (from session ".as_slice(), session, b")"].concat(),
+            None => b"detached".to_vec(),
         },
-        client_exitreason::CLIENT_EXIT_NONE => "unknown reason".into(),
+        client_exitreason::CLIENT_EXIT_DETACHED_HUP => match &c.exit_session {
+            Some(session) => [
+                b"detached and SIGHUP (from session ".as_slice(),
+                session,
+                b")",
+            ]
+            .concat(),
+            None => b"detached and SIGHUP".to_vec(),
+        },
+        client_exitreason::CLIENT_EXIT_LOST_TTY => b"lost tty".to_vec(),
+        client_exitreason::CLIENT_EXIT_TERMINATED => b"terminated".to_vec(),
+        client_exitreason::CLIENT_EXIT_LOST_SERVER => b"server exited unexpectedly".to_vec(),
+        client_exitreason::CLIENT_EXIT_EXITED => b"exited".to_vec(),
+        client_exitreason::CLIENT_EXIT_SERVER_EXITED => b"server exited".to_vec(),
+        // The message comes from the server: its bytes are kept.
+        client_exitreason::CLIENT_EXIT_MESSAGE_PROVIDED => {
+            c.exit_message.clone().unwrap_or_default()
+        }
+        client_exitreason::CLIENT_EXIT_NONE => b"unknown reason".to_vec(),
+    })
+}
+
+/// End the client when no file of a command is left to write.
+fn client_exit() {
+    if !file_write_left() {
+        client_proc_exit();
     }
 }
 
-unsafe fn client_exit() {
-    unsafe {
-        if file_write_left(&raw mut CLIENT_FILES) == 0 {
-            proc_exit(CLIENT_PROC);
+/// Run the client: connect to the server (and start it if needed), send who the client is and
+/// its command, and handle the messages until the server is done. The result is the exit status.
+///
+/// `command` is the command line of the client, without the flags that `tmux_main` took. The
+/// function is for `tmux_main`, once, after it set the globals of the start and before any thread
+/// starts: it stops with a panic if a thread was started.
+pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i32 {
+    // The function makes the event base, which changes the environment, and it forks the server:
+    // both need one thread.
+    crate::sys::assert_one_thread("client_main");
+    let argc = i32::try_from(command.len()).unwrap_or(i32::MAX);
+
+    let base = osdep_event_init();
+    let fd;
+    let msg: msgtype;
+    // The mode of the terminal before a -CC client made it raw.
+    let mut saved_tio: Option<termios> = None;
+    if shell_command_bytes().is_some() {
+        msg = msgtype::MSG_SHELL;
+        flags |= client_flag::STARTSERVER;
+    } else if argc == 0 {
+        msg = msgtype::MSG_COMMAND;
+        flags |= client_flag::STARTSERVER;
+    } else {
+        msg = msgtype::MSG_COMMAND;
+
+        let words: Vec<&[u8]> = command.iter().map(|word| word.to_bytes()).collect();
+        let values = args_from_vector(&words);
+        if let Ok(cmdlist) = cmd_parse_arguments(&values, None)
+            && cmdlist.any_have(cmd_flag::CMD_STARTSERVER)
+        {
+            flags |= client_flag::STARTSERVER;
         }
     }
-}
 
-#[expect(clippy::deref_addrof)]
-pub unsafe extern "C-unwind" fn client_main(
-    base: *mut event_base,
-    argc: i32,
-    argv: *mut *mut u8,
-    mut flags: client_flag,
-    feat: i32,
-) -> i32 {
-    unsafe {
-        let data: *mut msg_command;
-        let fd;
-        let mut ttynam: *const u8;
-        let msg: msgtype;
-        let mut tio: termios = zeroed();
-        let mut saved_tio: termios = zeroed();
-        let mut caps: *mut *mut u8 = null_mut();
-        let mut cause: *mut u8 = null_mut();
-        let mut ncaps: u32 = 0;
-        let values: *mut args_value;
+    let proc_ = proc_start(c"client");
+    with_client(|c| c.proc_ = Some(proc_));
+    proc_set_signals(proc_, Some(client_signal));
 
-        if !SHELL_COMMAND.is_null() {
-            msg = msgtype::MSG_SHELL;
-            flags |= client_flag::STARTSERVER;
-        } else if argc == 0 {
-            msg = msgtype::MSG_COMMAND;
-            flags |= client_flag::STARTSERVER;
+    let client_flags_now = flags | client_flag::WRITE_ACK;
+    with_client(|c| c.flags = client_flags_now);
+    log_debug!("flags are {:#x}", client_flags_now.bits() as c_ulonglong);
+
+    let socket_path = socket_path_bytes().unwrap_or_default();
+    let socket_path = socket_path.as_slice();
+
+    // #ifdef HAVE_SYSTEMD
+    #[cfg(systemd)]
+    {
+        if crate::compat::systemd::systemd_activated() {
+            // There is no lock file. As in tmux 3.8 the server gets 0 in its place, and closes
+            // descriptor 0.
+            fd = Ok(server_start(proc_, flags, &base, Some(ServerLock::Stdin)));
         } else {
-            msg = msgtype::MSG_COMMAND;
-
-            values = args_from_vector(argc, argv);
-            match cmd_parse_from_arguments(values, argc as u32, None) {
-                Ok(cmdlist) => {
-                    if cmd_list_any_have(cmdlist, cmd_flag::CMD_STARTSERVER) {
-                        flags |= client_flag::STARTSERVER;
-                    }
-                    cmd_list_free(cmdlist);
-                }
-                Err(error) => {
-                    free_(error);
-                }
-            }
-            args_free_values(values, argc as u32);
-            free_(values);
+            fd = client_connect(&base, socket_path, client_flags_now);
         }
-
-        CLIENT_PROC = proc_start(c"client");
-        proc_set_signals(CLIENT_PROC, Some(client_signal));
-
-        CLIENT_FLAGS = flags | client_flag::WRITE_ACK;
-        log_debug!(
-            "flags are {:#x}",
-            (*&raw mut CLIENT_FLAGS).bits() as c_ulonglong
-        );
-
-        // #ifdef HAVE_SYSTEMD
-        #[cfg(feature = "systemd")]
-        {
-            unsafe extern "C" {
-                fn systemd_activated() -> i32;
-            }
-            if systemd_activated() != 0 {
-                fd = server_start(CLIENT_PROC, flags, base, 0, null_mut());
+    }
+    #[cfg(not(systemd))]
+    {
+        fd = client_connect(&base, socket_path, client_flags_now);
+    }
+    let fd = match fd {
+        Ok(fd) => fd,
+        Err(Errno(e)) => {
+            // The path is bytes: they are written as they are, also when they are not UTF-8.
+            let text = if e == ECONNREFUSED {
+                [b"no server running on ", socket_path, b"\n"].concat()
             } else {
-                fd = client_connect(base, SOCKET_PATH, CLIENT_FLAGS);
-            }
-        }
-        #[cfg(not(feature = "systemd"))]
-        {
-            fd = client_connect(base, SOCKET_PATH, CLIENT_FLAGS);
-        }
-        if fd == -1 {
-            if errno!() == ECONNREFUSED {
-                c_eprintln!("no server running on {}", _s(SOCKET_PATH));
-            } else {
-                c_eprintln!(
-                    "error connecting to {} ({})",
-                    _s(SOCKET_PATH),
-                    strerror(errno!())
-                );
-            }
+                let cause = format!(" ({})\n", Errno(e));
+                [b"error connecting to ", socket_path, cause.as_bytes()].concat()
+            };
+            _ = std::io::stderr().write_all(&text);
             return 1;
         }
-        CLIENT_PEER = proc_add_peer(CLIENT_PROC, fd, Some(client_dispatch), null_mut());
+    };
+    let peer_id = proc_add_peer(fd, PeerDispatch::Client);
+    with_client(|c| c.peer = Some(peer_id));
 
-        let cwd = find_cwd().map(|e| {
-            CString::new(std::os::unix::ffi::OsStringExt::into_vec(
-                e.into_os_string(),
-            ))
-            .unwrap()
-        });
-        let cwd = cwd.as_deref().or_else(|| find_home()).unwrap_or(c"/");
+    let cwd = find_cwd().map(|e| {
+        CString::new(std::os::unix::ffi::OsStringExt::into_vec(
+            e.into_os_string(),
+        ))
+        .unwrap()
+    });
+    let cwd = cwd.as_deref().or_else(|| find_home()).unwrap_or(c"/");
 
-        ttynam = ttyname(STDIN_FILENO);
-        if ttynam.is_null() {
-            ttynam = c!("");
-        }
+    // A name has no NUL byte, and none is c"".
+    let ttynam = ttyname_bytes(STDIN_FILENO)
+        .and_then(|name| CString::new(name).ok())
+        .unwrap_or_default();
 
-        let termname = std::env::var("TERM").map_or_default(|s| CString::new(s).unwrap());
+    let termname = std::env::var_os("TERM").map_or_default(|s| {
+        // An environment variable has no NUL byte.
+        CString::new(std::os::unix::ffi::OsStringExt::into_vec(s)).unwrap()
+    });
 
-        /*
-            // TODO no pledge
-            if pledge( c!("stdio rpath wpath cpath unix sendfd proc exec tty"), null_mut()) != 0 {
-                fatal( c!("pledge failed"));
-            }
-        */
-
-        if isatty(STDIN_FILENO) != 0
-            && !termname.is_empty()
-            && tty_term_read_list(
-                termname.as_ptr().cast(),
-                STDIN_FILENO,
-                &raw mut caps,
-                &raw mut ncaps,
-                &raw mut cause,
-            ) != 0
-        {
-            c_eprintln!("{}", _s(cause));
-            free_(cause);
-            return 1;
-        }
-
-        if PTM_FD != -1 {
-            close(PTM_FD);
-        }
-        options_free(GLOBAL_OPTIONS);
-        options_free(GLOBAL_S_OPTIONS);
-        options_free(GLOBAL_W_OPTIONS);
-        environ_free(GLOBAL_ENVIRON);
-
-        if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROLCONTROL) {
-            if tcgetattr(STDIN_FILENO, &raw mut saved_tio) != 0 {
-                c_eprintln!("tcgetattr failed: {}", strerror(errno!()));
-                return 1;
-            }
-            cfmakeraw(&raw mut tio);
-            tio.c_iflag = ICRNL | IXANY;
-            tio.c_oflag = OPOST | ONLCR;
-            #[cfg(feature = "nokerninfo")]
-            {
-                // tio.c_lflag = NOKERNINFO;
-            }
-            tio.c_cflag = CREAD | CS8 | HUPCL;
-            tio.c_cc[VMIN] = 1;
-            tio.c_cc[VTIME] = 0;
-            cfsetispeed(&raw mut tio, cfgetispeed(&raw mut saved_tio));
-            cfsetospeed(&raw mut tio, cfgetospeed(&raw mut saved_tio));
-            tcsetattr(STDIN_FILENO, TCSANOW, &tio);
-        }
-
-        client_send_identify(ttynam, &termname, caps, ncaps, cwd, feat);
-        tty_term_free_list(caps, ncaps);
-        proc_flush_peer(CLIENT_PEER);
-
-        if msg == msgtype::MSG_COMMAND {
-            let mut size = 0;
-            for i in 0..argc {
-                size += strlen(*argv.add(i as _)) + 1;
-            }
-            if size > MAX_IMSGSIZE - size_of::<msg_command>() {
-                c_eprintln!("command too long");
-                return 1;
-            }
-            data = xmalloc(size_of::<msg_command>() + size).cast().as_ptr();
-
-            (*data).argc = argc;
-            // TODO this cast seems fishy
-            if cmd_pack_argv(argc, argv, data.add(1).cast(), size) != 0 {
-                c_eprintln!("command too long");
-                free_(data);
-                return 1;
-            }
-            size += size_of::<msg_command>();
-
-            if proc_send(CLIENT_PEER, msg, -1, data as _, size) != 0 {
-                c_eprintln!("failed to send command");
-                free_(data);
-                return 1;
-            }
-            free_(data);
-        } else if msg == msgtype::MSG_SHELL {
-            proc_send(CLIENT_PEER, msg, -1, null_mut(), 0);
-        }
-
-        proc_loop(CLIENT_PROC, None);
-
-        if CLIENT_EXITTYPE == msgtype::MSG_EXEC {
-            if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROLCONTROL) {
-                tcsetattr(STDOUT_FILENO, TCSAFLUSH, &saved_tio);
-            }
-            client_exec(CLIENT_EXECSHELL, CLIENT_EXECCMD);
-        }
-
-        if CLIENT_ATTACHED != 0 {
-            if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
-                c_println!("[{}]", client_exit_message());
-            }
-
-            let ppid = getppid();
-            if CLIENT_EXITTYPE == msgtype::MSG_DETACHKILL && ppid > 1 {
-                kill(ppid, SIGHUP);
-            }
-        } else if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROL) {
-            if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
-                c_println!("%exit {}", client_exit_message());
-            } else {
-                c_println!("%exit");
-            }
-            // flush stdout (should already be flushed by println! macro)
-            if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROL_WAITEXIT) {
-                control_wait_exit(STDIN_FILENO);
-            }
-            if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROLCONTROL) {
-                _ = std::io::stdout().lock().write(b"\x1b\\");
-                // flush stdout
-                tcsetattr(STDOUT_FILENO, TCSAFLUSH, &raw mut saved_tio);
-            }
-        } else if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
-            c_eprintln!("{}", client_exit_message());
-        }
-
-        // Restore the streams to blocking.
-        setblocking(STDIN_FILENO, 1);
-        setblocking(STDOUT_FILENO, 1);
-        setblocking(STDERR_FILENO, 1);
-
-        CLIENT_EXITVAL
-    }
-}
-
-unsafe fn client_send_identify(
-    ttynam: *const u8,
-    termname: &CStr,
-    caps: *const *mut u8,
-    ncaps: u32,
-    cwd: &CStr,
-    mut feat: i32,
-) {
-    unsafe {
-        let mut flags: client_flag = CLIENT_FLAGS;
-
-        proc_send(
-            CLIENT_PEER,
-            msgtype::MSG_IDENTIFY_LONGFLAGS,
-            -1,
-            &raw mut flags as _,
-            size_of::<u64>(),
-        );
-        proc_send(
-            CLIENT_PEER,
-            msgtype::MSG_IDENTIFY_LONGFLAGS,
-            -1,
-            &raw mut CLIENT_FLAGS as _,
-            size_of::<u64>(),
-        );
-
-        proc_send(
-            CLIENT_PEER,
-            msgtype::MSG_IDENTIFY_TERM,
-            -1,
-            termname.as_ptr().cast(),
-            termname.to_bytes_with_nul().len(),
-        );
-        proc_send(
-            CLIENT_PEER,
-            msgtype::MSG_IDENTIFY_FEATURES,
-            -1,
-            &raw mut feat as _,
-            size_of::<i32>(),
-        );
-
-        proc_send(
-            CLIENT_PEER,
-            msgtype::MSG_IDENTIFY_TTYNAME,
-            -1,
-            ttynam as _,
-            strlen(ttynam) + 1,
-        );
-        proc_send(
-            CLIENT_PEER,
-            msgtype::MSG_IDENTIFY_CWD,
-            -1,
-            cwd.as_ptr().cast(),
-            cwd.to_bytes_with_nul().len(),
-        );
-
-        for i in 0..ncaps {
-            proc_send(
-                CLIENT_PEER,
-                msgtype::MSG_IDENTIFY_TERMINFO,
-                -1,
-                *caps.add(i as usize) as _,
-                strlen(*caps.add(i as usize)) + 1,
-            );
-        }
-
-        let fd = dup(STDIN_FILENO);
-        if fd == -1 {
-            fatal("dup failed");
-        }
-        proc_send(CLIENT_PEER, msgtype::MSG_IDENTIFY_STDIN, fd, null_mut(), 0);
-
-        let fd = dup(STDOUT_FILENO);
-        if fd == -1 {
-            fatal("dup failed");
-        }
-        proc_send(CLIENT_PEER, msgtype::MSG_IDENTIFY_STDOUT, fd, null_mut(), 0);
-
-        let mut pid = std::process::id() as i32;
-        proc_send(
-            CLIENT_PEER,
-            msgtype::MSG_IDENTIFY_CLIENTPID,
-            -1,
-            &raw mut pid as _,
-            size_of::<i32>(),
-        );
-
-        let mut ss = environ;
-        while !(*ss).is_null() {
-            let sslen = strlen(*ss) + 1;
-            if sslen > MAX_IMSGSIZE - IMSG_HEADER_SIZE {
-                ss = ss.add(1);
-                continue;
-            }
-            proc_send(
-                CLIENT_PEER,
-                msgtype::MSG_IDENTIFY_ENVIRON,
-                -1,
-                *ss as _,
-                sslen,
-            );
-            ss = ss.add(1);
-        }
-
-        proc_send(CLIENT_PEER, msgtype::MSG_IDENTIFY_DONE, -1, null_mut(), 0);
-    }
-}
-
-#[expect(clippy::deref_addrof)]
-unsafe fn client_exec(shell: *mut u8, shellcmd: *mut u8) {
-    unsafe {
-        log_debug!("shell {}, command {}", _s(shell), _s(shellcmd));
-        let argv0 = shell_argv0(
-            shell,
-            (*&raw const CLIENT_FLAGS).intersects(client_flag::LOGIN) as c_int,
-        );
-
-        std::env::set_var("SHELL", cstr_to_os(shell));
-
-        proc_clear_signals(CLIENT_PROC, 1);
-
-        setblocking(STDIN_FILENO, 1);
-        setblocking(STDOUT_FILENO, 1);
-        setblocking(STDERR_FILENO, 1);
-        closefrom(STDERR_FILENO + 1);
-
-        execl(
-            shell.cast(),
-            argv0.cast(),
-            c"-c".as_ptr(),
-            shellcmd,
-            null_mut::<c_void>(),
-        );
-        fatal("execl failed");
-    }
-}
-
-unsafe fn client_signal(sig: i32) {
-    unsafe {
-        let mut sigact: sigaction = zeroed();
-        let mut status: i32 = 0;
-        let mut pid: pid_t;
-
-        log_debug!("{}: {}", "client_signal", _s(strsignal(sig).cast::<u8>()));
-        if sig == SIGCHLD {
-            loop {
-                pid = waitpid(WAIT_ANY, &raw mut status, WNOHANG);
-                if pid == 0 {
-                    break;
-                }
-                if pid == -1 {
-                    if errno!() == ECHILD {
-                        break;
-                    }
-                    log_debug!("waitpid failed: {}", strerror(errno!()));
-                }
-            }
-        } else if CLIENT_ATTACHED == 0 {
-            if sig == SIGTERM || sig == SIGHUP {
-                proc_exit(CLIENT_PROC);
-            }
-        } else {
-            match sig {
-                SIGHUP => {
-                    CLIENT_EXITREASON = client_exitreason::CLIENT_EXIT_LOST_TTY;
-                    CLIENT_EXITVAL = 1;
-                    proc_send(CLIENT_PEER, msgtype::MSG_EXITING, -1, null_mut(), 0);
-                }
-                SIGTERM => {
-                    if CLIENT_SUSPENDED == 0 {
-                        CLIENT_EXITREASON = client_exitreason::CLIENT_EXIT_TERMINATED;
-                    }
-                    CLIENT_EXITVAL = 1;
-                    proc_send(CLIENT_PEER, msgtype::MSG_EXITING, -1, null_mut(), 0);
-                }
-                SIGWINCH => {
-                    proc_send(CLIENT_PEER, msgtype::MSG_RESIZE, -1, null_mut(), 0);
-                }
-                SIGCONT => {
-                    memset(&raw mut sigact as _, 0, size_of::<sigaction>());
-                    sigemptyset(&raw mut sigact.sa_mask);
-                    sigact.sa_flags = SA_RESTART;
-                    sigact.sa_sigaction = SIG_IGN;
-                    if sigaction(SIGTSTP, &raw mut sigact, null_mut()) != 0 {
-                        fatal("sigaction failed");
-                    }
-                    proc_send(CLIENT_PEER, msgtype::MSG_WAKEUP, -1, null_mut(), 0);
-                    CLIENT_SUSPENDED = 0;
-                }
-                _ => (),
-            }
-        }
-    }
-}
-
-unsafe fn client_file_check_cb(
-    _c: *mut client,
-    _path: *mut u8,
-    _error: i32,
-    _closed: i32,
-    _buffer: *mut evbuffer,
-    _data: *mut c_void,
-) {
-    unsafe {
-        if CLIENT_EXITFLAG != 0 {
-            client_exit();
-        }
-    }
-}
-
-unsafe fn client_dispatch(imsg: *mut imsg, _arg: *mut c_void) {
-    unsafe {
-        if imsg.is_null() {
-            if CLIENT_EXITFLAG == 0 {
-                CLIENT_EXITREASON = client_exitreason::CLIENT_EXIT_LOST_SERVER;
-                CLIENT_EXITVAL = 1;
-            }
-            proc_exit(CLIENT_PROC);
-            return;
-        }
-
-        if CLIENT_ATTACHED != 0 {
-            client_dispatch_attached(imsg);
-        } else {
-            client_dispatch_wait(imsg);
-        }
-    }
-}
-
-unsafe fn client_dispatch_exit_message(mut data: *const u8, mut datalen: usize) {
-    unsafe {
-        let mut retval = 0;
-        const SIZE_OF_RETVAL: usize = size_of::<i32>();
-
-        if datalen < SIZE_OF_RETVAL && datalen != 0 {
-            fatalx("bad MSG_EXIT size");
-        }
-
-        if datalen >= SIZE_OF_RETVAL {
-            memcpy(&raw mut retval as _, data as _, SIZE_OF_RETVAL);
-            CLIENT_EXITVAL = retval;
-        }
-
-        if datalen > SIZE_OF_RETVAL {
-            datalen -= SIZE_OF_RETVAL;
-            data = data.add(SIZE_OF_RETVAL);
-
-            CLIENT_EXITMESSAGE = xmalloc(datalen).cast().as_ptr();
-            memcpy(CLIENT_EXITMESSAGE as _, data as _, datalen);
-            *CLIENT_EXITMESSAGE.add(datalen - 1) = b'\0';
-
-            CLIENT_EXITREASON = client_exitreason::CLIENT_EXIT_MESSAGE_PROVIDED;
-        }
-    }
-}
-
-#[expect(clippy::deref_addrof)]
-unsafe fn client_dispatch_wait(imsg: *mut imsg) {
-    // static mut PLEDGE_APPLIED: i32 = 0;
-
-    unsafe {
-        /*
+    /*
         // TODO no pledge
-        if pledge_applied == 0 {
-            if pledge("stdio rpath wpath cpath unix proc exec tty", null_mut()) != 0 {
-                fatal( c!("pledge failed"));
-            }
-            pledge_applied = 1;
+        if pledge( c!("stdio rpath wpath cpath unix sendfd proc exec tty"), null_mut()) != 0 {
+            fatal( c!("pledge failed"));
         }
-        */
+    */
 
-        let data: *mut u8 = (*imsg).data as _;
-        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-
-        let Ok(msg_hdr_type) = msgtype::try_from((*imsg).hdr.type_) else {
-            log_debug!("unknown message type {}", (*imsg).hdr.type_);
-            return;
-        };
-        match msg_hdr_type {
-            msgtype::MSG_EXIT | msgtype::MSG_SHUTDOWN => {
-                client_dispatch_exit_message(data, datalen);
-                CLIENT_EXITFLAG = 1;
-                client_exit();
+    let mut caps = Vec::new();
+    if std::io::stdin().is_terminal() && !termname.is_empty() {
+        match tty_term_read_caps(termname.to_bytes()) {
+            Ok(list) => caps = list,
+            Err(cause) => {
+                // The text has the bytes of the terminal name as they are.
+                let text = [cause.as_slice(), b"\n"].concat();
+                _ = std::io::stderr().write_all(&text);
+                return 1;
             }
-            msgtype::MSG_READY => {
-                if datalen != 0 {
-                    fatalx("bad MSG_READY size");
-                }
-
-                CLIENT_ATTACHED = 1;
-                proc_send(CLIENT_PEER, msgtype::MSG_RESIZE, -1, null_mut(), 0);
-            }
-            msgtype::MSG_VERSION => {
-                if datalen != 0 {
-                    fatalx("bad MSG_VERSION size");
-                }
-
-                c_eprintln!(
-                    "protocol version mismatch (client {}, server {})",
-                    PROTOCOL_VERSION,
-                    (*imsg).hdr.peerid & 0xff,
-                );
-                CLIENT_EXITVAL = 1;
-                proc_exit(CLIENT_PROC);
-            }
-            msgtype::MSG_FLAGS => {
-                if datalen != size_of::<u64>() {
-                    fatalx("bad MSG_FLAGS string");
-                }
-
-                memcpy(
-                    &raw mut CLIENT_FLAGS as *mut c_void,
-                    data as *const c_void,
-                    size_of::<u64>(),
-                );
-                log_debug!(
-                    "new flags are {:#x}",
-                    (*&raw const CLIENT_FLAGS).bits() as c_ulonglong
-                );
-            }
-            msgtype::MSG_SHELL => {
-                if datalen == 0 || *data.add(datalen - 1) != b'\0' {
-                    fatalx("bad MSG_SHELL string");
-                }
-
-                client_exec(data, SHELL_COMMAND);
-            }
-            msgtype::MSG_DETACH | msgtype::MSG_DETACHKILL => {
-                proc_send(CLIENT_PEER, msgtype::MSG_EXITING, -1, null_mut(), 0);
-            }
-            msgtype::MSG_EXITED => proc_exit(CLIENT_PROC),
-            msgtype::MSG_READ_OPEN => {
-                file_read_open(
-                    &raw mut CLIENT_FILES,
-                    CLIENT_PEER,
-                    imsg,
-                    1,
-                    !(*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROL) as i32,
-                    Some(client_file_check_cb),
-                    null_mut(),
-                );
-            }
-            msgtype::MSG_READ_CANCEL => file_read_cancel(&raw mut CLIENT_FILES, imsg),
-            msgtype::MSG_WRITE_OPEN => {
-                file_write_open(
-                    &raw mut CLIENT_FILES,
-                    CLIENT_PEER,
-                    imsg,
-                    1,
-                    !(*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROL) as i32,
-                    Some(client_file_check_cb),
-                    null_mut(),
-                );
-            }
-            msgtype::MSG_WRITE => file_write_data(&raw mut CLIENT_FILES, imsg),
-            msgtype::MSG_WRITE_CLOSE => file_write_close(&raw mut CLIENT_FILES, imsg),
-            msgtype::MSG_OLDSTDERR | msgtype::MSG_OLDSTDIN | msgtype::MSG_OLDSTDOUT => {
-                c_eprintln!("server version is too old for client");
-                proc_exit(CLIENT_PROC);
-            }
-            _ => log_debug!("unknown message type {}", (*imsg).hdr.type_),
         }
     }
+
+    free_global_options();
+    free_global_environ();
+
+    if client_flags().intersects(client_flag::CONTROLCONTROL) {
+        let saved = match sys::tcgetattr(std::io::stdin().as_fd()) {
+            Ok(saved) => saved,
+            Err(e) => {
+                c_eprintln!("tcgetattr failed: {}", e);
+                return 1;
+            }
+        };
+        let mut tio = sys::termios_zeroed();
+        sys::cfmakeraw(&mut tio);
+        tio.c_iflag = ICRNL | IXANY;
+        tio.c_oflag = OPOST | ONLCR;
+        #[cfg(feature = "nokerninfo")]
+        {
+            // tio.c_lflag = NOKERNINFO;
+        }
+        tio.c_cflag = CREAD | CS8 | HUPCL;
+        tio.c_cc[VMIN] = 1;
+        tio.c_cc[VTIME] = 0;
+        // C ignores the results of the calls that set the speed and the mode.
+        let _ = sys::cfsetispeed(&mut tio, sys::cfgetispeed(&saved));
+        let _ = sys::cfsetospeed(&mut tio, sys::cfgetospeed(&saved));
+        let _ = sys::tcsetattr(std::io::stdin().as_fd(), TCSANOW, &tio);
+        saved_tio = Some(saved);
+    }
+
+    client_send_identify(&ttynam, &termname, &caps, cwd, feat);
+    drop(caps);
+    if let Some(peer) = with_client(|c| c.peer) {
+        proc_flush_peer(peer);
+    }
+
+    if msg == msgtype::MSG_COMMAND {
+        // The message is the number of arguments, then each argument as a C string.
+        let words: Vec<&[u8]> = command.iter().map(|word| word.to_bytes()).collect();
+        let size: usize = words.iter().map(|word| word.len() + 1).sum();
+        if size > MAX_IMSGSIZE - size_of::<msg_command>() {
+            c_eprintln!("command too long");
+            return 1;
+        }
+        let mut data = argc.to_ne_bytes().to_vec();
+        data.resize(size_of::<msg_command>() + size, 0);
+        if let Some(packed) = data.get_mut(size_of::<msg_command>()..)
+            && argv_pack(&words, packed).is_err()
+        {
+            c_eprintln!("command too long");
+            return 1;
+        }
+
+        if client_send(msg, &data).is_err() {
+            c_eprintln!("failed to send command");
+            return 1;
+        }
+    } else if msg == msgtype::MSG_SHELL {
+        let _ = client_send(msg, &[]);
+    }
+
+    proc_loop(client_proc(), None);
+
+    let (exit_type, exit_reason, attached, flags) =
+        with_client(|c| (c.exit_type, c.exit_reason, c.attached, c.flags));
+
+    if exit_type == msgtype::MSG_EXEC {
+        if flags.intersects(client_flag::CONTROLCONTROL)
+            && let Some(saved) = &saved_tio
+        {
+            let _ = sys::tcsetattr(std::io::stdout().as_fd(), TCSAFLUSH, saved);
+        }
+        let (shell, cmd) = with_client(|c| (c.exec_shell.take(), c.exec_cmd.take()));
+        client_exec(&shell.unwrap_or_default(), cmd.as_deref());
+    }
+
+    if attached {
+        if exit_reason != client_exitreason::CLIENT_EXIT_NONE {
+            let text = [b"[", client_exit_message().as_slice(), b"]\n"].concat();
+            _ = std::io::stdout().write_all(&text);
+        }
+
+        let ppid = std::os::unix::process::parent_id() as pid_t;
+        if exit_type == msgtype::MSG_DETACHKILL && ppid > 1 {
+            let _ = sys::kill(ppid, SIGHUP);
+        }
+    } else if flags.intersects(client_flag::CONTROL) {
+        if exit_reason != client_exitreason::CLIENT_EXIT_NONE {
+            let text = [b"%exit ", client_exit_message().as_slice(), b"\n"].concat();
+            _ = std::io::stdout().write_all(&text);
+        } else {
+            c_println!("%exit");
+        }
+        // flush stdout (should already be flushed by println! macro)
+        if flags.intersects(client_flag::CONTROL_WAITEXIT) {
+            client_wait_control_exit();
+        }
+        // The wait can run the dispatcher of the peer, which can change the flags.
+        if client_flags().intersects(client_flag::CONTROLCONTROL) {
+            _ = std::io::stdout().lock().write(b"\x1b\\");
+            // flush stdout
+            if let Some(saved) = &saved_tio {
+                let _ = sys::tcsetattr(std::io::stdout().as_fd(), TCSAFLUSH, saved);
+            }
+        }
+    } else if exit_reason != client_exitreason::CLIENT_EXIT_NONE {
+        let text = [client_exit_message().as_slice(), b"\n"].concat();
+        _ = std::io::stderr().write_all(&text);
+    }
+
+    // Restore the streams to blocking.
+    client_streams_blocking();
+
+    // The wait for the exit of a control client can run the dispatcher of the peer.
+    with_client(|c| c.exit_val)
 }
 
-#[expect(clippy::deref_addrof)]
-unsafe fn client_dispatch_attached(imsg: *mut imsg) {
-    unsafe {
-        let mut sigact: sigaction = zeroed();
-        let data: *mut u8 = (*imsg).data as _;
-        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
+/// Wait for the terminal to send an empty line or to close, after `%exit` of a control client.
+fn client_wait_control_exit() {
+    control_wait_exit(std::io::stdin().as_fd());
+}
 
-        let Ok(mht) = msgtype::try_from((*imsg).hdr.type_) else {
-            log_debug!("unknown message type {}", (*imsg).hdr.type_);
-            return;
-        };
-        match mht {
-            msgtype::MSG_FLAGS => {
-                if datalen != size_of::<u64>() {
-                    // TODO use size_of_val_raw
-                    fatalx("bad MSG_FLAGS string");
-                }
+/// Tell the server who the client is: its flags, terminal, directory, terminal capabilities,
+/// input and output, process and environment. The results of the sends are ignored, as in C.
+fn client_send_identify(ttynam: &CStr, termname: &CStr, caps: &[Vec<u8>], cwd: &CStr, feat: i32) {
+    let flags = client_flags().bits().to_ne_bytes();
+    let _ = client_send(msgtype::MSG_IDENTIFY_LONGFLAGS, &flags);
+    let _ = client_send(msgtype::MSG_IDENTIFY_LONGFLAGS, &flags);
 
-                memcpy(
-                    &raw mut CLIENT_FLAGS as *mut c_void,
-                    data as *const c_void,
-                    size_of::<u64>(),
-                );
-                log_debug!(
-                    "new flags are {:#x}",
-                    (*&raw const CLIENT_FLAGS).bits() as c_ulonglong
-                );
+    let _ = client_send(msgtype::MSG_IDENTIFY_TERM, termname.to_bytes_with_nul());
+    let _ = client_send(msgtype::MSG_IDENTIFY_FEATURES, &feat.to_ne_bytes());
+
+    let _ = client_send(msgtype::MSG_IDENTIFY_TTYNAME, ttynam.to_bytes_with_nul());
+    let _ = client_send(msgtype::MSG_IDENTIFY_CWD, cwd.to_bytes_with_nul());
+
+    // A capability ends at its first NUL, as a C string does.
+    for cap in caps {
+        let data = [until_nul(cap), b"\0"].concat();
+        let _ = client_send(msgtype::MSG_IDENTIFY_TERMINFO, &data);
+    }
+
+    let Ok(fd) = std::io::stdin().as_fd().try_clone_to_owned() else {
+        fatal("dup failed");
+    };
+    let _ = client_send_fd(msgtype::MSG_IDENTIFY_STDIN, fd);
+
+    let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() else {
+        fatal("dup failed");
+    };
+    let _ = client_send_fd(msgtype::MSG_IDENTIFY_STDOUT, fd);
+
+    let _ = client_send(
+        msgtype::MSG_IDENTIFY_CLIENTPID,
+        &(std::process::id() as i32).to_ne_bytes(),
+    );
+
+    // A variable that does not fit in a message is not sent. A string of the environment that has
+    // no "=" is not sent: the server does not use it.
+    for (name, value) in std::env::vars_os() {
+        let var = [name.as_bytes(), b"=", value.as_bytes(), b"\0"].concat();
+        if var.len() > MAX_IMSGSIZE - IMSG_HEADER_SIZE {
+            continue;
+        }
+        let _ = client_send(msgtype::MSG_IDENTIFY_ENVIRON, &var);
+    }
+
+    let _ = client_send(msgtype::MSG_IDENTIFY_DONE, &[]);
+}
+
+/// Run `shell -c shellcmd` in place of the client process. `shell` and `shellcmd` are the bytes of
+/// C strings: they end at the first NUL byte. With no `shellcmd` the argument list ends after `-c`.
+fn client_exec(shell: &[u8], shellcmd: Option<&[u8]>) {
+    let shell = CString::new(until_nul(shell)).unwrap_or_default();
+    let shellcmd = shellcmd.map(|s| CString::new(until_nul(s)).unwrap_or_default());
+    log_debug!(
+        "shell {}, command {}",
+        _b(shell.to_bytes()),
+        _b(shellcmd
+            .as_deref()
+            .map_or(b"(null)".as_slice(), CStr::to_bytes))
+    );
+    let argv0 = shell_argv0_bytes(
+        shell.to_bytes(),
+        client_flags().intersects(client_flag::LOGIN),
+    );
+    let argv0 = CString::new(argv0).unwrap_or_default();
+
+    // The shell gets its own path in SHELL. The variable is in the environment of the exec only:
+    // the environment of this process does not change. An old SHELL is replaced in its place, as
+    // `setenv` does, and if there is none the variable goes last.
+    let mut vars = sys::environ_entries();
+    let shell_var = [b"SHELL=", shell.to_bytes()].concat();
+    match vars.iter_mut().find(|var| var.starts_with(b"SHELL=")) {
+        Some(var) => *var = shell_var,
+        None => vars.push(shell_var),
+    }
+    // A string of the environment and a path have no NUL byte, so none is left out.
+    let vars: Vec<CString> = vars
+        .into_iter()
+        .filter_map(|var| CString::new(var).ok())
+        .collect();
+
+    proc_clear_signals(client_proc(), 1);
+
+    client_streams_blocking();
+    sys::closefrom(STDERR_FILENO + 1);
+
+    let mut args = vec![argv0.as_c_str(), c"-c"];
+    args.extend(shellcmd.as_deref());
+    // The call returns only when the shell cannot be run.
+    let _ = sys::execve(&shell, &args, &vars);
+    fatal("execl failed");
+}
+
+/// Make the standard streams block again: the server can have made them not block, for the
+/// files of a command. C ignores the errors.
+fn client_streams_blocking() {
+    let _ = sys::setblocking(std::io::stdin().as_fd(), true);
+    let _ = sys::setblocking(std::io::stdout().as_fd(), true);
+    let _ = sys::setblocking(std::io::stderr().as_fd(), true);
+}
+
+fn client_signal(sig: i32) {
+    log_debug!("{}: {}", "client_signal", _b(&sys::strsignal(sig)));
+    if sig == SIGCHLD {
+        loop {
+            match sys::waitpid(WAIT_ANY, WNOHANG) {
+                Ok(None) | Err(Errno(ECHILD)) => break,
+                Ok(Some(_)) => {}
+                Err(e) => log_debug!("waitpid failed: {}", e),
             }
-            msgtype::MSG_DETACH | msgtype::MSG_DETACHKILL => {
-                if datalen == 0 || *data.add(datalen - 1) != b'\0' {
-                    fatalx("bad MSG_DETACH string");
-                }
-
-                CLIENT_EXITSESSION = xstrdup(data).as_ptr();
-                CLIENT_EXITTYPE = mht;
-                if (*imsg).hdr.type_ == msgtype::MSG_DETACHKILL as u32 {
-                    CLIENT_EXITREASON = client_exitreason::CLIENT_EXIT_DETACHED_HUP;
-                } else {
-                    CLIENT_EXITREASON = client_exitreason::CLIENT_EXIT_DETACHED;
-                }
-                proc_send(CLIENT_PEER, msgtype::MSG_EXITING, -1, null_mut(), 0);
+        }
+    } else if !with_client(|c| c.attached) {
+        if sig == SIGTERM || sig == SIGHUP {
+            client_proc_exit();
+        }
+    } else {
+        match sig {
+            SIGHUP => {
+                with_client(|c| {
+                    c.exit_reason = client_exitreason::CLIENT_EXIT_LOST_TTY;
+                    c.exit_val = 1;
+                });
+                let _ = client_send(msgtype::MSG_EXITING, &[]);
             }
-            msgtype::MSG_EXEC => {
-                if datalen == 0 || *data.add(datalen - 1) != b'\0' || strlen(data) + 1 == datalen {
-                    fatalx("bad MSG_EXEC string");
-                }
-                CLIENT_EXECCMD = xstrdup(data).as_ptr();
-                CLIENT_EXECSHELL = xstrdup(data.add(strlen(data) + 1)).as_ptr();
-
-                CLIENT_EXITTYPE = mht;
-                proc_send(CLIENT_PEER, msgtype::MSG_EXITING, -1, null_mut(), 0);
+            SIGTERM => {
+                with_client(|c| {
+                    if !c.suspended {
+                        c.exit_reason = client_exitreason::CLIENT_EXIT_TERMINATED;
+                    }
+                    c.exit_val = 1;
+                });
+                let _ = client_send(msgtype::MSG_EXITING, &[]);
             }
-            msgtype::MSG_EXIT => {
-                client_dispatch_exit_message(data, datalen);
-                if CLIENT_EXITREASON == client_exitreason::CLIENT_EXIT_NONE {
-                    CLIENT_EXITREASON = client_exitreason::CLIENT_EXIT_EXITED;
-                }
-                proc_send(CLIENT_PEER, msgtype::MSG_EXITING, -1, null_mut(), 0);
+            SIGWINCH => {
+                let _ = client_send(msgtype::MSG_RESIZE, &[]);
             }
-            msgtype::MSG_EXITED => {
-                if datalen != 0 {
-                    fatalx("bad MSG_EXITED size");
-                }
-
-                proc_exit(CLIENT_PROC);
-            }
-            msgtype::MSG_SHUTDOWN => {
-                if datalen != 0 {
-                    fatalx("bad MSG_SHUTDOWN size");
-                }
-
-                proc_send(CLIENT_PEER, msgtype::MSG_EXITING, -1, null_mut(), 0);
-                CLIENT_EXITREASON = client_exitreason::CLIENT_EXIT_SERVER_EXITED;
-                CLIENT_EXITVAL = 1;
-            }
-            msgtype::MSG_SUSPEND => {
-                if datalen != 0 {
-                    fatalx("bad MSG_SUSPEND size");
-                }
-
-                memset(&raw mut sigact as _, 0, size_of::<sigaction>());
-                sigemptyset(&raw mut sigact.sa_mask);
-                sigact.sa_flags = SA_RESTART;
-                sigact.sa_sigaction = SIG_DFL;
-                if sigaction(SIGTSTP, &raw mut sigact, null_mut()) != 0 {
+            SIGCONT => {
+                if sigaction(SIGTSTP, SignalAction::Ignore).is_err() {
                     fatal("sigaction failed");
                 }
-                CLIENT_SUSPENDED = 1;
-                kill(std::process::id() as i32, SIGTSTP);
+                let _ = client_send(msgtype::MSG_WAKEUP, &[]);
+                with_client(|c| c.suspended = false);
             }
-            msgtype::MSG_LOCK => {
-                if datalen == 0 || *data.add(datalen - 1) != b'\0' {
-                    fatalx("bad MSG_LOCK string");
-                }
-
-                system(data.cast());
-                proc_send(CLIENT_PEER, msgtype::MSG_UNLOCK, -1, null_mut(), 0);
-            }
-            _ => log_debug!("unknown message type {}", (*imsg).hdr.type_),
+            _ => (),
         }
+    }
+}
+
+/// The handler of the files of the client process: it runs when a write moved on.
+fn client_file_check_handler() -> Option<FileHandler> {
+    Some(Box::new(|_event| {
+        if with_client(|c| c.exit_flag) {
+            client_exit();
+        }
+    }))
+}
+
+/// A message of the server, copied out of the message of the peer.
+struct ServerMessage {
+    /// The type as the server sent it: a number that `msgtype` may not have.
+    type_: u32,
+    /// The field of the header that has the protocol version in its low byte.
+    peerid: u32,
+    data: Vec<u8>,
+}
+
+impl ServerMessage {
+    /// Copy a message of the peer.
+    fn from_imsg(msg: &Imsg) -> ServerMessage {
+        ServerMessage {
+            type_: msg.hdr.type_,
+            peerid: msg.hdr.peerid,
+            data: msg.data.clone(),
+        }
+    }
+}
+
+/// The server is gone (the peer is lost or has an error): the client ends. It is a failure unless
+/// the server said it would exit.
+fn client_lost() {
+    with_client(|c| {
+        if !c.exit_flag {
+            c.exit_reason = client_exitreason::CLIENT_EXIT_LOST_SERVER;
+            c.exit_val = 1;
+        }
+    });
+    client_proc_exit();
+}
+
+/// The dispatcher of the peer of the server: `msg` is none when the peer is lost or has an error.
+pub(crate) fn client_dispatch(msg: Option<&mut Imsg>) {
+    let Some(msg) = msg else {
+        client_lost();
+        return;
+    };
+
+    let copy = ServerMessage::from_imsg(msg);
+    // The fd of the message stays open, also when the client shows a session: nobody takes it, as
+    // in tmux 3.8.
+    std::mem::forget(msg.fd.take());
+    if with_client(|c| c.attached) {
+        client_dispatch_attached(&copy);
+    } else {
+        client_dispatch_wait(&copy);
+    }
+}
+
+/// Take the flags of a `MSG_FLAGS` message: 8 bytes, copied as they are (also the bits that
+/// retmux has no name for). A message of another size is a fatal error.
+fn client_set_flags(data: &[u8]) {
+    let Some(bytes) = data.first_chunk::<{ size_of::<u64>() }>() else {
+        fatalx("bad MSG_FLAGS string");
+    };
+    if data.len() != size_of::<u64>() {
+        fatalx("bad MSG_FLAGS string");
+    }
+    let flags = client_flag::from_bits_retain(u64::from_ne_bytes(*bytes));
+    with_client(|c| c.flags = flags);
+    log_debug!("new flags are {:#x}", flags.bits() as c_ulonglong);
+}
+
+/// Take the exit value and the text of a `MSG_EXIT` or `MSG_SHUTDOWN` message. The data is
+/// empty, or has the value (an int) and then a text that ends with a NUL byte.
+fn client_dispatch_exit_message(data: &[u8]) {
+    const SIZE_OF_RETVAL: usize = size_of::<i32>();
+
+    if data.len() < SIZE_OF_RETVAL && !data.is_empty() {
+        fatalx("bad MSG_EXIT size");
+    }
+
+    if let Some(retval) = data.first_chunk::<SIZE_OF_RETVAL>() {
+        with_client(|c| c.exit_val = i32::from_ne_bytes(*retval));
+    }
+
+    if data.len() > SIZE_OF_RETVAL {
+        // The last byte of the data is the end of the text, whatever it is.
+        let text = &data[SIZE_OF_RETVAL..data.len() - 1];
+        let text = until_nul(text).to_vec();
+        with_client(|c| {
+            c.exit_message = Some(text);
+            c.exit_reason = client_exitreason::CLIENT_EXIT_MESSAGE_PROVIDED;
+        });
+    }
+}
+
+/// The messages of the server that the client handles before it shows a session.
+fn client_dispatch_wait(msg: &ServerMessage) {
+    /*
+    // TODO no pledge
+    if pledge_applied == 0 {
+        if pledge("stdio rpath wpath cpath unix proc exec tty", null_mut()) != 0 {
+            fatal( c!("pledge failed"));
+        }
+        pledge_applied = 1;
+    }
+    */
+
+    let data = msg.data.as_slice();
+    let Ok(msg_hdr_type) = msgtype::try_from(msg.type_) else {
+        log_debug!("unknown message type {}", msg.type_);
+        return;
+    };
+    match msg_hdr_type {
+        msgtype::MSG_EXIT | msgtype::MSG_SHUTDOWN => {
+            client_dispatch_exit_message(data);
+            with_client(|c| c.exit_flag = true);
+            client_exit();
+        }
+        msgtype::MSG_READY => {
+            if !data.is_empty() {
+                fatalx("bad MSG_READY size");
+            }
+
+            with_client(|c| c.attached = true);
+            let _ = client_send(msgtype::MSG_RESIZE, &[]);
+        }
+        msgtype::MSG_VERSION => {
+            if !data.is_empty() {
+                fatalx("bad MSG_VERSION size");
+            }
+
+            c_eprintln!(
+                "protocol version mismatch (client {}, server {})",
+                PROTOCOL_VERSION,
+                msg.peerid & 0xff,
+            );
+            with_client(|c| c.exit_val = 1);
+            client_proc_exit();
+        }
+        msgtype::MSG_FLAGS => client_set_flags(data),
+        msgtype::MSG_SHELL => {
+            if data.last() != Some(&0) {
+                fatalx("bad MSG_SHELL string");
+            }
+
+            client_exec(data, shell_command_bytes().as_deref());
+        }
+        msgtype::MSG_DETACH | msgtype::MSG_DETACHKILL => {
+            let _ = client_send(msgtype::MSG_EXITING, &[]);
+        }
+        msgtype::MSG_EXITED => client_proc_exit(),
+        msgtype::MSG_READ_OPEN => file_read_open(
+            with_client(|c| c.peer),
+            data,
+            true,
+            !client_flags().intersects(client_flag::CONTROL),
+            client_file_check_handler(),
+        ),
+        msgtype::MSG_READ_CANCEL => file_read_cancel(data),
+        msgtype::MSG_WRITE_OPEN => file_write_open(
+            with_client(|c| c.peer),
+            data,
+            true,
+            !client_flags().intersects(client_flag::CONTROL),
+            client_file_check_handler(),
+        ),
+        msgtype::MSG_WRITE => file_write_data(data),
+        msgtype::MSG_WRITE_CLOSE => file_write_close(data),
+        msgtype::MSG_OLDSTDERR | msgtype::MSG_OLDSTDIN | msgtype::MSG_OLDSTDOUT => {
+            c_eprintln!("server version is too old for client");
+            client_proc_exit();
+        }
+        _ => log_debug!("unknown message type {}", msg.type_),
+    }
+}
+
+/// The messages of the server that the client handles while it shows a session.
+fn client_dispatch_attached(msg: &ServerMessage) {
+    let data = msg.data.as_slice();
+    let Ok(mht) = msgtype::try_from(msg.type_) else {
+        log_debug!("unknown message type {}", msg.type_);
+        return;
+    };
+    match mht {
+        msgtype::MSG_FLAGS => client_set_flags(data),
+        msgtype::MSG_DETACH | msgtype::MSG_DETACHKILL => {
+            if data.last() != Some(&0) {
+                fatalx("bad MSG_DETACH string");
+            }
+
+            let session = until_nul(data).to_vec();
+            with_client(|c| {
+                c.exit_session = Some(session);
+                c.exit_type = mht;
+                c.exit_reason = if mht == msgtype::MSG_DETACHKILL {
+                    client_exitreason::CLIENT_EXIT_DETACHED_HUP
+                } else {
+                    client_exitreason::CLIENT_EXIT_DETACHED
+                };
+            });
+            let _ = client_send(msgtype::MSG_EXITING, &[]);
+        }
+        msgtype::MSG_EXEC => {
+            // The command, then the shell: two strings that end with a NUL byte.
+            let cmd = until_nul(data);
+            if data.last() != Some(&0) || cmd.len() + 1 == data.len() {
+                fatalx("bad MSG_EXEC string");
+            }
+            let shell = until_nul(&data[cmd.len() + 1..]);
+            let (cmd, shell) = (cmd.to_vec(), shell.to_vec());
+            with_client(|c| {
+                c.exec_cmd = Some(cmd);
+                c.exec_shell = Some(shell);
+                c.exit_type = mht;
+            });
+            let _ = client_send(msgtype::MSG_EXITING, &[]);
+        }
+        msgtype::MSG_EXIT => {
+            client_dispatch_exit_message(data);
+            with_client(|c| {
+                if c.exit_reason == client_exitreason::CLIENT_EXIT_NONE {
+                    c.exit_reason = client_exitreason::CLIENT_EXIT_EXITED;
+                }
+            });
+            let _ = client_send(msgtype::MSG_EXITING, &[]);
+        }
+        msgtype::MSG_EXITED => {
+            if !data.is_empty() {
+                fatalx("bad MSG_EXITED size");
+            }
+
+            client_proc_exit();
+        }
+        msgtype::MSG_SHUTDOWN => {
+            if !data.is_empty() {
+                fatalx("bad MSG_SHUTDOWN size");
+            }
+
+            let _ = client_send(msgtype::MSG_EXITING, &[]);
+            with_client(|c| {
+                c.exit_reason = client_exitreason::CLIENT_EXIT_SERVER_EXITED;
+                c.exit_val = 1;
+            });
+        }
+        msgtype::MSG_SUSPEND => {
+            if !data.is_empty() {
+                fatalx("bad MSG_SUSPEND size");
+            }
+
+            if sigaction(SIGTSTP, SignalAction::Default).is_err() {
+                fatal("sigaction failed");
+            }
+            with_client(|c| c.suspended = true);
+            let _ = sys::kill(std::process::id() as i32, SIGTSTP);
+        }
+        msgtype::MSG_LOCK => {
+            // The data is a command that ends with a NUL byte.
+            let Ok(command) = CStr::from_bytes_until_nul(data) else {
+                fatalx("bad MSG_LOCK string");
+            };
+            // C ignores the status of the command.
+            let _ = sys::system(command);
+            let _ = client_send(msgtype::MSG_UNLOCK, &[]);
+        }
+        _ => log_debug!("unknown message type {}", msg.type_),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A message of the server with the type and the data. Each test runs in its own thread, so
+    /// each has its own client state.
+    fn message(type_: msgtype, data: &[u8]) -> ServerMessage {
+        ServerMessage {
+            type_: type_ as u32,
+            peerid: 8,
+            data: data.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_message_is_copied_from_the_message_of_the_peer() {
+        let mut peer_msg = Imsg {
+            hdr: crate::compat::imsg::ImsgHdr {
+                type_: msgtype::MSG_DETACH as u32,
+                len: (IMSG_HEADER_SIZE + 4) as u32,
+                peerid: 0x1208,
+                pid: 0,
+            },
+            fd: None,
+            data: b"abc\0".to_vec(),
+        };
+        let msg = ServerMessage::from_imsg(&peer_msg);
+        assert_eq!(msg.type_, msgtype::MSG_DETACH as u32);
+        assert_eq!(msg.peerid, 0x1208);
+        assert_eq!(msg.data, b"abc\0");
+
+        // A message with no data has a length of the header.
+        peer_msg.hdr.len = IMSG_HEADER_SIZE as u32;
+        peer_msg.data = Vec::new();
+        let msg = ServerMessage::from_imsg(&peer_msg);
+        assert!(msg.data.is_empty());
+    }
+
+    #[test]
+    fn detach_keeps_the_bytes_of_the_session_name() {
+        client_dispatch_attached(&message(msgtype::MSG_DETACH, b"s\xe9\0"));
+        assert_eq!(client_exit_message(), b"detached (from session s\xe9)");
+        with_client(|c| {
+            assert_eq!(c.exit_type, msgtype::MSG_DETACH);
+            assert!(c.exit_reason == client_exitreason::CLIENT_EXIT_DETACHED);
+        });
+
+        client_dispatch_attached(&message(msgtype::MSG_DETACHKILL, b"t\0junk\0"));
+        assert_eq!(
+            client_exit_message(),
+            b"detached and SIGHUP (from session t)"
+        );
+        with_client(|c| assert_eq!(c.exit_type, msgtype::MSG_DETACHKILL));
+    }
+
+    #[test]
+    fn exec_splits_the_command_and_the_shell() {
+        client_dispatch_attached(&message(msgtype::MSG_EXEC, b"echo \xe9\0/bin/sh\0"));
+        with_client(|c| {
+            assert_eq!(c.exec_cmd.as_deref(), Some(&b"echo \xe9"[..]));
+            assert_eq!(c.exec_shell.as_deref(), Some(&b"/bin/sh"[..]));
+            assert_eq!(c.exit_type, msgtype::MSG_EXEC);
+        });
+    }
+
+    #[test]
+    fn exit_takes_the_value_and_the_text_of_the_message() {
+        let mut data = 7i32.to_ne_bytes().to_vec();
+        data.extend_from_slice(b"bye\xe9\0");
+        client_dispatch_attached(&message(msgtype::MSG_EXIT, &data));
+        assert_eq!(client_exit_message(), b"bye\xe9");
+        with_client(|c| assert_eq!(c.exit_val, 7));
+
+        // The last byte ends the text, whatever it is; a NUL byte in it ends it sooner.
+        client_dispatch_exit_message(&[1, 0, 0, 0, b'a', b'b', b'c']);
+        assert_eq!(client_exit_message(), b"ab");
+        client_dispatch_exit_message(&[2, 0, 0, 0, b'a', 0, b'b', 0]);
+        assert_eq!(client_exit_message(), b"a");
+        with_client(|c| assert_eq!(c.exit_val, 2));
+    }
+
+    #[test]
+    fn exit_with_a_value_only_or_no_data_keeps_the_reason_exited() {
+        client_dispatch_attached(&message(msgtype::MSG_EXIT, &9i32.to_ne_bytes()));
+        assert_eq!(client_exit_message(), b"exited");
+        with_client(|c| assert_eq!(c.exit_val, 9));
+
+        client_dispatch_attached(&message(msgtype::MSG_EXIT, &[]));
+        assert_eq!(client_exit_message(), b"exited");
+        with_client(|c| assert_eq!(c.exit_val, 9));
+    }
+
+    #[test]
+    fn shutdown_gives_the_reason_and_a_failure() {
+        client_dispatch_attached(&message(msgtype::MSG_SHUTDOWN, &[]));
+        assert_eq!(client_exit_message(), b"server exited");
+        with_client(|c| assert_eq!(c.exit_val, 1));
+    }
+
+    #[test]
+    fn flags_keep_all_the_bits_of_the_message() {
+        let bits: u64 = 0x8000_0000_0000_0003;
+        client_dispatch_attached(&message(msgtype::MSG_FLAGS, &bits.to_ne_bytes()));
+        assert_eq!(client_flags().bits(), bits);
+    }
+
+    #[test]
+    fn ready_makes_the_client_attached_and_an_unknown_type_does_nothing() {
+        let wait = client_dispatch_wait;
+        wait(&ServerMessage {
+            type_: 399,
+            peerid: 8,
+            data: vec![1],
+        });
+        assert!(!with_client(|c| c.attached));
+        wait(&message(msgtype::MSG_READY, &[]));
+        assert!(with_client(|c| c.attached));
+        client_dispatch_attached(&ServerMessage {
+            type_: 399,
+            peerid: 8,
+            data: vec![1],
+        });
+        assert!(with_client(|c| c.attached));
     }
 }

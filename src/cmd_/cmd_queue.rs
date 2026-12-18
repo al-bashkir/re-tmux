@@ -11,23 +11,15 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fmt;
+use std::rc::Rc;
+
 use crate::cfg_::cfg_add_cause_bytes;
-use crate::compat::queue::{
-    tailq_empty, tailq_first, tailq_insert_after, tailq_insert_tail, tailq_last, tailq_next,
-    tailq_remove,
-};
-use crate::xmalloc::xcalloc1;
 use crate::*;
-
-// #define cmdq_get_callback(cb, data) cmdq_get_callback1(#cb, cb, data)
-macro_rules! cmdq_get_callback {
-    ($cb:ident, $data:expr) => {
-        $crate::cmd_::cmd_queue::cmdq_get_callback1(stringify!($cb), Some($cb), $data)
-    };
-}
-pub(crate) use cmdq_get_callback;
-
-use crate::libc::{getpwuid, getuid};
 
 // Command queue flags.
 pub const CMDQ_FIRED: i32 = 0x1;
@@ -41,913 +33,1252 @@ pub enum cmdq_type {
     CMDQ_CALLBACK,
 }
 
-// #[derive(crate::compat::TailQEntry)]
-impl_tailq_entry!(cmdq_item, entry, tailq_entry<cmdq_item>);
-#[repr(C)]
+/// An item of a command queue: a command, or a callback that runs in the order of the commands.
+/// The items are in `ServerState::cmdq_items` by ID. An item is in the queue of a client or in
+/// the global queue (`queue`) from `cmdq_append` or `cmdq_insert_after_id` to `cmdq_remove`.
 pub struct cmdq_item {
-    pub name: *mut u8,
-    pub queue: *mut cmdq_list,
-    pub next: *mut cmdq_item,
+    /// The reference that the item holds on its client from the append to the remove. It is the
+    /// first field, so it goes first when the item is dropped (as C gives the client back first).
+    client_ref: Option<Held<ClientId>>,
 
-    pub client: *mut client,
-    pub target_client: *mut client,
+    /// The name of the command or of the callback, for the log.
+    name: &'static str,
+    /// The client whose queue has the item, or none for the global queue.
+    queue: Option<ClientId>,
+    /// The next item of the chain that is not in a queue yet.
+    next: Option<CmdqItemId>,
 
-    pub type_: cmdq_type,
-    pub group: u32,
+    /// The client of the item: the client of its queue, or the client that the command found
+    /// while it runs.
+    client: Option<ClientId>,
+    target_client: Option<ClientId>,
 
-    pub number: u32,
-    pub time: time_t,
+    type_: cmdq_type,
+    group: u32,
 
-    pub flags: i32,
+    number: u32,
+    time: time_t,
 
-    pub state: *mut cmdq_state,
-    pub source: cmd_find_state,
-    pub target: cmd_find_state,
+    flags: i32,
 
-    pub cmdlist: *mut cmd_list,
-    pub cmd: *mut cmd,
+    state: Rc<cmdq_state>,
+    source: cmd_find_state,
+    target: cmd_find_state,
 
-    pub cb: cmdq_cb,
-    pub data: *mut c_void,
+    /// The list that has the command of the item (the item holds a reference), and the place of
+    /// the command in it. A callback item has no list.
+    cmdlist: Option<Rc<cmd_list>>,
+    index: usize,
 
-    // #[entry]
-    pub entry: tailq_entry<cmdq_item>,
+    /// What a callback item runs. It runs once (the item is marked as fired), and the callback
+    /// owns its data: the data goes with the callback, after the call or if the item is removed
+    /// before it ran.
+    callback: Option<CmdqCallback>,
 }
 
-pub type cmdq_item_list = tailq_head<cmdq_item>;
+/// The callback of a queue item. It gets the ID of its item.
+type CmdqCallback = Box<dyn FnOnce(CmdqItemId) -> cmd_retval>;
 
-#[repr(C)]
+impl cmdq_item {
+    /// The item before it is in a queue.
+    fn new(name: &'static str, type_: cmdq_type, group: u32, state: Rc<cmdq_state>) -> Self {
+        Self {
+            client_ref: None,
+            name,
+            queue: None,
+            next: None,
+            client: None,
+            target_client: None,
+            type_,
+            group,
+            number: 0,
+            time: 0,
+            flags: 0,
+            state,
+            source: cmd_find_state::EMPTY,
+            target: cmd_find_state::EMPTY,
+            cmdlist: None,
+            index: 0,
+            callback: None,
+        }
+    }
+
+    /// The command of the item, or none for a callback.
+    fn cmd(&self) -> Option<&cmd> {
+        self.cmdlist
+            .as_ref()
+            .and_then(|list| list.cmds.get(self.index))
+    }
+
+    /// The name of the item for the log, as `[NAME/ADDRESS]`.
+    fn name(&self) -> impl fmt::Display + '_ {
+        ItemName(self)
+    }
+}
+
+struct ItemName<'a>(&'a cmdq_item);
+
+impl fmt::Display for ItemName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}/{:p}]", self.0.name, self.0)
+    }
+}
+
+/// The name of an item for the log (nothing for an item that is gone).
+struct LogItem(CmdqItemId);
+
+impl fmt::Display for LogItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match with_state(|st| {
+            st.cmdq_items
+                .with(self.0, |item| write!(f, "{}", item.name()))
+        }) {
+            Some(result) => result,
+            None => Ok(()),
+        }
+    }
+}
+
+/// True if the item is in the table (it is not removed yet).
+pub fn cmdq_item_exists(id: CmdqItemId) -> bool {
+    with_item(id, |_| ()).is_some()
+}
+
+/// The items of a queue in the order they run, and the item that runs now.
+pub struct cmdq_list {
+    pub item: Option<CmdqItemId>,
+    pub list: VecDeque<CmdqItemId>,
+}
+
+impl cmdq_list {
+    pub const fn new() -> Self {
+        Self {
+            item: None,
+            list: VecDeque::new(),
+        }
+    }
+}
+
+/// The name of a queue for the log: `<global>`, `<NAME>` of a client, or `<ADDRESS>` of a client
+/// that has no name. It makes the text only when the log is open.
+#[derive(Clone, Copy)]
+pub struct QueueName(pub Option<ClientId>);
+
+impl fmt::Display for QueueName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(id) = self.0 else {
+            return f.write_str("<global>");
+        };
+        match client_name_opt(id) {
+            None => write!(f, "<{:p}>", id_bits(id)),
+            Some(name) => write!(f, "<{}>", _b(&name)),
+        }
+    }
+}
+
+/// Run `f` on the queue of a client, or on the global queue (`None`). A queue that a client has
+/// not got (it is made with the client) is made empty. No code that `f` calls may use a queue.
+fn with_queue<R>(queue: Option<ClientId>, f: impl FnOnce(&mut cmdq_list) -> R) -> R {
+    with_state(|st| match queue {
+        None => f(&mut st.cmdq_global.borrow_mut()),
+        Some(id) => f(st
+            .cmdq_clients
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(cmdq_list::new)),
+    })
+}
+
+/// Run `f` on an item. None if the item is gone. No code that `f` calls may use an item.
+fn with_item<R>(item: CmdqItemId, f: impl FnOnce(&cmdq_item) -> R) -> Option<R> {
+    with_state(|st| st.cmdq_items.with(item, f))
+}
+
+/// Run `f` on an item and change it. None if the item is gone. No code that `f` calls may use an
+/// item.
+fn with_item_mut<R>(item: CmdqItemId, f: impl FnOnce(&mut cmdq_item) -> R) -> Option<R> {
+    with_state(|st| st.cmdq_items.with_mut(item, f))
+}
+
+/// The flags of a client, none if its entry is gone.
+fn client_flags_of(c: ClientId) -> client_flag {
+    with_state(|st| st.clients.with_any(c, |c| c.flags)).unwrap_or_else(client_flag::empty)
+}
+
+/// Make the queue of a client.
+pub fn cmdq_new(client: ClientId) {
+    with_state(|st| {
+        st.cmdq_clients
+            .borrow_mut()
+            .insert(client, cmdq_list::new())
+    });
+}
+
+/// Free the queue of a client. A queue that has items is a fatal error.
+pub fn cmdq_free(client: ClientId) {
+    let empty = with_queue(Some(client), |queue| queue.list.is_empty());
+    if !empty {
+        fatalx("queue not empty");
+    }
+    with_state(|st| st.cmdq_clients.borrow_mut().remove(&client));
+}
+
+// The readers by ID. They give copies, so the caller holds no borrow of the item. An item that is
+// gone has no client, no target, no event and no flags (C reads the freed item).
+
+/// Run `f` on the command of an item. It gives `None`, and `f` does not run, for a callback item
+/// and for an item that is gone. The item can go while `f` runs: `f` has a reference of the list
+/// of the command, and no table scope is open.
+pub fn cmdq_with_cmd<R>(item: CmdqItemId, f: impl FnOnce(&cmd) -> R) -> Option<R> {
+    let (list, index) = with_item(item, |item| (item.cmdlist.clone(), item.index))?;
+    let list = list?;
+    list.cmds.get(index).map(f)
+}
+
+/// The client of an item. The client can have no entry any more: use it by ID.
+pub fn cmdq_get_client_id(item: CmdqItemId) -> Option<ClientId> {
+    with_item(item, |item| item.client).flatten()
+}
+
+/// The target client of an item (the client that the command named with `-c` or `-t`).
+pub fn cmdq_get_target_client_id(item: CmdqItemId) -> Option<ClientId> {
+    with_item(item, |item| item.target_client).flatten()
+}
+
+/// The state of an item, with one more reference (the items of a group share it).
+pub fn cmdq_get_state_id(item: CmdqItemId) -> Option<Rc<cmdq_state>> {
+    with_item(item, |item| Rc::clone(&item.state))
+}
+
+/// The target of the command of an item.
+pub fn cmdq_get_target_id(item: CmdqItemId) -> cmd_find_state {
+    with_item(item, |item| item.target).unwrap_or(cmd_find_state::EMPTY)
+}
+
+/// The source of the command of an item.
+pub fn cmdq_get_source_id(item: CmdqItemId) -> cmd_find_state {
+    with_item(item, |item| item.source).unwrap_or(cmd_find_state::EMPTY)
+}
+
+/// The current state of the state of an item. The commands of a group share it: a command that
+/// sets it changes it for the later commands.
+pub fn cmdq_get_current_id(item: CmdqItemId) -> cmd_find_state {
+    with_item(item, |item| item.state.current.get()).unwrap_or(cmd_find_state::EMPTY)
+}
+
+/// Set the current state of the state of an item (C writes the state in place). An item that is
+/// gone changes nothing.
+pub fn cmdq_set_current_id(item: CmdqItemId, current: cmd_find_state) {
+    with_item(item, |item| item.state.current.set(current));
+}
+
+/// The key event of the state of an item.
+pub fn cmdq_get_event_id(item: CmdqItemId) -> Option<key_event> {
+    with_item(item, |item| item.state.event.borrow().clone())
+}
+
+/// The flags of the state of an item.
+pub fn cmdq_get_flags_id(item: CmdqItemId) -> cmdq_state_flags {
+    with_item(item, |item| item.state.flags).unwrap_or_else(cmdq_state_flags::empty)
+}
+
+/// The state that the commands of a queue share: the flags, the key that made them, the target
+/// that they take as the current one, and the formats that they add to what they expand. The
+/// state is built as a value, then shared as an `Rc` (an item holds one reference). As in C, the
+/// items of a group share one state: a command that sets `current` (select-window, new-window,
+/// and so on) changes it for the later commands, so `current` and `event` are cells. The formats
+/// are added before the state is shared (`cfg_` and the hooks make a new state for them).
 pub struct cmdq_state {
-    pub references: i32,
     pub flags: cmdq_state_flags,
 
-    pub formats: *mut format_tree,
+    /// The formats are freed with the state.
+    formats: Option<FormatTree>,
 
-    pub event: key_event,
-    pub current: cmd_find_state,
+    /// A copy of the key event: it does not own the client reference, and it shares the bytes.
+    pub event: RefCell<key_event>,
+    pub current: Cell<cmd_find_state>,
 }
 
-#[repr(C)]
-pub struct cmdq_list {
-    pub item: *mut cmdq_item,
-    pub list: cmdq_item_list,
-}
-
-pub unsafe fn cmdq_name(c: *const client) -> *const u8 {
-    static mut BUF: [u8; 256] = [0; 256];
-    let s = &raw mut BUF as *mut u8;
-
-    if c.is_null() {
-        return c!("<global>");
-    }
-
-    unsafe {
-        if !(*c).name.is_null() {
-            _ = xsnprintf_!(s, 256, "<{}>", _s((*c).name));
-        } else {
-            _ = xsnprintf_!(s, 256, "<{:p}>", c);
-        }
-    }
-
-    s
-}
-
-pub unsafe fn cmdq_get(c: *mut client) -> *mut cmdq_list {
-    static mut GLOBAL_QUEUE: *mut cmdq_list = null_mut();
-
-    unsafe {
-        if c.is_null() {
-            if GLOBAL_QUEUE.is_null() {
-                GLOBAL_QUEUE = cmdq_new().as_ptr();
+impl cmdq_state {
+    /// A state with a copy of the event (or no key), and a copy of the objects of `current` if
+    /// it is a valid state (else the state with no object).
+    pub fn new(
+        current: Option<&cmd_find_state>,
+        event: Option<&key_event>,
+        flags: cmdq_state_flags,
+    ) -> Self {
+        let event = event.cloned().unwrap_or(key_event {
+            client: None,
+            key: KEYC_NONE,
+            m: mouse_event::default(),
+            buf: None,
+        });
+        let current = match current {
+            Some(current) if current.is_valid() => {
+                let mut state = cmd_find_state::EMPTY;
+                state.copy_from(current);
+                state
             }
-            return GLOBAL_QUEUE;
+            _ => cmd_find_state {
+                idx: -1,
+                ..cmd_find_state::default()
+            },
+        };
+        Self {
+            flags,
+            formats: None,
+            event: RefCell::new(event),
+            current: Cell::new(current),
         }
-
-        (*c).queue
     }
-}
 
-pub fn cmdq_new() -> NonNull<cmdq_list> {
-    let mut queue = Box::new(cmdq_list {
-        item: null_mut(),
-        list: tailq_head {
-            tqh_first: null_mut(),
-            tqh_last: null_mut(),
-        },
-    });
-    tailq_init_(&mut queue.list);
-    NonNull::new(Box::leak(queue)).unwrap()
-}
-
-pub unsafe fn cmdq_free(queue: *mut cmdq_list) {
-    unsafe {
-        if !tailq_empty(&raw mut (*queue).list) {
-            fatalx("queue not empty");
-        }
-        free_(queue);
-    }
-}
-
-/// Get item command.
-pub unsafe fn cmdq_get_cmd(item: *mut cmdq_item) -> *mut cmd {
-    unsafe { (*item).cmd }
-}
-
-pub unsafe fn cmdq_get_client(item: *mut cmdq_item) -> *mut client {
-    unsafe { (*item).client }
-}
-
-pub unsafe fn cmdq_get_target_client(item: *mut cmdq_item) -> *mut client {
-    unsafe { (*item).target_client }
-}
-
-pub unsafe fn cmdq_get_state(item: *mut cmdq_item) -> *mut cmdq_state {
-    unsafe { (*item).state }
-}
-
-pub unsafe fn cmdq_get_target(item: *mut cmdq_item) -> *mut cmd_find_state {
-    unsafe { &raw mut (*item).target }
-}
-
-pub unsafe fn cmdq_get_source(item: *mut cmdq_item) -> *mut cmd_find_state {
-    unsafe { &raw mut (*item).source }
-}
-
-pub unsafe fn cmdq_get_event(item: *mut cmdq_item) -> *mut key_event {
-    unsafe { &raw mut (*(*item).state).event }
-}
-
-pub unsafe fn cmdq_get_current(item: *mut cmdq_item) -> *mut cmd_find_state {
-    unsafe { &raw mut (*(*item).state).current }
-}
-
-pub unsafe fn cmdq_get_flags(item: *const cmdq_item) -> cmdq_state_flags {
-    unsafe { (*(*item).state).flags }
-}
-
-pub unsafe fn cmdq_new_state(
-    current: *const cmd_find_state,
-    event: *const key_event,
-    flags: cmdq_state_flags,
-) -> *mut cmdq_state {
-    unsafe {
-        let state: *mut cmdq_state = xcalloc1::<cmdq_state>();
-        (*state).references = 1;
-        (*state).flags = flags;
-
-        if !event.is_null() {
-            memcpy__(&raw mut (*state).event, event);
-        } else {
-            (*state).event.key = KEYC_NONE;
-        }
-        if !current.is_null() && cmd_find_valid_state(current) {
-            cmd_find_copy_state(&raw mut (*state).current, current);
-        } else {
-            cmd_find_clear_state(&raw mut (*state).current, cmd_find_flags::empty());
-        }
-
-        state
-    }
-}
-
-pub unsafe fn cmdq_link_state(state: *mut cmdq_state) -> *mut cmdq_state {
-    unsafe {
-        (*state).references += 1;
-    }
-    state
-}
-
-pub unsafe fn cmdq_copy_state(
-    state: *mut cmdq_state,
-    current: *mut cmd_find_state,
-) -> *mut cmdq_state {
-    unsafe {
-        if !current.is_null() {
-            return cmdq_new_state(current, &raw mut (*state).event, (*state).flags);
-        }
-
-        cmdq_new_state(
-            &raw mut (*state).current,
-            &raw mut (*state).event,
-            (*state).flags,
+    /// A new state with the flags and the event of this one, and `current` (or the current
+    /// state of this one) as the current state.
+    pub fn copy(&self, current: Option<&cmd_find_state>) -> Self {
+        let own = self.current.get();
+        Self::new(
+            Some(current.unwrap_or(&own)),
+            Some(&self.event.borrow()),
+            self.flags,
         )
     }
-}
 
-pub unsafe fn cmdq_free_state(state: *mut cmdq_state) {
-    unsafe {
-        (*state).references -= 1;
-        if (*state).references != 0 {
-            return;
-        }
+    /// Add a format with a value of bytes (they stay as they are).
+    pub fn add_format_bytes(&mut self, key: &'static str, value: &[u8]) {
+        self.formats_mut().add_bytes(key, value);
+    }
 
-        if !(*state).formats.is_null() {
-            format_free((*state).formats);
-        }
-        free_(state);
+    /// Add the formats of a tree.
+    pub fn add_formats(&mut self, ft: &FormatTree) {
+        self.formats_mut().merge(ft);
+    }
+
+    fn formats_mut(&mut self) -> &mut FormatTree {
+        self.formats
+            .get_or_insert_with(|| FormatTree::new(None, None, FORMAT_NONE, format_flags::empty()))
     }
 }
 
-macro_rules! cmdq_add_format {
-   ($state:expr, $key:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_queue::cmdq_add_format_($state, $key, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmdq_add_format;
-
-pub unsafe fn cmdq_add_format_(state: *mut cmdq_state, key: *const u8, args: std::fmt::Arguments) {
-    unsafe {
-        let value = args.to_string();
-
-        if (*state).formats.is_null() {
-            (*state).formats =
-                format_create(null_mut(), null_mut(), FORMAT_NONE, format_flags::empty());
-        }
-        format_add!((*state).formats, &cstr_to_str(key), "{}", value);
-    }
-}
-
-pub unsafe fn cmdq_add_formats(state: *mut cmdq_state, ft: *mut format_tree) {
-    unsafe {
-        if (*state).formats.is_null() {
-            (*state).formats =
-                format_create(null_mut(), null_mut(), FORMAT_NONE, format_flags::empty());
-        }
-        format_merge((*state).formats, ft);
-    }
-}
-
-pub unsafe fn cmdq_merge_formats(item: *mut cmdq_item, ft: *mut format_tree) {
-    unsafe {
-        if !(*item).cmd.is_null() {
-            let entry = cmd_get_entry((*item).cmd);
-            format_add!(ft, "command", "{}", entry.name);
+/// Add the name of the command of an item and the formats of its state to a format tree.
+///
+/// An item that is gone adds nothing.
+pub fn cmdq_merge_formats(item: CmdqItemId, ft: &mut format_tree) {
+    with_item(item, |item| {
+        if let Some(cmd) = item.cmd() {
+            ft.add_value("command", cmd.entry.name.to_string().into_bytes());
         }
 
-        if !(*(*item).state).formats.is_null() {
-            format_merge(ft, (*(*item).state).formats);
+        if let Some(formats) = &item.state.formats {
+            ft.merge(formats.tree());
         }
-    }
+    });
 }
 
-pub unsafe fn cmdq_append(c: *mut client, mut item: *mut cmdq_item) -> *mut cmdq_item {
+/// Queue the commands of a parsed list at the end of the queue of a client (`None` for the global
+/// queue). The items share `state`, and they hold the list, so the caller keeps no reference of its
+/// own.
+pub fn cmdq_append_list(client: Option<ClientId>, cmdlist: &Rc<cmd_list>, state: &Rc<cmdq_state>) {
+    let first = cmdq_new_commands(cmdlist, Some(state));
+    cmdq_append_id(client, first);
+}
+
+/// Append an item and the items that follow it in its chain to the queue of a client (`None` for
+/// the global queue). Each item takes a reference to the client. It gives the last item of the
+/// queue.
+pub fn cmdq_append_id(client: Option<ClientId>, first: CmdqItemId) -> Option<CmdqItemId> {
     let __func__ = "cmdq_append";
 
-    unsafe {
-        let queue = cmdq_get(c);
-
-        let mut next;
-        loop {
-            next = (*item).next;
-            (*item).next = null_mut();
-
-            if !c.is_null() {
-                (*c).references += 1;
-            }
-            (*item).client = c;
-
-            (*item).queue = queue;
-            tailq_insert_tail::<_, ()>(&raw mut (*queue).list, item);
-            log_debug!("{} {}: {}", __func__, _s(cmdq_name(c)), _s((*item).name));
-
-            item = next;
-            if item.is_null() {
-                break;
-            }
-        }
-        tailq_last(&raw mut (*queue).list)
+    let mut cur = Some(first);
+    while let Some(id) = cur {
+        // The reference is made outside the scope of the item.
+        let held = client.map(|c| Held::new(c, __func__));
+        let next = with_state(|st| {
+            st.cmdq_items.with_mut(id, |item| {
+                item.client = client;
+                item.client_ref = held;
+                item.queue = client;
+                item.next.take()
+            })
+        });
+        // The item is gone: C reads a freed item here.
+        let Some(next) = next else { break };
+        cur = next;
+        with_queue(client, |queue| queue.list.push_back(id));
+        log_debug!("{} {}: {}", __func__, QueueName(client), LogItem(id));
     }
+    with_queue(client, |queue| queue.list.back().copied())
 }
 
-// TODO crashes with this one
+/// Insert an item and the items that follow it in its chain after an item of a queue. The items
+/// have the client and the queue of `after`, and each takes a reference to the client. It gives
+/// the last item that it inserted.
+pub fn cmdq_insert_after_id(mut after: CmdqItemId, first: CmdqItemId) -> Option<CmdqItemId> {
+    let __func__ = "cmdq_insert_after";
 
-pub unsafe fn cmdq_insert_after(
-    mut after: *mut cmdq_item,
-    mut item: *mut cmdq_item,
-) -> *mut cmdq_item {
-    unsafe {
-        let c = (*after).client;
-        let queue = (*after).queue;
+    let (client, queue) =
+        with_state(|st| st.cmdq_items.with(after, |item| (item.client, item.queue)))?;
+    // The place of the first item. The next items go after it, one by one.
+    let mut place = with_queue(queue, |queue| {
+        queue.list.iter().position(|&id| id == after).map(|p| p + 1)
+    });
 
-        loop {
-            let next = (*item).next;
-            (*item).next = (*after).next;
-            (*after).next = item;
-
-            if !c.is_null() {
-                (*c).references += 1;
-            }
-            (*item).client = c;
-
-            (*item).queue = queue;
-            tailq_insert_after(&raw mut (*queue).list, after, item);
-            log_debug!(
-                "{} {}: {} after {}",
-                "cmdq_insert_after",
-                _s(cmdq_name(c)),
-                _s((*item).name),
-                _s((*after).name),
-            );
-
-            after = item;
-            item = next;
-            if item.is_null() {
-                break;
-            }
-        }
-        after
-    }
-}
-
-macro_rules! cmdq_insert_hook {
-   ($s:expr,$item:expr,$current:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_queue::cmdq_insert_hook_($s, $item, $current, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmdq_insert_hook;
-
-pub unsafe fn cmdq_insert_hook_(
-    _session: *mut session,
-    item: *mut cmdq_item,
-    current: *mut cmd_find_state,
-    format_args: std::fmt::Arguments,
-) {
-    unsafe {
-        let cmd = (*item).cmd;
-        let args = cmd_get_args(cmd);
-        let mut ae: *mut args_entry = null_mut();
-        let mut flag: u8;
-
-        if (*(*item).state)
-            .flags
-            .intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS)
-        {
-            return;
-        }
-
-        let name: String = format_args.to_string();
-
-        let mut ep = event_payload_create();
-        if !current.is_null() {
-            event_payload_set_target(&mut ep, current);
-        }
-        event_payload_set_pointer(&mut ep, "_cmdq_item", item.cast());
-
-        let arguments = args_print(args);
-        event_payload_set_string(
-            &mut ep,
-            "arguments",
-            CStr::from_ptr(arguments.cast()).to_bytes(),
+    let mut cur = Some(first);
+    while let Some(id) = cur {
+        // The reference is made outside the scope of the item.
+        let held = client.map(|c| Held::new(c, __func__));
+        // The chain of the items links the item behind `after`, as C does.
+        let after_next =
+            with_state(|st| st.cmdq_items.with_mut(after, |a| a.next.replace(id))).flatten();
+        let next = with_state(|st| {
+            st.cmdq_items.with_mut(id, |item| {
+                let next = item.next;
+                item.next = after_next;
+                item.client = client;
+                item.client_ref = held;
+                item.queue = queue;
+                next
+            })
+        });
+        // The item is gone: C reads a freed item here.
+        let Some(next) = next else { break };
+        cur = next;
+        with_queue(queue, |queue| match place {
+            Some(p) if p <= queue.list.len() => queue.list.insert(p, id),
+            _ => queue.list.push_back(id),
+        });
+        place = place.map(|p| p + 1);
+        log_debug!(
+            "{} {}: {} after {}",
+            __func__,
+            QueueName(client),
+            LogItem(id),
+            LogItem(after)
         );
-        free_(arguments);
 
-        for i in 0..args_count(args) {
-            let value = CStr::from_ptr(args_string(args, i).cast()).to_bytes();
-            event_payload_set_string(&mut ep, &format!("argument_{i}"), value);
+        after = id;
+    }
+    Some(after)
+}
+
+/// Fire the hook `name` for the command of an item. `current` is the target of the hook. The
+/// payload has the target, the item, the arguments of the command and its flags. An item that has
+/// no command, or a state that has `NOHOOKS`, fires nothing.
+pub fn cmdq_insert_hook_id(
+    item: CmdqItemId,
+    current: Option<&cmd_find_state>,
+    name: std::fmt::Arguments,
+) {
+    // The list keeps the command alive while the hook runs, also if the item goes.
+    let Some((list, index, flags)) = with_item(item, |item| {
+        (item.cmdlist.clone(), item.index, item.state.flags)
+    }) else {
+        return;
+    };
+    let Some(cmd) = list.as_ref().and_then(|list| list.cmds.get(index)) else {
+        return;
+    };
+    if flags.intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS) {
+        return;
+    }
+
+    let name: String = name.to_string();
+    let args = &cmd.args;
+
+    let mut ep = event_payload_create();
+    if let Some(current) = current {
+        event_payload_set_target(&mut ep, current);
+    }
+    event_payload_set_cmdq_item_id(&mut ep, "_cmdq_item", item);
+
+    event_payload_set_string(&mut ep, "arguments", &args.print());
+
+    for (i, value) in args.values().iter().enumerate() {
+        let key = format!("argument_{i}");
+        event_payload_set_string(&mut ep, &key, value.as_string().to_bytes());
+    }
+    for (flag, values) in args.flag_entries() {
+        let key = format!("flag_{}", flag as char);
+        let value = values.last().and_then(args_value::as_bytes);
+        event_payload_set_string(&mut ep, &key, value.unwrap_or(b"1"));
+
+        for (i, av) in values.iter().enumerate() {
+            let key = format!("flag_{}_{}", flag as char, i);
+            event_payload_set_string(&mut ep, &key, av.as_bytes().unwrap_or_default());
         }
-        flag = args_first(args, &raw mut ae);
-        while flag != 0 {
-            let value = args_get(args, flag);
-            let key = format!("flag_{}", flag as char);
-            if value.is_null() {
-                event_payload_set_string(&mut ep, &key, b"1");
-            } else {
-                event_payload_set_string(&mut ep, &key, CStr::from_ptr(value.cast()).to_bytes());
-            }
+    }
 
-            let mut i = 0;
-            let mut av = args_first_value(args, flag);
-            while !av.is_null() {
-                let key = format!("flag_{}_{}", flag as char, i);
-                event_payload_set_string(
-                    &mut ep,
-                    &key,
-                    CStr::from_ptr((*av).union_.string.cast()).to_bytes(),
-                );
-                i += 1;
-                av = args_next_value(av);
-            }
+    events_fire(&name, ep);
+}
 
-            flag = args_next(&raw mut ae);
+/// Let a waiting item go on: the queue takes it from the front at its next run. An item that is
+/// gone is left alone.
+pub fn cmdq_continue_id(id: CmdqItemId) {
+    with_state(|st| {
+        st.cmdq_items
+            .with_mut(id, |item| item.flags &= !CMDQ_WAITING)
+    });
+}
+
+/// The number for the next item that runs. It wraps, as the C `u_int` counter does.
+fn cmdq_next_number() -> u32 {
+    with_state(|st| {
+        let number = st.cmdq_number.get().wrapping_add(1);
+        st.cmdq_number.set(number);
+        number
+    })
+}
+
+/// Remove an item from its queue and free it. The client reference goes first, then the command
+/// list and the state, as in C.
+pub fn cmdq_remove_id(id: CmdqItemId) {
+    let Some(queue) = with_state(|st| st.cmdq_items.with(id, |item| item.queue)) else {
+        return;
+    };
+    with_queue(queue, |queue| {
+        if let Some(p) = queue.list.iter().position(|&i| i == id) {
+            queue.list.remove(p);
         }
+    });
+    let Some(mut item) = with_state(|st| st.cmdq_items.remove(id)) else {
+        return;
+    };
 
-        events_fire(&name, ep);
+    // The scopes are over: the drop of a client reference can free a client at the loop.
+    drop(item.get_mut().client_ref.take());
+    drop(item.get_mut().cmdlist.take());
+    // The item drops its reference of the state here.
+}
+
+/// Remove the items after an item that are in its group, in the order of the queue.
+pub fn cmdq_remove_group_id(id: CmdqItemId) {
+    let Some((group, queue)) = with_state(|st| st.cmdq_items.with(id, |i| (i.group, i.queue)))
+    else {
+        return;
+    };
+    if group == 0 {
+        return;
+    }
+    let later: Vec<CmdqItemId> = with_queue(queue, |queue| {
+        queue
+            .list
+            .iter()
+            .skip_while(|&&i| i != id)
+            .skip(1)
+            .copied()
+            .collect()
+    });
+    for this in later {
+        if with_state(|st| st.cmdq_items.with(this, |i| i.group)) == Some(group) {
+            cmdq_remove_id(this);
+        }
     }
 }
 
-pub unsafe fn cmdq_continue(item: *mut cmdq_item) {
-    unsafe {
-        (*item).flags &= !CMDQ_WAITING;
+/// Make the items for the commands of a list, one item for each command, chained in the order of
+/// the list (the first item names the second, and so on), and give the first item. Each item
+/// holds a reference of the list. The items share `state`, or one new state. An empty list is one
+/// item that does nothing.
+pub fn cmdq_new_commands(cmdlist: &Rc<cmd_list>, state: Option<&Rc<cmdq_state>>) -> CmdqItemId {
+    let mut shared = state.cloned();
+
+    // The items are made from the last to the first, so each one can name the one after it.
+    let mut next = None;
+    for (index, cmd) in cmdlist.cmds.iter().enumerate().rev() {
+        let state = shared
+            .get_or_insert_with(|| Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty())));
+        let id = with_state(|st| st.cmdq_items.reserve());
+        let mut item = Box::new(cmdq_item::new(
+            cmd.entry.name,
+            cmdq_type::CMDQ_COMMAND,
+            cmd.group,
+            Rc::clone(state),
+        ));
+        item.cmdlist = Some(Rc::clone(cmdlist));
+        item.index = index;
+        item.next = next;
+        with_state(|st| st.cmdq_items.insert(id, item));
+        next = Some(id);
     }
+    next.unwrap_or_else(|| {
+        cmdq_new_callback("cmdq_empty_command", |_| cmd_retval::CMD_RETURN_NORMAL)
+    })
 }
 
-pub unsafe fn cmdq_remove(item: *mut cmdq_item) {
-    unsafe {
-        if !(*item).client.is_null() {
-            server_client_unref((*item).client);
-        }
-        if !(*item).cmdlist.is_null() {
-            cmd_list_free((*item).cmdlist);
-        }
-        cmdq_free_state((*item).state);
-
-        tailq_remove(&raw mut (*(*item).queue).list, item);
-
-        free_((*item).name);
-        free_(item);
+/// The source or the target of the command of an item, for the flag of its entry (`fs` is the
+/// state that the caller gives to the item). An entry that has no such flag takes the state of
+/// the target client. A target that is not found clears the state and gives an error.
+fn cmdq_find_flag(
+    item: CmdqItemId,
+    cmd: &cmd,
+    target_client: Option<ClientId>,
+    fs: &mut cmd_find_state,
+    flag: &cmd_entry_flag,
+) -> cmd_retval {
+    let flags = cmd_find_flags::empty();
+    if flag.flag == 0 {
+        *fs = cmd_find_state::from_client_id(target_client, flags)
+            .unwrap_or_else(|| cmd_find_state::cleared(flags));
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
-}
 
-pub unsafe fn cmdq_remove_group(item: *mut cmdq_item) {
-    unsafe {
-        if (*item).group == 0 {
-            return;
-        }
-        let mut this = tailq_next(item);
-        while !this.is_null() {
-            let next = tailq_next(this);
-            if (*this).group == (*item).group {
-                cmdq_remove(this);
-            }
-            this = next;
-        }
+    let value = cmd
+        .args
+        .flag_values(flag.flag)
+        .last()
+        .and_then(args_value::as_bytes);
+    if fs.find_target(item, value, flag.type_, flag.flags) != 0 {
+        *fs = cmd_find_state::cleared(flags);
+        return cmd_retval::CMD_RETURN_ERROR;
     }
-}
 
-pub unsafe fn cmdq_empty_command(_item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-pub unsafe fn cmdq_get_command(
-    cmdlist: *mut cmd_list,
-    mut state: *mut cmdq_state,
-) -> *mut cmdq_item {
-    unsafe {
-        let mut first: *mut cmdq_item = null_mut();
-        let mut last: *mut cmdq_item = null_mut();
-        let mut created = false;
+/// Add a command to the message log, with the name of its client (and the user of the client if
+/// it is not the user of the server) and the key that made it.
+fn cmdq_add_message(item: CmdqItemId, cmd: &cmd) {
+    let Some((client, key)) = with_item(item, |item| (item.client, item.state.event.borrow().key))
+    else {
+        return;
+    };
+    let tmp = cmd.print();
 
-        let mut cmd = cmd_list_first(cmdlist);
-        if cmd.is_null() {
-            return cmdq_get_callback!(cmdq_empty_command, null_mut()).as_ptr();
-        }
+    // The name, the peer and the session of the client, if it has an entry.
+    let client = client.and_then(|c| {
+        with_state(|st| {
+            st.clients.with_any(c, |c| {
+                // SAFETY: the name of a client is null or a C string that lives as long as the
+                // client.
+                let name = client_name_of(&c.name);
+                (name.to_vec(), c.peer, c.session.is_some())
+            })
+        })
+    });
+    let Some((name, peer, has_session)) = client else {
+        server_add_message!("command: {}", _b(&tmp));
+        return;
+    };
 
-        if state.is_null() {
-            state = cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::empty());
-            created = true;
-        }
+    // The user of the peer, if it is not the user of the server.
+    let mut user = String::new();
+    if let Some(uid) = peer.and_then(proc_peer_uid)
+        && uid != uid_t::MAX
+        && uid != crate::sys::getuid()
+    {
+        user = match crate::libc::user_name(uid) {
+            Some(name) => format!("[{}]", _b(&name)),
+            None => "[unknown]".to_string(),
+        };
+    }
 
-        while !cmd.is_null() {
-            let entry = cmd_get_entry(cmd);
-
-            let item = xcalloc1::<cmdq_item>() as *mut cmdq_item;
-            (*item).name = format_nul!("[{}/{:p}]", entry.name, item,);
-            (*item).type_ = cmdq_type::CMDQ_COMMAND;
-
-            (*item).group = cmd_get_group(cmd);
-            (*item).state = cmdq_link_state(state);
-
-            (*item).cmdlist = cmdlist;
-            (*item).cmd = cmd;
-
-            (*cmdlist).references += 1;
-            // log_debug_!("cmdq_get_command: {} group {}", PercentS((*item).name), (*item).group,);
-
-            if first.is_null() {
-                first = item;
-            }
-            if !last.is_null() {
-                (*last).next = item;
-            }
-            last = item;
-
-            cmd = cmd_list_next(cmd);
-        }
-
-        if created {
-            cmdq_free_state(state);
-        }
-        first
+    if has_session && key != KEYC_NONE {
+        let key = key_string_lookup_key(key, 0);
+        server_add_message!("{}{} key {}: {}", _b(&name), user, _b(&key), _b(&tmp));
+    } else {
+        server_add_message!("{}{} command: {}", _b(&name), user, _b(&tmp));
     }
 }
 
-pub unsafe fn cmdq_find_flag(
-    item: *mut cmdq_item,
-    fs: *mut cmd_find_state,
-    flag: *const cmd_entry_flag,
-) -> cmd_retval {
-    unsafe {
-        if (*flag).flag == 0 {
-            cmd_find_from_client(fs, (*item).target_client, cmd_find_flags::empty());
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let value = args_get(cmd_get_args((*item).cmd), (*flag).flag);
-        if cmd_find_target(
-            fs,
-            item,
-            cstr_to_str_(value).as_deref(),
-            (*flag).type_,
-            (*flag).flags,
-        ) != 0
-        {
-            cmd_find_clear_state(fs, cmd_find_flags::empty());
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        cmd_retval::CMD_RETURN_NORMAL
+/// The state that a hook of an item takes as its target: the target of the item, else the current
+/// state of its state, else the state of the client. None if there is no state.
+fn cmdq_hook_state(item: CmdqItemId, client: Option<ClientId>) -> Option<cmd_find_state> {
+    let (target, current) = with_item(item, |item| (item.target, item.state.current.get()))?;
+    if target.is_valid() {
+        return Some(target);
     }
+    if current.is_valid() {
+        return Some(current);
+    }
+    cmd_find_state::from_client_id(client, cmd_find_flags::empty())
 }
 
-pub unsafe fn cmdq_add_message(item: *mut cmdq_item) {
-    unsafe {
-        let c = (*item).client;
-        let state = (*item).state;
-        let user;
-
-        let tmp = cmd_print((*item).cmd);
-        if !c.is_null() {
-            let uid = proc_get_peer_uid((*c).peer);
-            if uid != -1i32 as uid_t && uid != getuid() {
-                let pw = getpwuid(uid);
-                if !pw.is_null() {
-                    user = format_nul!("[{}]", _s((*pw).pw_name));
-                } else {
-                    user = xstrdup(c!("[unknown]")).as_ptr();
-                }
-            } else {
-                user = xstrdup(c!("")).as_ptr();
-            }
-            if !(*c).session.is_null() && (*state).event.key != KEYC_NONE {
-                let key = key_string_lookup_key((*state).event.key, 0);
-                server_add_message!("{}{} key {}: {}", _s((*c).name), _s(user), _s(key), _s(tmp));
-            } else {
-                server_add_message!("{}{} command: {}", _s((*c).name), _s(user), _s(tmp));
-            }
-            free_(user);
-        } else {
-            server_add_message!("command: {}", _s(tmp));
-        }
-        free_(tmp);
-    }
-}
-
-pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
+/// Run the command of an item: find its clients and its targets, run its exec, and fire the hooks
+/// (the "after" hook of the command, or "command-error"). The control client of the item gets the
+/// guard lines. It gives what the exec gives.
+fn cmdq_fire_command(id: CmdqItemId) -> cmd_retval {
     let __func__ = "cmdq_fire_command";
 
-    unsafe {
-        let name = cmdq_name((*item).client);
-        let state = (*item).state;
-        let cmd = (*item).cmd;
-        let args = cmd_get_args(cmd);
-        let entry = cmd_get_entry(cmd);
-        let tc;
-        let saved = (*item).client;
-        let mut retval;
-        let mut fs: cmd_find_state = zeroed();
-        let mut fsp: *mut cmd_find_state;
-        let mut quiet = 0;
-        let flags;
+    // The list keeps the command alive while it runs, also if the item goes.
+    let Some((saved, list, index, group, state_flags)) = with_item(id, |item| {
+        (
+            item.client,
+            item.cmdlist.clone(),
+            item.index,
+            item.group,
+            item.state.flags,
+        )
+    }) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let Some(cmd) = list.as_ref().and_then(|list| list.cmds.get(index)) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let entry = cmd.entry;
+    let name = QueueName(saved);
+    let control = state_flags.intersects(cmdq_state_flags::CMDQ_STATE_CONTROL);
+    // The client of the item while the command runs (the item has it, the command reads it).
+    let mut client = saved;
+    let mut quiet = 0;
+    let mut retval;
 
-        if !(*item).client.is_null() && (*(*item).client).flags.intersects(client_flag::DEAD) {
-            return cmd_retval::CMD_RETURN_ERROR;
+    if client.is_some_and(|c| client_flags_of(c).intersects(client_flag::DEAD)) {
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    'out: {
+        if CFG_FINISHED.load(atomic::Ordering::Acquire) {
+            cmdq_add_message(id, cmd);
+        }
+        if log_get_level() > 1 {
+            log_debug!("{} {}: ({}) {}", __func__, name, group, _b(&cmd.print()));
         }
 
-        'out: {
-            if CFG_FINISHED.load(atomic::Ordering::Acquire) {
-                cmdq_add_message(item);
-            }
-            if log_get_level() > 1 {
-                let tmp = cmd_print(cmd);
-                log_debug!("{} {}: ({}) {}", __func__, _s(name), (*item).group, _s(tmp));
-                free_(tmp);
-            }
+        cmdq_guard_id(id, c"begin", control);
 
-            flags = (*state)
-                .flags
-                .intersects(cmdq_state_flags::CMDQ_STATE_CONTROL);
-            cmdq_guard(item, c!("begin"), flags);
-
-            if (*item).client.is_null() {
-                (*item).client = cmd_find_client(item, None, 1);
-            }
-
-            if entry.flags.intersects(cmd_flag::CMD_CLIENT_CANFAIL) {
-                quiet = 1;
-            }
-            if entry.flags.intersects(cmd_flag::CMD_CLIENT_CFLAG) {
-                tc = cmd_find_client(item, cstr_to_str_(args_get_(args, 'c')).as_deref(), quiet);
-                if tc.is_null() && quiet == 0 {
-                    retval = cmd_retval::CMD_RETURN_ERROR;
-                    break 'out;
-                }
-            } else if entry.flags.intersects(cmd_flag::CMD_CLIENT_TFLAG) {
-                tc = cmd_find_client(item, cstr_to_str_(args_get_(args, 't')).as_deref(), quiet);
-                if tc.is_null() && quiet == 0 {
-                    retval = cmd_retval::CMD_RETURN_ERROR;
-                    break 'out;
-                }
-            } else {
-                tc = cmd_find_client(item, None, 1);
-            }
-            (*item).target_client = tc;
-
-            retval = cmdq_find_flag(item, &raw mut (*item).source, &entry.source);
-            if retval == cmd_retval::CMD_RETURN_ERROR {
-                break 'out;
-            }
-            retval = cmdq_find_flag(item, &raw mut (*item).target, &entry.target);
-            if retval == cmd_retval::CMD_RETURN_ERROR {
-                break 'out;
-            }
-
-            // log_debug_!("entry_name: {}", PercentS((*entry).name));
-
-            retval = (entry.exec)(cmd, item);
-            if retval == cmd_retval::CMD_RETURN_ERROR {
-                break 'out;
-            }
-
-            if entry.flags.intersects(cmd_flag::CMD_AFTERHOOK) {
-                fsp = if cmd_find_valid_state(&raw mut (*item).target) {
-                    &raw mut (*item).target
-                } else if cmd_find_valid_state(&raw mut (*(*item).state).current) {
-                    &raw mut (*(*item).state).current
-                } else if cmd_find_from_client(&raw mut fs, (*item).client, cmd_find_flags::empty())
-                    == 0
-                {
-                    &raw mut fs
-                } else {
-                    break 'out;
-                };
-                cmdq_insert_hook!((*fsp).s, item, fsp, "after-{}", entry.name);
+        if client.is_none() {
+            client = cmd_find_client(Some(id), None, 1);
+            if client.is_some() {
+                with_item_mut(id, |item| item.client = client);
             }
         }
 
-        (*item).client = saved;
+        if entry.flags.intersects(cmd_flag::CMD_CLIENT_CANFAIL) {
+            quiet = 1;
+        }
+        let flag = if entry.flags.intersects(cmd_flag::CMD_CLIENT_CFLAG) {
+            Some(b'c')
+        } else if entry.flags.intersects(cmd_flag::CMD_CLIENT_TFLAG) {
+            Some(b't')
+        } else {
+            None
+        };
+        let tc = if let Some(flag) = flag {
+            let value = cmd
+                .args
+                .flag_values(flag)
+                .last()
+                .and_then(args_value::as_bytes);
+            let tc = cmd_find_client(Some(id), value, quiet);
+            if tc.is_none() && quiet == 0 {
+                retval = cmd_retval::CMD_RETURN_ERROR;
+                break 'out;
+            }
+            tc
+        } else {
+            cmd_find_client(Some(id), None, 1)
+        };
+
+        // The item has the states before the exec runs (a failed source leaves the target as it
+        // was made, an empty state).
+        let mut source = cmd_find_state::EMPTY;
+        let mut target = cmd_find_state::EMPTY;
+        retval = cmdq_find_flag(id, cmd, tc, &mut source, &entry.source);
+        if retval != cmd_retval::CMD_RETURN_ERROR {
+            retval = cmdq_find_flag(id, cmd, tc, &mut target, &entry.target);
+        }
+        with_item_mut(id, |item| {
+            item.target_client = tc;
+            item.source = source;
+            item.target = target;
+        });
         if retval == cmd_retval::CMD_RETURN_ERROR {
-            fsp = null_mut();
-            if cmd_find_valid_state(&raw mut (*item).target) {
-                fsp = &raw mut (*item).target;
-            } else if cmd_find_valid_state(&raw mut (*(*item).state).current) {
-                fsp = &raw mut (*(*item).state).current;
-            } else if cmd_find_from_client(&raw mut fs, (*item).client, cmd_find_flags::empty())
-                == 0
-            {
-                fsp = &raw mut fs;
-            }
-            cmdq_insert_hook!(
-                if !fsp.is_null() { (*fsp).s } else { null_mut() },
-                item,
-                fsp,
-                "command-error"
-            );
-            cmdq_guard(item, c!("error"), flags);
-        } else {
-            cmdq_guard(item, c!("end"), flags);
+            break 'out;
         }
-        retval
+
+        // log_debug_!("entry_name: {}", PercentS((*entry).name));
+
+        let CmdExec::Safe(exec) = entry.exec;
+        retval = exec(cmd, id);
+        if retval == cmd_retval::CMD_RETURN_ERROR {
+            break 'out;
+        }
+
+        if entry.flags.intersects(cmd_flag::CMD_AFTERHOOK) {
+            let Some(fs) = cmdq_hook_state(id, client) else {
+                break 'out;
+            };
+            cmdq_insert_hook_id(id, Some(&fs), format_args!("after-{}", entry.name));
+        }
+    }
+
+    if client != saved {
+        with_item_mut(id, |item| item.client = saved);
+    }
+    if retval == cmd_retval::CMD_RETURN_ERROR {
+        let fs = cmdq_hook_state(id, saved);
+        cmdq_insert_hook_id(id, fs.as_ref(), format_args!("command-error"));
+        cmdq_guard_id(id, c"error", control);
+    } else {
+        cmdq_guard_id(id, c"end", control);
+    }
+    retval
+}
+
+/// Make an item in the slab that is not in a queue yet. The caller sets its state, command and
+/// callback.
+fn cmdq_new_item(
+    name: &'static str,
+    type_: cmdq_type,
+    group: u32,
+    state: Rc<cmdq_state>,
+) -> CmdqItemId {
+    let id = with_state(|st| st.cmdq_items.reserve());
+    let item = Box::new(cmdq_item::new(name, type_, group, state));
+    with_state(|st| st.cmdq_items.insert(id, item));
+    id
+}
+
+/// Make an item that runs a callback in the order of the commands. The callback runs once, and
+/// it owns what it uses: that goes with it after the call, or if the item is removed before. The
+/// item has a state of its own and is not in a queue yet.
+pub fn cmdq_new_callback(
+    name: &'static str,
+    callback: impl FnOnce(CmdqItemId) -> cmd_retval + 'static,
+) -> CmdqItemId {
+    let state = Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty()));
+    let id = cmdq_new_item(name, cmdq_type::CMDQ_CALLBACK, 0, state);
+    with_state(|st| {
+        st.cmdq_items
+            .with_mut(id, |item| item.callback = Some(Box::new(callback)))
+    });
+    id
+}
+
+/// Run the callback of an item. An item that has none (or is gone) does nothing.
+fn cmdq_fire_callback(id: CmdqItemId) -> cmd_retval {
+    let callback = with_state(|st| st.cmdq_items.with_mut(id, |item| item.callback.take()));
+    match callback.flatten() {
+        Some(callback) => callback(id),
+        None => cmd_retval::CMD_RETURN_NORMAL,
     }
 }
 
-pub unsafe fn cmdq_get_callback1(name: &str, cb: cmdq_cb, data: *mut u8) -> NonNull<cmdq_item> {
-    let item = xcalloc_::<cmdq_item>(1).as_ptr();
-
-    unsafe {
-        (*item).name = format_nul!("[{}/{:p}]", name, item);
-        (*item).type_ = cmdq_type::CMDQ_CALLBACK;
-
-        (*item).group = 0;
-        (*item).state = cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::empty());
-
-        (*item).cb = cb;
-        (*item).data = data as _;
-
-        NonNull::new_unchecked(item)
-    }
-}
-
-pub unsafe fn cmdq_error_callback(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
-    let error = data as *mut u8;
-
-    unsafe {
-        cmdq_error!(item, "{}", _s(error));
-        free_(error);
-    }
-
-    cmd_retval::CMD_RETURN_NORMAL
-}
-
-pub unsafe fn cmdq_get_error(error: *const u8) -> NonNull<cmdq_item> {
-    unsafe { cmdq_get_callback!(cmdq_error_callback, xstrdup(error).as_ptr()) }
-}
-
-pub unsafe fn cmdq_fire_callback(item: *mut cmdq_item) -> cmd_retval {
-    unsafe { ((*item).cb.unwrap())(item, (*item).data) }
-}
-
-pub unsafe fn cmdq_next(c: *mut client) -> u32 {
+/// Run the items of a queue (`None` for the global queue) from the front, until one waits or the
+/// queue is empty. The front item is read again at each step, as the commands add and remove
+/// items. It gives the number of items that ran.
+pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
     let __func__ = "cmdq_next";
-    static mut NUMBER: u32 = 0;
     let mut items = 0;
-    let mut retval: cmd_retval;
+    let name = QueueName(queue);
 
-    unsafe {
-        let queue = cmdq_get(c);
-        let name = cmdq_name(c);
+    let Some(first) = with_queue(queue, |q| q.list.front().copied()) else {
+        return 0;
+    };
+    // Too noisy to log that the queue is empty or that it waits.
+    let waiting = with_state(|st| {
+        st.cmdq_items
+            .with(first, |item| item.flags & CMDQ_WAITING != 0)
+    });
+    if waiting == Some(true) {
+        return 0;
+    }
 
-        'waiting: {
-            if tailq_empty(&raw mut (*queue).list) {
-                // log_debug!("{} {}: empty", __func__, _s(name));
-                return 0;
-            }
-            if (*tailq_first(&raw mut (*queue).list)).flags & CMDQ_WAITING != 0 {
-                // Too noisy:
-                // log_debug!("{} {}: waiting", __func__, _s(name));
-                return 0;
-            }
+    log_debug!("{} {}: enter", __func__, name);
+    loop {
+        let item = with_queue(queue, |q| {
+            q.item = q.list.front().copied();
+            q.item
+        });
+        let Some(item) = item else {
+            break;
+        };
+        let Some((type_, flags)) =
+            with_state(|st| st.cmdq_items.with(item, |item| (item.type_, item.flags)))
+        else {
+            break;
+        };
+        log_debug!(
+            "{} {}: {} ({}), flags {}",
+            __func__,
+            name,
+            LogItem(item),
+            type_ as i32,
+            flags
+        );
 
-            log_debug!("{} {}: enter", __func__, _s(name));
-            loop {
-                (*queue).item = tailq_first(&raw mut (*queue).list);
-                let item = (*queue).item;
-                if item.is_null() {
-                    break;
-                }
-                log_debug!(
-                    "{} {}: {} ({}), flags {}",
-                    __func__,
-                    _s(name),
-                    _s((*item).name),
-                    (*item).type_ as i32,
-                    (*item).flags
-                );
-
-                if (*item).flags & CMDQ_WAITING != 0 {
-                    break 'waiting;
-                }
-
-                if !(*item).flags & CMDQ_FIRED != 0 {
-                    (*item).time = libc::time(null_mut());
-                    NUMBER += 1;
-                    (*item).number = NUMBER;
-
-                    match (*item).type_ {
-                        cmdq_type::CMDQ_COMMAND => {
-                            retval = cmdq_fire_command(item);
-
-                            if retval == cmd_retval::CMD_RETURN_ERROR {
-                                cmdq_remove_group(item);
-                            }
-                        }
-                        cmdq_type::CMDQ_CALLBACK => retval = cmdq_fire_callback(item),
-                    }
-                    (*item).flags |= CMDQ_FIRED;
-
-                    if retval == cmd_retval::CMD_RETURN_WAIT {
-                        (*item).flags |= CMDQ_WAITING;
-                        break 'waiting;
-                    }
-                    items += 1;
-                }
-                cmdq_remove(item);
-            }
-            (*queue).item = null_mut();
-
-            log_debug!("{} {}: exit (empty)", __func__, _s(name));
+        if flags & CMDQ_WAITING != 0 {
+            log_debug!("{} {}: exit (wait)", __func__, name);
             return items;
-        } // 'waiting
-        // waiting:
-        log_debug!("{} {}: exit (wait)", __func__, _s(name));
-        items
-    }
-}
-
-pub unsafe fn cmdq_running(c: *mut client) -> *mut cmdq_item {
-    unsafe {
-        let queue = cmdq_get(c);
-
-        if (*queue).item.is_null() {
-            return null_mut();
-        }
-        if (*(*queue).item).flags & CMDQ_WAITING != 0 {
-            return null_mut();
-        }
-        (*queue).item
-    }
-}
-
-pub unsafe fn cmdq_guard(item: *mut cmdq_item, guard: *const u8, flags: bool) {
-    unsafe {
-        let c = (*item).client;
-        let t = (*item).time;
-        let number = (*item).number;
-
-        if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
-            control_write_guard(c, guard, t, number, flags as i32);
-        }
-    }
-}
-
-pub unsafe fn cmdq_print_data(item: *mut cmdq_item, evb: *mut evbuffer) {
-    unsafe {
-        server_client_print((*item).client, 1, evb);
-    }
-}
-
-macro_rules! cmdq_print {
-   ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_queue::cmdq_print_($item, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmdq_print;
-pub unsafe fn cmdq_print_(item: *mut cmdq_item, args: std::fmt::Arguments) {
-    unsafe { cmdq_print_bytes(item, args.to_string().as_bytes()) }
-}
-
-/// Print a message as it is, without a check that it is valid UTF-8.
-pub unsafe fn cmdq_print_bytes(item: *mut cmdq_item, msg: &[u8]) {
-    unsafe {
-        let evb = evbuffer_new();
-        if evb.is_null() {
-            fatalx("out of memory");
         }
 
-        evbuffer_add(evb, msg.as_ptr().cast(), msg.len());
+        if !flags & CMDQ_FIRED != 0 {
+            let time = libc::time(null_mut());
+            let number = cmdq_next_number();
+            with_state(|st| {
+                st.cmdq_items.with_mut(item, |item| {
+                    item.time = time;
+                    item.number = number;
+                })
+            });
 
-        cmdq_print_data(item, evb);
-        evbuffer_free(evb);
-    }
-}
+            let retval = match type_ {
+                cmdq_type::CMDQ_COMMAND => {
+                    let retval = cmdq_fire_command(item);
 
-macro_rules! cmdq_error {
-   ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_queue::cmdq_error_($item, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmdq_error;
-pub unsafe fn cmdq_error_(item: *mut cmdq_item, args: std::fmt::Arguments) {
-    unsafe { cmdq_error_bytes(item, args.to_string().as_bytes()) }
-}
-
-/// Report an error. A client that gets the text on its output (not in the status line) gets
-/// the bytes as they are, also when they are not valid UTF-8.
-pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
-    unsafe {
-        let c = (*item).client;
-        let cmd = (*item).cmd;
-        let mut file = null();
-        let line = AtomicU32::new(0);
-
-        let mut msg = Vec::with_capacity(text.len() + 1);
-        msg.extend_from_slice(text);
-        msg.push(b'\0');
-        let mut msg = msg.leak().as_mut_ptr();
-
-        log_debug!("cmdq_error: {}", _s(msg));
-
-        if c.is_null() {
-            cmd_get_source(cmd, &raw mut file, &line);
-            if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
-                if let Some(file) = cstr_bytes(file) {
-                    let line = line.into_inner().to_string();
-                    cfg_add_cause_bytes(&[file, b":", line.as_bytes(), b": ", text].concat());
-                } else {
-                    cfg_add_cause_bytes(text);
+                    if retval == cmd_retval::CMD_RETURN_ERROR {
+                        cmdq_remove_group_id(item);
+                    }
+                    retval
                 }
-            } else if let Some(file) = cstr_bytes(file) {
-                let line = line.into_inner().to_string();
-                server_add_message_bytes(
-                    &[b"message: ", file, b":", line.as_bytes(), b": ", text].concat(),
-                );
+                cmdq_type::CMDQ_CALLBACK => cmdq_fire_callback(item),
+            };
+            let waits = retval == cmd_retval::CMD_RETURN_WAIT;
+            with_state(|st| {
+                st.cmdq_items.with_mut(item, |item| {
+                    item.flags |= CMDQ_FIRED;
+                    if waits {
+                        item.flags |= CMDQ_WAITING;
+                    }
+                })
+            });
+
+            if waits {
+                log_debug!("{} {}: exit (wait)", __func__, name);
+                return items;
+            }
+            items += 1;
+        }
+        cmdq_remove_id(item);
+    }
+    with_queue(queue, |q| q.item = None);
+
+    log_debug!("{} {}: exit (empty)", __func__, name);
+    items
+}
+
+/// The item that runs now in a queue (`None` for the global queue), or none if no item runs or
+/// the item waits.
+pub fn cmdq_running_in(queue: Option<ClientId>) -> Option<CmdqItemId> {
+    let item = with_queue(queue, |q| q.item)?;
+    let waiting = with_state(|st| {
+        st.cmdq_items
+            .with(item, |item| item.flags & CMDQ_WAITING != 0)
+    })?;
+    (!waiting).then_some(item)
+}
+
+/// Write a guard line (`begin`, `end` or `error`) for an item to its client, if the client is a
+/// control client. `flags` is the flag of the line (the control state of the item).
+pub fn cmdq_guard_id(item: CmdqItemId, guard: &CStr, flags: bool) {
+    let Some((Some(c), time, number)) =
+        with_item(item, |item| (item.client, item.time, item.number))
+    else {
+        return;
+    };
+    if client_flags_of(c).intersects(client_flag::CONTROL) {
+        control_write_guard(c, guard.to_bytes(), time, number, flags as i32);
+    }
+}
+
+macro_rules! cmdq_print_id {
+   ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
+        crate::cmd_::cmd_queue::cmdq_print_id_($item, format_args!($fmt $(, $args)*))
+    };
+}
+pub(crate) use cmdq_print_id;
+
+/// Print a message to the client of an item.
+pub fn cmdq_print_id_(item: CmdqItemId, args: std::fmt::Arguments) {
+    cmdq_print_bytes_id(item, args.to_string().as_bytes());
+}
+
+/// Print a message as it is, without a check that it is valid UTF-8: to the standard output of
+/// the client of the item, to its control output, or to the view mode of its pane.
+pub fn cmdq_print_bytes_id(item: CmdqItemId, msg: &[u8]) {
+    server_client_print(cmdq_get_client_id(item), true, msg);
+}
+
+macro_rules! cmdq_error_id {
+   ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
+        crate::cmd_::cmd_queue::cmdq_error_id_($item, format_args!($fmt $(, $args)*))
+    };
+}
+pub(crate) use cmdq_error_id;
+
+/// Report an error of the command of an item.
+pub fn cmdq_error_id_(item: CmdqItemId, args: std::fmt::Arguments) {
+    cmdq_error_bytes_id(item, args.to_string().as_bytes());
+}
+
+/// Report an error of the command of an item.
+///
+/// - An item with no client gives the text to the cause list of the config file (while it loads)
+///   or to the message log, with the file and the line of its command.
+/// - A client with no session, or a control client, gets the text on its output, and the log has
+///   it too. A client that is not UTF-8 gets `_` for each character that is not ASCII. The
+///   bytes go as they are, also when they are not valid UTF-8.
+/// - Any other client gets the text in its status line, with the first letter in upper case.
+///
+/// A callback item has no command, so it has no file and no line (C reads a null command). It
+/// cannot reach the first case: each callback that gives an error (`cmdq_get_error`, and the
+/// read-only callbacks of the server and of the key bindings) is appended to the queue of a
+/// client, so its item has that client.
+pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
+    // The file and the line of the command. C reads a null command (an item of a callback) here
+    // as if it were a command.
+    let Some((client, file, line)) = with_item(item, |item| {
+        let cmd = item.cmdlist.as_ref().and_then(|l| l.cmds.get(item.index));
+        (
+            item.client,
+            cmd.and_then(|cmd| cmd.file.clone()),
+            cmd.map_or(0, |cmd| cmd.line),
+        )
+    }) else {
+        return;
+    };
+    let file = file.as_deref();
+
+    log_debug!("cmdq_error: {}", _b(text));
+
+    // The flags, the session and the name of the client, if it has an entry.
+    let client = client.and_then(|c| {
+        with_state(|st| {
+            st.clients.with_any(c, |client| {
+                // SAFETY: the name of a client is null or a C string that lives as long as the
+                // client.
+                let name = client_name_of(&client.name);
+                (c, client.flags, client.session.is_none(), name.to_vec())
+            })
+        })
+    });
+
+    let Some((c, flags, no_session, name)) = client else {
+        if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
+            if let Some(file) = file {
+                let line = line.to_string();
+                cfg_add_cause_bytes(&[file, b":", line.as_bytes(), b": ", text].concat());
             } else {
-                server_add_message_bytes(&[b"message: ", text].concat());
+                cfg_add_cause_bytes(text);
             }
-        } else if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
-            let name = cstr_bytes((*c).name).unwrap_or(b"(null)");
-            server_add_message_bytes(&[name, b" message: ", text].concat());
-            if !(*c).flags.intersects(client_flag::UTF8) {
-                let tmp = msg;
-                msg = utf8_sanitize(tmp);
-                free_(tmp);
-            }
-            // SAFETY: msg is NUL-terminated.
-            let mut line = CStr::from_ptr(msg.cast()).to_bytes().to_vec();
-            if (*c).flags.intersects(client_flag::CONTROL) {
-                control_write_bytes(c, &line);
-            } else {
-                line.push(b'\n');
-                file_error_buffer(c, line.as_mut_ptr().cast(), line.len());
-            }
-            (*c).retval = 1;
+        } else if let Some(file) = file {
+            let line = line.to_string();
+            server_add_message_bytes(
+                &[b"message: ", file, b":", line.as_bytes(), b": ", text].concat(),
+            );
         } else {
-            let mut upper = text.to_vec();
-            if let Some(first) = upper.first_mut() {
-                first.make_ascii_uppercase();
-            }
-            status_message_set_bytes(c, -1, 1, false, false, &upper);
+            server_add_message_bytes(&[b"message: ", text].concat());
+        }
+        return;
+    };
+
+    if no_session || flags.intersects(client_flag::CONTROL) {
+        server_add_message_bytes(&[name.as_slice(), b" message: ", text].concat());
+        // C writes the text up to its first NUL.
+        let mut line = if flags.intersects(client_flag::UTF8) {
+            until_nul(text).to_vec()
+        } else {
+            utf8_sanitize(until_nul(text))
+        };
+        if flags.intersects(client_flag::CONTROL) {
+            control_write_bytes(c, &line);
+        } else {
+            line.push(b'\n');
+            file_error_bytes(c, &line);
+        }
+        with_state(|st| st.clients.with_mut_any(c, |client| client.retval = 1));
+    } else {
+        let mut upper = text.to_vec();
+        if let Some(first) = upper.first_mut() {
+            first.make_ascii_uppercase();
+        }
+        status_message_set_id(Some(c), -1, 1, false, false, &upper);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The numbers of the callbacks that ran, in order.
+        static RAN: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// An item that records `n` when it runs.
+    fn callback(n: usize) -> CmdqItemId {
+        cmdq_new_callback("record", move |_| {
+            RAN.with_borrow_mut(|ran| ran.push(n));
+            cmd_retval::CMD_RETURN_NORMAL
+        })
+    }
+
+    fn ran() -> Vec<usize> {
+        RAN.with_borrow_mut(std::mem::take)
+    }
+
+    fn queue_len(queue: Option<ClientId>) -> usize {
+        with_queue(queue, |q| q.list.len())
+    }
+
+    /// Items in a chain go in the queue in the order of the chain, an insert puts a chain after
+    /// an item, and the items run from the front and are gone after they ran.
+    #[test]
+    fn items_run_in_queue_order() {
+        let (a, b) = (callback(1), callback(2));
+        assert_eq!(cmdq_append_id(None, a), Some(a));
+        assert_eq!(cmdq_append_id(None, b), Some(b));
+
+        // A chain of two: the first item names the second.
+        let (c, d) = (callback(3), callback(4));
+        with_state(|st| st.cmdq_items.with_mut(c, |item| item.next = Some(d)));
+        assert_eq!(cmdq_insert_after_id(a, c), Some(d));
+        assert_eq!(queue_len(None), 4);
+
+        assert_eq!(cmdq_next_in(None), 4);
+        assert_eq!(ran(), [1, 3, 4, 2]);
+        assert_eq!(queue_len(None), 0);
+        for id in [a, b, c, d] {
+            assert!(!cmdq_item_exists(id));
+        }
+    }
+
+    /// The ID of an item that is gone does not find the item that takes its slot.
+    #[test]
+    fn id_of_a_removed_item_is_dead() {
+        let a = callback(1);
+        assert!(cmdq_item_exists(a));
+
+        cmdq_append_id(None, a);
+        cmdq_remove_id(a);
+        assert!(!cmdq_item_exists(a));
+        assert_eq!(queue_len(None), 0);
+
+        let b = callback(2);
+        assert_ne!(a, b);
+        assert!(!cmdq_item_exists(a));
+        assert!(cmdq_item_exists(b));
+        cmdq_append_id(None, b);
+        cmdq_remove_id(b);
+    }
+
+    /// A second `with_mut` on the slab while one runs would give two references to an item.
+    #[test]
+    #[should_panic(expected = "with_mut: table already borrowed")]
+    fn nested_with_mut_on_the_slab_panics() {
+        let a = callback(1);
+        with_state(|st| {
+            st.cmdq_items
+                .with_mut(a, |_| st.cmdq_items.with_mut(a, |_| ()))
+        });
+    }
+
+    /// The slots of the slab are borrowed while a scope runs, so a new item inside it panics.
+    #[test]
+    #[should_panic(expected = "already borrowed")]
+    fn new_item_inside_a_scope_of_the_slab_panics() {
+        let a = callback(1);
+        with_state(|st| {
+            st.cmdq_items.with(a, |_| {
+                callback(2);
+            })
+        });
+    }
+
+    /// The remove of an item inside a scope would free an item that the scope holds.
+    #[test]
+    #[should_panic(expected = "remove: a with or with_mut is active")]
+    fn remove_inside_a_scope_of_the_slab_panics() {
+        let a = callback(1);
+        with_state(|st| st.cmdq_items.with(a, |_| cmdq_remove_id(a)));
+    }
+
+    /// A callback owns what it uses: it runs once and drops it after the call, and an item that
+    /// is removed before it ran drops it too.
+    #[test]
+    fn callback_owns_its_data() {
+        let count = Rc::new(std::cell::Cell::new(0));
+
+        let held = Rc::clone(&count);
+        let ran_item = cmdq_new_callback("owned", move |_| {
+            held.set(held.get() + 1);
+            cmd_retval::CMD_RETURN_NORMAL
+        });
+        assert_eq!(Rc::strong_count(&count), 2);
+        cmdq_append_id(None, ran_item);
+        assert_eq!(cmdq_next_in(None), 1);
+        assert_eq!(count.get(), 1);
+        assert_eq!(Rc::strong_count(&count), 1);
+
+        let held = Rc::clone(&count);
+        let removed = cmdq_new_callback("removed", move |_| {
+            held.set(held.get() + 1);
+            cmd_retval::CMD_RETURN_NORMAL
+        });
+        assert_eq!(Rc::strong_count(&count), 2);
+        cmdq_append_id(None, removed);
+        cmdq_remove_id(removed);
+        assert_eq!(Rc::strong_count(&count), 1);
+        assert_eq!(count.get(), 1);
+    }
+
+    /// An item that waits stops the queue until it continues.
+    #[test]
+    fn waiting_item_stops_the_queue() {
+        let waiter = cmdq_new_callback("wait", |_| cmd_retval::CMD_RETURN_WAIT);
+        let after = callback(5);
+        cmdq_append_id(None, waiter);
+        cmdq_append_id(None, after);
+
+        assert_eq!(cmdq_next_in(None), 0);
+        assert_eq!(cmdq_running_in(None), None);
+        assert_eq!(cmdq_next_in(None), 0);
+        assert!(ran().is_empty());
+
+        cmdq_continue_id(waiter);
+        assert_eq!(cmdq_next_in(None), 1);
+        assert_eq!(ran(), [5]);
+    }
+
+    /// The number of an item wraps at 2^32, as the C `u_int` counter does (a debug build stops
+    /// on an overflow that is not wrapping).
+    #[test]
+    fn number_of_an_item_wraps() {
+        fn record_number(item: CmdqItemId) -> cmd_retval {
+            let number = with_item(item, |item| item.number).unwrap_or_default();
+            RAN.with_borrow_mut(|ran| ran.push(number as usize));
+            cmd_retval::CMD_RETURN_NORMAL
         }
 
-        free_(msg);
+        with_state(|st| st.cmdq_number.set(u32::MAX - 1));
+        for _ in 0..4 {
+            cmdq_append_id(None, cmdq_new_callback("number", record_number));
+        }
+        assert_eq!(cmdq_next_in(None), 4);
+        assert_eq!(ran(), [u32::MAX as usize, 0, 1, 2]);
+    }
+
+    /// A state with no event has no key and no object. A copy keeps the flags and the event, and
+    /// the items of a group share one state.
+    #[test]
+    fn state_copy_and_references() {
+        let flags = cmdq_state_flags::CMDQ_STATE_NOHOOKS;
+        let state = cmdq_state::new(None, None, flags);
+        assert_eq!(state.event.borrow().key, KEYC_NONE);
+        assert!(state.current.get().is_empty());
+
+        let copy = state.copy(None);
+        assert!(copy.flags == flags);
+        assert_eq!(copy.event.borrow().key, KEYC_NONE);
+
+        // The items of a group share the state: a write of one is seen by the other.
+        let shared = Rc::new(state);
+        let one_id = cmdq_new_item("one", cmdq_type::CMDQ_CALLBACK, 0, Rc::clone(&shared));
+        let two_id = cmdq_new_item("two", cmdq_type::CMDQ_CALLBACK, 0, Rc::clone(&shared));
+        let mut current = cmd_find_state::EMPTY;
+        current.idx = 7;
+        cmdq_set_current_id(one_id, current);
+        assert_eq!(cmdq_get_current_id(two_id).idx, 7);
+        cmdq_remove_id(one_id);
+        cmdq_remove_id(two_id);
+        assert_eq!(Rc::strong_count(&shared), 1);
+
+        let shared = Rc::new(cmdq_state::new(None, None, flags));
+        let item = callback(0);
+        assert!(cmdq_get_flags_id(item).is_empty());
+        let second = shared.copy(None);
+        assert!(second.flags == flags);
+        drop(shared);
+        cmdq_remove_id(item);
     }
 }

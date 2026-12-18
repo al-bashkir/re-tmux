@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -28,130 +29,113 @@ pub static CMD_SHOW_ENVIRONMENT_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_show_environment_exec,
+    exec: CmdExec::Safe(cmd_show_environment_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_show_environment_escape(envent: *const environ_entry) -> *mut u8 {
-    unsafe {
-        let mut value = transmute_ptr((*envent).value);
-        let ret: *mut u8 = xmalloc(strlen(value) * 2 + 1).as_ptr().cast(); // at most twice the size
-        let mut out = ret;
-
-        let mut c;
-        while {
-            c = *value;
-            value = value.add(1);
-            c != b'\0'
-        } {
-            // POSIX interprets $ ` " and \ in double quotes.
-            if c == b'$' || c == b'`' || c == b'"' || c == b'\\' {
-                *out = b'\\' as _;
-                out = out.add(1);
-            }
-            *out = c;
-            out = out.add(1);
+/// The value in double quotes for a POSIX shell: it puts a backslash before `$`, a backtick,
+/// `"` and `\`.
+fn cmd_show_environment_escape(value: &[u8]) -> Vec<u8> {
+    let mut ret = Vec::with_capacity(value.len() * 2);
+    for &c in value {
+        if matches!(c, b'$' | b'`' | b'"' | b'\\') {
+            ret.push(b'\\');
         }
-        *out = b'\0';
-
-        ret
+        ret.push(c);
     }
+    ret
 }
 
-unsafe fn cmd_show_environment_print(
-    self_: *mut cmd,
-    item: *mut cmdq_item,
-    envent: *mut environ_entry,
-) {
-    unsafe {
-        let args = cmd_get_args(self_);
+/// The line of a variable, or none if -h does not show it. The name and the value are printed with
+/// their bytes as they are.
+fn cmd_show_environment_line(args: &args, envent: &EnvironEntry) -> Option<Vec<u8>> {
+    let hidden = envent.flags.intersects(ENVIRON_HIDDEN);
+    if args.has(b'h') != hidden {
+        return None;
+    }
 
-        if !args_has(args, 'h') && (*envent).flags.intersects(ENVIRON_HIDDEN) {
-            return;
-        }
-        if args_has(args, 'h') && !(*envent).flags.intersects(ENVIRON_HIDDEN) {
-            return;
-        }
-
-        // The name and the value are printed with their bytes as they are.
-        let name = CStr::from_ptr((*envent).name.unwrap().as_ptr().cast()).to_bytes();
-
-        if !args_has(args, 's') {
-            let mut line = Vec::new();
-            if let Some(value) = (*envent).value {
-                line.extend_from_slice(name);
-                line.push(b'=');
-                line.extend_from_slice(CStr::from_ptr(value.as_ptr().cast()).to_bytes());
-            } else {
-                line.push(b'-');
-                line.extend_from_slice(name);
-            }
-            cmdq_print_bytes(item, &line);
-            return;
-        }
-
-        let mut line = Vec::new();
-        if (*envent).value.is_some() {
-            let escaped = cmd_show_environment_escape(envent);
+    let name = envent.name();
+    let mut line = Vec::new();
+    if !args.has(b's') {
+        if let Some(value) = envent.value() {
             line.extend_from_slice(name);
-            line.extend_from_slice(b"=\"");
-            line.extend_from_slice(CStr::from_ptr(escaped.cast()).to_bytes());
-            line.extend_from_slice(b"\"; export ");
-            line.extend_from_slice(name);
-            line.push(b';');
-            free_(escaped);
+            line.push(b'=');
+            line.extend_from_slice(value);
         } else {
-            line.extend_from_slice(b"unset ");
+            line.push(b'-');
             line.extend_from_slice(name);
-            line.push(b';');
         }
-        cmdq_print_bytes(item, &line);
+        return Some(line);
     }
+
+    if let Some(value) = envent.value() {
+        line.extend_from_slice(name);
+        line.extend_from_slice(b"=\"");
+        line.extend_from_slice(&cmd_show_environment_escape(value));
+        line.extend_from_slice(b"\"; export ");
+        line.extend_from_slice(name);
+        line.push(b';');
+    } else {
+        line.extend_from_slice(b"unset ");
+        line.extend_from_slice(name);
+        line.push(b';');
+    }
+    Some(line)
 }
 
-unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let name = args_string(args, 0);
+fn cmd_show_environment_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let name = args.string(0).map(CStr::to_bytes);
 
-        let mut tflag = args_get_(args, 't');
-        if !tflag.is_null() && (*target).s.is_null() {
-            cmdq_error!(item, "no such session: {}", _s(tflag));
+    let tflag = args.flag_values(b't').last().and_then(args_value::as_bytes);
+    if let Some(tflag) = tflag
+        && target.s.is_none()
+    {
+        cmdq_error_bytes_id(item, &[b"no such session: ", tflag].concat());
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let session = if args.has(b'g') {
+        None
+    } else {
+        let Some(s) = target.s else {
+            match tflag {
+                Some(tflag) => cmdq_error_bytes_id(item, &[b"no such session: ", tflag].concat()),
+                None => cmdq_error_id!(item, "no current session"),
+            }
             return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let env: *mut environ = if args_has(args, 'g') {
-            GLOBAL_ENVIRON
-        } else {
-            if (*target).s.is_null() {
-                tflag = args_get_(args, 't');
-                if !tflag.is_null() {
-                    cmdq_error!(item, "no such session: {}", _s(tflag));
-                } else {
-                    cmdq_error!(item, "no current session");
-                }
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            (*(*target).s).environ
         };
+        Some(s)
+    };
 
-        let mut envent;
-        if !name.is_null() {
-            envent = environ_find(env, name);
-            if envent.is_null() {
-                cmdq_error!(item, "unknown variable: {}", _s(name));
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            cmd_show_environment_print(self_, item, envent);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
+    // The lines are made inside the environment and printed after it: printing is server code.
+    let lines = |env: &mut Environ| match name {
+        Some(name) => env.find(name).map(|envent| {
+            cmd_show_environment_line(args, envent)
+                .into_iter()
+                .collect()
+        }),
+        None => Some(
+            env.iter()
+                .filter_map(|envent| cmd_show_environment_line(args, envent))
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let lines = match session {
+        Some(s) => with_session_environ(s, lines),
+        None => with_global_environ(lines),
+    };
+    let Some(lines) = lines.unwrap_or(Some(Vec::new())) else {
+        cmdq_error_bytes_id(
+            item,
+            &[b"unknown variable: ", name.unwrap_or_default()].concat(),
+        );
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
 
-        envent = environ_first(env);
-        while !envent.is_null() {
-            cmd_show_environment_print(self_, item, envent);
-            envent = environ_next(envent);
-        }
-        cmd_retval::CMD_RETURN_NORMAL
+    for line in lines {
+        cmdq_print_bytes_id(item, &line);
     }
+    cmd_retval::CMD_RETURN_NORMAL
 }

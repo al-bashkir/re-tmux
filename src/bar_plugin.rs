@@ -2,10 +2,10 @@
 //! `@bar-plugin-<word>-command` runs that command in the background and shows its output as a
 //! block (see `bar.rs`).
 //!
-//! The runs are old `job_run` jobs, one for each (name, expanded command) of the whole server, so
-//! many clients and many panes share them. A job callback gets the ID of its entry (IDs are never
-//! reused) and looks the entry up when it runs: an entry that was tidied away is not found, and
-//! the callback does nothing. The output is that of `#()`: while the command runs, its latest
+//! The runs are jobs, one for each (name, expanded command) of the whole server, so many clients
+//! and many panes share them. The handler of a job has the ID of its entry (IDs are never reused)
+//! and looks the entry up when it runs: an entry that was tidied away is not found, and the
+//! handler does nothing. The output is that of `#()`: while the command runs, its latest
 //! full line; when it ends, its first line (or all of it if it has no newline). The text is cut at
 //! the first NUL and to 1024 bytes, and the input buffer of the job is drained at each read, so
 //! a command with no end of line and no end cannot fill the memory.
@@ -16,13 +16,15 @@
 //! An entry that no bar showed for 60 seconds is removed and its process is stopped
 //! (`RETMUX_TEST_BAR_TIDY` is that age in seconds, for a regress script). The tidy runs when a bar
 //! is built and from the hourly tidy of the server.
-use crate::agent_sidebar::client_options;
+#![forbid(unsafe_code)]
+
+use crate::agent_sidebar::ClientOptions;
 use crate::bar_data::{number_option, padded};
 use crate::libc::{WEXITSTATUS, WIFEXITED};
-use crate::options_::options_get_user;
 use crate::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -245,7 +247,7 @@ enum Mode {
 
 /// One command with its expanded text: the run, and what it printed.
 struct Entry {
-    /// Never reused; a job gets it as its data.
+    /// Never reused; the handler of a job gets it.
     id: u64,
     name: Vec<u8>,
     command: Vec<u8>,
@@ -254,8 +256,8 @@ struct Entry {
     buf: Vec<u8>,
     /// Tool mode: the result of the last run that ended.
     result: Option<ToolResult>,
-    /// The running job, or null.
-    job: *mut job,
+    /// The running job, if any.
+    job: Option<JobId>,
     last_start: Option<Instant>,
     last_use: Instant,
     /// The text of the command, or None before the first output of the first run.
@@ -276,7 +278,7 @@ impl Entry {
             mode,
             buf: Vec::new(),
             result: None,
-            job: null_mut(),
+            job: None,
             last_start: None,
             last_use: now,
             text: None,
@@ -352,7 +354,7 @@ impl Table {
     /// its own, else the last one of its word.
     fn tool_shown(&mut self, id: u64, now: Instant) -> Option<ToolResult> {
         let entry = self.entries.iter().find(|e| e.id == id)?;
-        if is_overdue(entry.last_start, !entry.job.is_null(), now, TOOL_TIMEOUT) {
+        if is_overdue(entry.last_start, entry.job.is_some(), now, TOOL_TIMEOUT) {
             return Some(ToolResult {
                 exit: None,
                 output: Vec::new(),
@@ -369,12 +371,12 @@ impl Table {
     }
 
     /// Remove the entries that are stale at `now`; give their running jobs, to be freed.
-    fn take_stale(&mut self, now: Instant, age: Duration) -> Vec<*mut job> {
+    fn take_stale(&mut self, now: Instant, age: Duration) -> Vec<JobId> {
         let mut jobs = Vec::new();
         self.entries.retain(|e| {
             let stale = is_stale(e.last_use, now, age);
-            if stale && !e.job.is_null() {
-                jobs.push(e.job);
+            if stale && let Some(job) = e.job {
+                jobs.push(job);
             }
             !stale
         });
@@ -411,199 +413,161 @@ fn option_name(name: &[u8], suffix: &str) -> Option<String> {
 }
 
 /// Has the word a command? (A word that is not UTF-8 has none.)
-pub fn has_command(oo: &options, name: &[u8]) -> bool {
+pub fn has_command(oo: ClientOptions, name: &[u8]) -> bool {
     option_name(name, "command")
-        .is_some_and(|opt| command_value(options_get_user(oo, &opt)).is_some())
+        .is_some_and(|opt| command_value(oo.user(&opt).as_deref()).is_some())
 }
 
 // ---- The runs ----
 
-/// Expand `text` as a format with the tree `ft` (no strftime).
-///
-/// # Safety
-/// `ft` is a valid format tree.
-pub(crate) unsafe fn expand_bytes(ft: *mut format_tree, text: &[u8]) -> Vec<u8> {
-    let Ok(text) = CString::new(text) else {
+/// Expand `text` as a format with the tree `ft` (no strftime). A text with a NUL byte gives no
+/// text. The expanded text ends at its first NUL byte, as a C string does.
+pub(crate) fn expand_bytes(ft: &FormatTree, text: &[u8]) -> Vec<u8> {
+    if text.contains(&0) {
         return Vec::new();
-    };
-    // SAFETY: the caller gives a valid tree; the call gives a string that is freed here.
-    unsafe {
-        let out = format_expand(ft, text.as_ptr().cast());
-        let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
-        free_(out);
-        bytes
     }
+    until_nul(&ft.expand(text)).to_vec()
 }
 
-/// The data pointer of a job for an entry ID, and back.
-fn id_to_data(id: u64) -> *mut c_void {
-    std::ptr::without_provenance_mut(id as usize)
+/// The handler of the job of an entry: the output and the end of the job go to the entry `id`,
+/// and nowhere if the entry is gone.
+struct PluginRun {
+    id: u64,
+    mode: Mode,
 }
 
-fn data_to_id(data: *mut c_void) -> u64 {
-    data.addr() as u64
-}
+impl JobHandler for PluginRun {
+    fn update(&self, job: JobId) {
+        match self.mode {
+            Mode::Lines => plugin_update(self.id, job),
+            Mode::Tool => tool_update(self.id, job),
+        }
+    }
 
-/// The bytes of the input buffer of the job, and its length.
-///
-/// # Safety
-/// `job` is a valid job with an event.
-unsafe fn job_input(job: *mut job) -> (*mut evbuffer, Vec<u8>) {
-    // SAFETY: the caller gives a valid job; the buffer has `len` bytes after the pullup.
-    unsafe {
-        let evb = (*job_get_event(job)).input;
-        let len = EVBUFFER_LENGTH(evb);
-        let data = if len == 0 {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(EVBUFFER_DATA(evb), len).to_vec()
-        };
-        (evb, data)
+    fn complete(&self, job: JobId) {
+        match self.mode {
+            Mode::Lines => plugin_complete(self.id, job),
+            Mode::Tool => tool_complete(self.id, job),
+        }
     }
 }
 
 /// A job read some output: show its latest line, and drain the buffer (the same logic as
 /// `format_job_update`).
-unsafe fn plugin_update(job: *mut job) {
-    // SAFETY: libevent gives a valid job; the callbacks of a job run on the one thread of the server.
-    unsafe {
-        let id = data_to_id(job_get_data(job));
-        let (evb, data) = job_input(job);
-        let now = Instant::now();
-        let (drain, redraw) = TABLE.with_borrow_mut(|table| {
-            let Some(entry) = table.get_mut(id) else {
-                return (data.len(), false);
-            };
-            let step = read_step(&data, entry.skipping);
-            entry.skipping = step.skipping;
-            let mut redraw = false;
-            if let Some(line) = step.line {
-                entry.updated = true;
-                let changed = entry.set_text(clean_text(&line));
-                // At most once a second for each entry, as `#()` does.
-                if changed
-                    && entry
-                        .last_redraw
-                        .is_none_or(|at| now.saturating_duration_since(at) >= REDRAW_GAP)
-                {
-                    entry.last_redraw = Some(now);
-                    redraw = true;
-                }
+fn plugin_update(id: u64, job: JobId) {
+    let data = job_output_id(job);
+    let now = Instant::now();
+    let (drain, redraw) = TABLE.with_borrow_mut(|table| {
+        let Some(entry) = table.get_mut(id) else {
+            return (data.len(), false);
+        };
+        let step = read_step(&data, entry.skipping);
+        entry.skipping = step.skipping;
+        let mut redraw = false;
+        if let Some(line) = step.line {
+            entry.updated = true;
+            let changed = entry.set_text(clean_text(&line));
+            // At most once a second for each entry, as `#()` does.
+            if changed
+                && entry
+                    .last_redraw
+                    .is_none_or(|at| now.saturating_duration_since(at) >= REDRAW_GAP)
+            {
+                entry.last_redraw = Some(now);
+                redraw = true;
             }
-            (step.drain, redraw)
-        });
-        if drain > 0 {
-            evbuffer_drain(evb, drain);
         }
-        if redraw {
-            bar_redraw_clients();
-        }
+        (step.drain, redraw)
+    });
+    if drain > 0 {
+        job_drain_id(job, drain);
+    }
+    if redraw {
+        bar_redraw_clients();
     }
 }
 
 /// A job has ended: show its first line (the same logic as `format_job_complete`: an empty end
-/// after lines keeps the last line).
-unsafe fn plugin_complete(job: *mut job) {
-    // SAFETY: libevent gives a valid job; the job is freed after this call, so the entry forgets it.
-    unsafe {
-        let id = data_to_id(job_get_data(job));
-        let (_, data) = job_input(job);
-        let changed = TABLE.with_borrow_mut(|table| {
-            let Some(entry) = table.get_mut(id) else {
-                return false;
-            };
-            entry.job = null_mut();
-            let rest: &[u8] = if entry.skipping { &[] } else { &data };
-            let text = clean_text(final_text(rest));
-            if !text.is_empty() || !entry.updated {
-                entry.set_text(text)
-            } else {
-                false
-            }
-        });
-        if changed {
-            bar_redraw_clients();
+/// after lines keeps the last line). The job is freed after this call, so the entry forgets it.
+fn plugin_complete(id: u64, job: JobId) {
+    let data = job_output_id(job);
+    let changed = TABLE.with_borrow_mut(|table| {
+        let Some(entry) = table.get_mut(id) else {
+            return false;
+        };
+        entry.job = None;
+        let rest: &[u8] = if entry.skipping { &[] } else { &data };
+        let text = clean_text(final_text(rest));
+        if !text.is_empty() || !entry.updated {
+            entry.set_text(text)
+        } else {
+            false
         }
+    });
+    if changed {
+        bar_redraw_clients();
     }
 }
 
 /// A tool job read some output: keep it (up to the cap) and drain the buffer of the job.
-unsafe fn tool_update(job: *mut job) {
-    // SAFETY: libevent gives a valid job; the callbacks of a job run on the one thread of the server.
-    unsafe {
-        let id = data_to_id(job_get_data(job));
-        let (evb, data) = job_input(job);
-        TABLE.with_borrow_mut(|table| {
-            if let Some(entry) = table.get_mut(id) {
-                append_capped(&mut entry.buf, &data, TOOL_OUTPUT_MAX);
-            }
-        });
-        if !data.is_empty() {
-            evbuffer_drain(evb, data.len());
-        }
-    }
-}
-
-/// A tool job has ended: its output and its exit code are the result of the entry.
-unsafe fn tool_complete(job: *mut job) {
-    // SAFETY: libevent gives a valid job; the job is freed after this call, so the entry forgets it.
-    unsafe {
-        let id = data_to_id(job_get_data(job));
-        let (_, data) = job_input(job);
-        let status = job_get_status(job);
-        let exit = WIFEXITED(status).then(|| WEXITSTATUS(status));
-        let changed = TABLE.with_borrow_mut(|table| {
-            let Some(entry) = table.get_mut(id) else {
-                return false;
-            };
-            entry.job = null_mut();
+fn tool_update(id: u64, job: JobId) {
+    let data = job_output_id(job);
+    TABLE.with_borrow_mut(|table| {
+        if let Some(entry) = table.get_mut(id) {
             append_capped(&mut entry.buf, &data, TOOL_OUTPUT_MAX);
-            let result = ToolResult {
-                exit,
-                output: std::mem::take(&mut entry.buf),
-            };
-            let changed = entry.result.as_ref() != Some(&result);
-            entry.result = Some(result);
-            changed
-        });
-        if changed {
-            bar_redraw_clients();
         }
+    });
+    if !data.is_empty() {
+        job_drain_id(job, data.len());
     }
 }
 
-/// Start a run of the entry.
-///
-/// # Safety
-/// `c` is a valid client.
-unsafe fn start_run(id: u64, command: &[u8], mode: Mode, c: *mut client, now: Instant) {
-    let (update, complete): (job_update_cb, job_complete_cb) = match mode {
-        Mode::Lines => (Some(plugin_update), Some(plugin_complete)),
-        Mode::Tool => (Some(tool_update), Some(tool_complete)),
-    };
-    let job = match CString::new(command) {
-        // SAFETY: the command is a C string; the directory is that of `#()`; the data is an ID,
-        // not a pointer. The callbacks of the job look the entry up.
-        Ok(cmd) => unsafe {
-            job_run(
-                cmd.as_ptr().cast(),
-                0,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                server_client_get_cwd(c, null()),
-                update,
-                complete,
-                None,
-                id_to_data(id),
-                job_flag::JOB_NOWAIT,
-                -1,
-                -1,
-            )
-        },
-        Err(_) => null_mut(),
-    };
-    if job.is_null() {
+/// A tool job has ended: its output and its exit code are the result of the entry. The job is
+/// freed after this call, so the entry forgets it.
+fn tool_complete(id: u64, job: JobId) {
+    let data = job_output_id(job);
+    let status = job_status_id(job);
+    let exit = WIFEXITED(status).then(|| WEXITSTATUS(status));
+    let changed = TABLE.with_borrow_mut(|table| {
+        let Some(entry) = table.get_mut(id) else {
+            return false;
+        };
+        entry.job = None;
+        append_capped(&mut entry.buf, &data, TOOL_OUTPUT_MAX);
+        let result = ToolResult {
+            exit,
+            output: std::mem::take(&mut entry.buf),
+        };
+        let changed = entry.result.as_ref() != Some(&result);
+        entry.result = Some(result);
+        changed
+    });
+    if changed {
+        bar_redraw_clients();
+    }
+}
+
+/// Start a run of the entry, in the directory of the client.
+fn start_run(id: u64, command: &[u8], mode: Mode, c: ClientId, now: Instant) {
+    // A command with a NUL byte does not start (it cannot be a C string).
+    let job = (!command.contains(&0))
+        .then(|| {
+            let cwd = server_client_get_cwd_id(Some(c), None);
+            let spec = JobSpec {
+                cmd: Some(command),
+                argv: &[],
+                env: None,
+                session: None,
+                cwd: Some(cwd.to_bytes()),
+                flags: job_flag::JOB_NOWAIT,
+                sx: -1,
+                sy: -1,
+            };
+            // The handler of the job looks the entry up.
+            job_start(&spec, Rc::new(PluginRun { id, mode }))
+        })
+        .flatten();
+    if job.is_none() {
         log_debug!("bar plugin {id}: the command did not start");
     }
     TABLE.with_borrow_mut(|table| {
@@ -613,7 +577,7 @@ unsafe fn start_run(id: u64, command: &[u8], mode: Mode, c: *mut client, now: In
             entry.updated = false;
             entry.skipping = false;
             entry.buf.clear();
-            if job.is_null() && mode == Mode::Tool {
+            if job.is_none() && mode == Mode::Tool {
                 // A tool that did not start is a failed run.
                 entry.result = Some(ToolResult {
                     exit: None,
@@ -632,28 +596,19 @@ unsafe fn start_run(id: u64, command: &[u8], mode: Mode, c: *mut client, now: In
 ///
 /// A run that goes on for `TOOL_TIMEOUT` shows as a failed one (`exit` None, no output). It is
 /// not stopped, and no new run starts while it goes on, so one tool at most runs for an entry:
-/// `job_free` signals only the shell, so a stop and a new run would leave a tool at each timeout.
-///
-/// # Safety
-/// `c` is a valid client.
-pub unsafe fn tool_result(
-    word: &[u8],
-    command: &[u8],
-    interval: u64,
-    c: *mut client,
-) -> Option<ToolResult> {
+/// `job_free_id` signals only the shell, so a stop and a new run would leave a tool at each timeout.
+pub fn tool_result(word: &[u8], command: &[u8], interval: u64, c: ClientId) -> Option<ToolResult> {
     let now = Instant::now();
     let (id, due) = TABLE.with_borrow_mut(|table| {
         let entry = table.use_entry(word, command, Mode::Tool, now);
-        let running = !entry.job.is_null();
+        let running = entry.job.is_some();
         (
             entry.id,
             should_start(entry.last_start, running, interval, now),
         )
     });
     if due {
-        // SAFETY: the caller gives a valid client.
-        unsafe { start_run(id, command, Mode::Tool, c, now) };
+        start_run(id, command, Mode::Tool, c, now);
     }
     TABLE.with_borrow_mut(|table| table.tool_shown(id, now))
 }
@@ -661,41 +616,38 @@ pub unsafe fn tool_result(
 /// The text of the block of a command word for the client: padded and escaped, or empty when the
 /// command has no text (then the bar draws nothing for it). It expands the command with the
 /// tree `ft` (no jobs, as a format), finds or makes the entry, starts a run if one is due and
-/// marks the entry as used.
-///
-/// # Safety
-/// `c` is a valid client with a session; `ft` is a valid format tree of it, with no jobs.
-pub unsafe fn plugin_markup(name: &[u8], c: *mut client, ft: *mut format_tree) -> Vec<u8> {
-    // SAFETY: the caller gives a valid client and tree.
-    unsafe {
-        let oo = client_options(&*c);
-        let opt = |suffix: &str| option_name(name, suffix).unwrap_or_default();
-        let Some(command) = command_value(options_get_user(oo, &opt("command"))) else {
-            return Vec::new();
-        };
-        let command = expand_bytes(ft, command);
-        let interval: u64 = number_option(oo, &opt("interval"), DEFAULT_INTERVAL);
-        let format_on = options_get_user(oo, &opt("format")) == Some(b"on");
-        let now = Instant::now();
-        let (id, due) = TABLE.with_borrow_mut(|table| {
-            let entry = table.use_entry(name, &command, Mode::Lines, now);
-            let running = !entry.job.is_null();
-            (
-                entry.id,
-                should_start(entry.last_start, running, interval, now),
-            )
-        });
-        if due {
-            start_run(id, &command, Mode::Lines, c, now);
-        }
-        let Some(text) = TABLE.with_borrow_mut(|table| table.shown(id)) else {
-            return Vec::new();
-        };
-        if format_on {
-            padded(&format_markup(&expand_bytes(ft, &text)))
-        } else {
-            padded(&escape_text(&text))
-        }
+/// marks the entry as used. `ft` is a format tree of the client, with no jobs.
+pub fn plugin_markup(name: &[u8], c: ClientId, ft: &FormatTree) -> Vec<u8> {
+    let Some(oo) = with_client(c, ClientOptions::of) else {
+        return Vec::new();
+    };
+    let opt = |suffix: &str| option_name(name, suffix).unwrap_or_default();
+    let command = oo.user(&opt("command"));
+    let Some(command) = command_value(command.as_deref()) else {
+        return Vec::new();
+    };
+    let command = expand_bytes(ft, command);
+    let interval: u64 = number_option(oo, &opt("interval"), DEFAULT_INTERVAL);
+    let format_on = oo.user(&opt("format")).as_deref() == Some(b"on");
+    let now = Instant::now();
+    let (id, due) = TABLE.with_borrow_mut(|table| {
+        let entry = table.use_entry(name, &command, Mode::Lines, now);
+        let running = entry.job.is_some();
+        (
+            entry.id,
+            should_start(entry.last_start, running, interval, now),
+        )
+    });
+    if due {
+        start_run(id, &command, Mode::Lines, c, now);
+    }
+    let Some(text) = TABLE.with_borrow_mut(|table| table.shown(id)) else {
+        return Vec::new();
+    };
+    if format_on {
+        padded(&format_markup(&expand_bytes(ft, &text)))
+    } else {
+        padded(&escape_text(&text))
     }
 }
 
@@ -703,9 +655,9 @@ pub unsafe fn plugin_markup(name: &[u8], c: *mut client, ft: *mut format_tree) -
 pub fn plugin_tidy(now: Instant) {
     let jobs = TABLE.with_borrow_mut(|table| table.take_stale(now, tidy_age()));
     for job in jobs {
-        // SAFETY: an entry holds a job only while it runs: the completion callback clears it
-        // before the job is freed. `job_free` does not call the callbacks.
-        unsafe { job_free(job) };
+        // An entry holds a job only while it runs: the completion callback clears it before the
+        // job is freed. `job_free_id` does not call the callbacks.
+        job_free_id(job);
     }
 }
 
@@ -907,7 +859,7 @@ mod tests {
         assert_eq!(table.tool_shown(b, t), Some(r(0)));
         // A run that is overdue is a failed run, and that is not remembered.
         let e = table.get_mut(b).unwrap();
-        e.job = std::ptr::dangling_mut();
+        e.job = Some(JobId(1));
         e.last_start = Some(t);
         let late = t + TOOL_TIMEOUT;
         assert_eq!(

@@ -11,257 +11,270 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::options_::options_get_string_;
+#![forbid(unsafe_code)]
+
+use crate::status::status_screen_replace;
 use crate::*;
 
-/// Set a window fill cell: expand the fill-character format for an inside or an outside cell and
-/// take the first cell of the result, if it is one cell wide.
-unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell) {
-    unsafe {
-        let mut s = MaybeUninit::<screen>::uninit();
-        let mut ctx = MaybeUninit::<screen_write_ctx>::uninit();
-        let mut new_gc = MaybeUninit::<grid_cell>::uninit();
+/// The window fill cell for an inside or an outside cell: expand the fill-character format and
+/// take the first cell of the result, if it is one cell wide. None if the window is gone.
+fn window_fill_cell(w: WindowId, inside: bool) -> Option<grid_cell> {
+    let mut gc = GRID_DEFAULT_CELL;
+    gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+    utf8_set(&mut gc.data, CELL_BORDERS[cell_type::CELL_NONE as usize]);
 
-        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
-        utf8_set(&mut (*gc).data, CELL_BORDERS[cell_type::CELL_NONE as usize]);
+    let (id, active) = with_state(|st| st.windows.with_any(w, |win| (win.id, win.active_id)))?;
+    let mut ft = FormatTree::new(
+        None,
+        None,
+        (FORMAT_WINDOW | id) as i32,
+        format_flags::FORMAT_NOJOBS,
+    );
+    ft.defaults(None, None, None, active);
+    ft.add("is_inside", i32::from(inside));
+    ft.add("is_outside", i32::from(!inside));
 
-        let ft = format_create(
-            null_mut(),
-            null_mut(),
-            (FORMAT_WINDOW | (*w).id) as i32,
-            format_flags::FORMAT_NOJOBS,
-        );
-        format_defaults(ft, null_mut(), None, None, NonNull::new((*w).active));
-        format_add!(ft, "is_inside", "{}", inside as i32);
-        format_add!(ft, "is_outside", "{}", !inside as i32);
+    let value = OptionsSource::Window(w).string("fill-character")?;
+    let expanded = ft.expand(&value);
+    drop(ft);
 
-        let value = options_get_string_((*w).options, "fill-character");
-        let expanded = format_expand(ft, value);
-        format_free(ft);
-
-        screen_init(s.as_mut_ptr(), 1, 1, 0);
-        screen_write_start(ctx.as_mut_ptr(), s.as_mut_ptr());
-        format_draw(
-            ctx.as_mut_ptr(),
-            &raw const GRID_DEFAULT_CELL,
-            1,
-            &cstr_to_str(expanded),
-            null_mut(),
-            0,
-        );
-        screen_write_stop(ctx.as_mut_ptr());
-        free_(expanded);
-
-        grid_view_get_cell((*s.as_ptr()).grid, 0, 0, new_gc.as_mut_ptr());
-        if (*new_gc.as_ptr()).data.width == 1 {
-            memcpy__(gc, new_gc.as_ptr());
-        }
-        screen_free(s.as_mut_ptr());
+    let mut s = screen_new(1, 1, 0);
+    ScreenWriter::start(&mut s).draw_format(&GRID_DEFAULT_CELL, 1, &expanded, 0);
+    let new_gc = grid_view_get_cell(s.grid(), 0, 0);
+    if new_gc.data.width == 1 {
+        gc = new_gc;
     }
+    screen_free(&mut s);
+    Some(gc)
 }
 
-/// Set the window fill cells.
-pub unsafe fn window_set_fill_cells(w: *mut window) {
-    unsafe {
-        window_set_fill_cell(w, true, &raw mut (*w).inside_cell);
-        window_set_fill_cell(w, false, &raw mut (*w).outside_cell);
-    }
+/// Set the window fill cells of a window by ID (nothing if the window is gone).
+pub fn window_set_fill_cells_id(w: WindowId) {
+    let Some(inside) = window_fill_cell(w, true) else {
+        return;
+    };
+    let Some(outside) = window_fill_cell(w, false) else {
+        return;
+    };
+    with_state(|st| {
+        st.windows.with_mut(w, |win| {
+            win.inside_cell = inside;
+            win.outside_cell = outside;
+        })
+    });
 }
 
 /// Merge a window fill cell over an existing style.
-unsafe fn window_copy_fill_cell(gc: *mut grid_cell, fill: *const grid_cell) {
-    unsafe {
-        utf8_copy(&mut (*gc).data, &(*fill).data);
-        (*gc).attr |= (*fill).attr;
-        (*gc).flags |= (*fill).flags;
-        if (*fill).fg != 8 {
-            (*gc).fg = (*fill).fg;
-        }
-        if (*fill).bg != 8 {
-            (*gc).bg = (*fill).bg;
-        }
-        if (*fill).us != 8 {
-            (*gc).us = (*fill).us;
-        }
+fn window_copy_fill_cell(gc: &mut grid_cell, fill: &grid_cell) {
+    utf8_copy(&mut gc.data, &fill.data);
+    gc.attr |= fill.attr;
+    gc.flags |= fill.flags;
+    if fill.fg != 8 {
+        gc.fg = fill.fg;
+    }
+    if fill.bg != 8 {
+        gc.bg = fill.bg;
+    }
+    if fill.us != 8 {
+        gc.us = fill.us;
     }
 }
 
-/// Get the window fill cell.
-pub unsafe fn window_get_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell) {
-    unsafe {
-        if inside {
-            window_copy_fill_cell(gc, &raw const (*w).inside_cell);
-        } else {
-            window_copy_fill_cell(gc, &raw const (*w).outside_cell);
-        }
+/// Get the window fill cell (nothing happens if the window is gone).
+pub fn window_get_fill_cell(w: WindowId, inside: bool, gc: &mut grid_cell) {
+    let fill = with_state(|st| {
+        st.windows.with_any(w, |win| {
+            if inside {
+                win.inside_cell
+            } else {
+                win.outside_cell
+            }
+        })
+    });
+    if let Some(fill) = fill {
+        window_copy_fill_cell(gc, &fill);
     }
 }
 
-/// Get cell border character.
-pub unsafe fn window_get_border_cell(
-    wp: *mut window_pane,
+/// Set the cell for a border cell type. `number` is the number of the pane, for the borders that
+/// show it (`None` if the pane is not in its window).
+fn window_set_border_cell(
     pane_lines: pane_lines,
     cell_type: cell_type,
-    gc: *mut grid_cell,
+    number: Option<u32>,
+    gc: &mut grid_cell,
 ) {
-    unsafe {
-        let mut idx: u32 = 0;
-
-        match pane_lines {
-            pane_lines::PANE_LINES_NUMBER => {
-                if cell_type == cell_type::CELL_NONE {
-                    (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
-                    utf8_set(&mut (*gc).data, CELL_BORDERS[cell_type::CELL_NONE as usize]);
-                    return;
-                }
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                if !wp.is_null() && window_pane_index(wp, &raw mut idx) == 0 {
-                    utf8_set(&mut (*gc).data, b'0' + ((idx % 10) as u8));
-                } else {
-                    utf8_set(&mut (*gc).data, b'*');
-                }
+    match pane_lines {
+        pane_lines::PANE_LINES_NUMBER => {
+            if cell_type == cell_type::CELL_NONE {
+                gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+                utf8_set(&mut gc.data, CELL_BORDERS[cell_type::CELL_NONE as usize]);
+                return;
             }
-            pane_lines::PANE_LINES_DOUBLE => {
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_copy(&mut (*gc).data, tty_acs_double_borders(cell_type));
-            }
-            pane_lines::PANE_LINES_HEAVY => {
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_copy(&mut (*gc).data, tty_acs_heavy_borders(cell_type));
-            }
-            pane_lines::PANE_LINES_SIMPLE => {
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&mut (*gc).data, SIMPLE_BORDERS[cell_type as usize]);
-            }
-            pane_lines::PANE_LINES_NONE | pane_lines::PANE_LINES_SPACES => {
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&mut (*gc).data, b' ');
-            }
-            _ => {
-                (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&mut (*gc).data, CELL_BORDERS[cell_type as usize]);
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            match number {
+                Some(idx) => utf8_set(&mut gc.data, b'0' + ((idx % 10) as u8)),
+                None => utf8_set(&mut gc.data, b'*'),
             }
         }
+        pane_lines::PANE_LINES_DOUBLE => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_copy(&mut gc.data, tty_acs_double_borders(cell_type));
+        }
+        pane_lines::PANE_LINES_HEAVY => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_copy(&mut gc.data, tty_acs_heavy_borders(cell_type));
+        }
+        pane_lines::PANE_LINES_SIMPLE => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_set(&mut gc.data, SIMPLE_BORDERS[cell_type as usize]);
+        }
+        pane_lines::PANE_LINES_NONE | pane_lines::PANE_LINES_SPACES => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_set(&mut gc.data, b' ');
+        }
+        _ => {
+            gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+            utf8_set(&mut gc.data, CELL_BORDERS[cell_type as usize]);
+        }
     }
+}
+
+/// The number of a pane, if it is in its window.
+fn pane_number(wp: PaneId) -> Option<u32> {
+    let (idx, found) = window_pane_index_id(wp);
+    found.then_some(idx)
+}
+
+/// Get cell border character. `wp` is the pane that a number border shows the number of.
+pub fn window_get_border_cell(
+    wp: Option<PaneId>,
+    pane_lines: pane_lines,
+    cell_type: cell_type,
+    gc: &mut grid_cell,
+) {
+    let number = match wp {
+        Some(wp) if pane_lines == pane_lines::PANE_LINES_NUMBER => pane_number(wp),
+        _ => None,
+    };
+    window_set_border_cell(pane_lines, cell_type, number, gc);
 }
 
 /// Get pane border cell.
-pub unsafe fn window_pane_get_border_cell(
-    wp: *mut window_pane,
-    cell_type: cell_type,
-    gc: *mut grid_cell,
-) {
-    unsafe {
-        let pane_lines = window_pane_get_pane_lines(wp);
+pub fn window_pane_get_border_cell(wp: PaneId, cell_type: cell_type, gc: &mut grid_cell) {
+    let pane_lines = window_pane_get_pane_lines_id(wp);
 
-        window_get_border_cell(wp, pane_lines, cell_type, gc);
-    }
+    window_get_border_cell(Some(wp), pane_lines, cell_type, gc);
 }
 
 /// Get pane border style. The style of the border and of the active border are cached apart.
-pub unsafe fn window_pane_get_border_style(
-    wp: *mut window_pane,
-    c: *mut client,
-    gc: *mut grid_cell,
-) {
-    unsafe {
-        let s = (*c).session;
+pub fn window_pane_get_border_style(wp: PaneId, c: ClientId, gc: &mut grid_cell) {
+    let Some(s) = with_client(c, client_session_id).flatten() else {
+        return;
+    };
+    let curw = session_curw(s);
+    let is_active = curw.and_then(winlink_window).and_then(window_active_id) == Some(wp);
 
-        let (flag, saved, option) = if wp == (*(*(*s).curw).window).active {
-            (
-                &raw mut (*wp).active_border_gc_set,
-                &raw mut (*wp).active_border_gc,
-                c!("pane-active-border-style"),
-            )
-        } else {
-            (
-                &raw mut (*wp).border_gc_set,
-                &raw mut (*wp).border_gc,
-                c!("pane-border-style"),
-            )
-        };
-
-        if *flag == 0 {
-            let ft = format_create_defaults(null_mut(), c, s, (*s).curw, wp);
-            // The pane options inherit the window value.
-            style_apply(saved, (*wp).options, option, ft);
-            format_free(ft);
-            *flag = 1;
-        }
-        memcpy__(gc, saved);
+    let cached = with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            let (set, cell) = if is_active {
+                (p.active_border_gc_set, p.active_border_gc)
+            } else {
+                (p.border_gc_set, p.border_gc)
+            };
+            (set != 0).then_some(cell)
+        })
+    })
+    .flatten();
+    if let Some(cell) = cached {
+        *gc = cell;
+        return;
     }
+
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(Some(c), Some(s), curw, Some(wp));
+    let mut saved = grid_cell::ZERO;
+    let name = if is_active {
+        c"pane-active-border-style"
+    } else {
+        c"pane-border-style"
+    };
+    // The pane options inherit the window value.
+    if !OptionsSource::Pane(wp).style_apply(&mut saved, name, &mut ft) {
+        return;
+    }
+    drop(ft);
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            if is_active {
+                p.active_border_gc = saved;
+                p.active_border_gc_set = 1;
+            } else {
+                p.border_gc = saved;
+                p.border_gc_set = 1;
+            }
+        })
+    });
+    *gc = saved;
 }
 
 /// Build the pane status line. `spans` are the status spans of the line of the scene, starting
-/// with the first one of this pane. Return 1 if the status line changed.
-pub unsafe fn window_make_pane_status(
-    wp: *mut window_pane,
-    c: *mut client,
-    width: u32,
-    spans: &[redraw_span],
-) -> i32 {
-    unsafe {
-        let mut gc: grid_cell = zeroed();
-        let mut ctx = MaybeUninit::<screen_write_ctx>::uninit();
-        let sle = &raw mut (*wp).border_status_line;
-        let pane_status = window_pane_get_pane_status(wp);
-
-        if pane_status == pane_status::PANE_STATUS_OFF as i32 || width == 0 {
-            return 0;
-        }
-
-        let ft = format_create(
-            c,
-            null_mut(),
-            (FORMAT_PANE | (*wp).id) as i32,
-            format_flags::FORMAT_STATUS,
-        );
-        format_defaults(
-            ft,
-            c,
-            NonNull::new((*c).session),
-            NonNull::new((*(*c).session).curw),
-            NonNull::new(wp),
-        );
-
-        let fmt = options_get_string_((*wp).options, "pane-border-format");
-        let expanded = format_expand_time(ft, fmt);
-
-        let mut old = (*wp).status_screen.clone();
-        screen_init(&raw mut (*wp).status_screen, width, 1, 0);
-        (*wp).status_screen.mode = mode_flag::empty();
-        screen_write_start(ctx.as_mut_ptr(), &raw mut (*wp).status_screen);
-
-        window_pane_get_border_style(wp, c, &raw mut gc);
-        let pane_lines = window_pane_get_pane_lines(wp);
-        let mut idx = 0;
-        for i in 0..width {
-            let cell_type = redraw_get_status_border_cell_type(spans, &mut idx, i);
-            window_get_border_cell(wp, pane_lines, cell_type, &raw mut gc);
-            screen_write_cell(ctx.as_mut_ptr(), &raw const gc);
-        }
-        gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
-
-        screen_write_cursormove(ctx.as_mut_ptr(), 0, 0, 0);
-        style_ranges_free(&raw mut (*sle).ranges);
-        format_draw(
-            ctx.as_mut_ptr(),
-            &raw mut gc,
-            width,
-            &cstr_to_str(expanded),
-            &raw mut (*sle).ranges,
-            0,
-        );
-
-        screen_write_stop(ctx.as_mut_ptr());
-        format_free(ft);
-
-        free_((*sle).expanded);
-        (*sle).expanded = expanded;
-
-        let changed = grid_compare((*wp).status_screen.grid, old.grid) != 0;
-        screen_free(&raw mut old);
-        i32::from(changed)
+/// with the first one of this pane. Return true if the status line changed.
+pub fn window_make_pane_status(wp: PaneId, c: ClientId, width: u32, spans: &[redraw_span]) -> bool {
+    let pane_status = window_pane_get_pane_status_id(wp);
+    if pane_status == pane_status::PANE_STATUS_OFF as i32 || width == 0 {
+        return false;
     }
+    let Some(s) = with_client(c, client_session_id).flatten() else {
+        return false;
+    };
+    let curw = session_curw(s);
+
+    let mut ft = FormatTree::new(
+        Some(c),
+        None,
+        (FORMAT_PANE | wp.0) as i32,
+        format_flags::FORMAT_STATUS,
+    );
+    ft.defaults(Some(c), Some(s), curw, Some(wp));
+    let Some(fmt) = OptionsSource::Pane(wp).string("pane-border-format") else {
+        return false;
+    };
+    let expanded = ft.expand_time(&fmt);
+    drop(ft);
+
+    let mut gc = grid_cell::ZERO;
+    window_pane_get_border_style(wp, c, &mut gc);
+    let pane_lines = window_pane_get_pane_lines_id(wp);
+    let number = pane_number(wp);
+    // The screen of the line is drawn with the pane in a scope of the table: the drawing reaches
+    // no other server code.
+    with_state(|st| {
+        st.panes.with_mut(wp, |p| {
+            let mut old = status_screen_replace(&mut p.status_screen, width, 1);
+            p.status_screen.mode = mode_flag::empty();
+            let mut ranges = Vec::new();
+            {
+                let mut writer = ScreenWriter::start(&mut p.status_screen);
+                let mut out = writer.draw();
+                let mut idx = 0;
+                for i in 0..width {
+                    let cell_type = redraw_get_status_border_cell_type(spans, &mut idx, i);
+                    window_set_border_cell(pane_lines, cell_type, number, &mut gc);
+                    out.cell(&gc);
+                }
+                gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+
+                out.cursormove(0, 0);
+                format_draw_to(&mut out, &gc, width, &expanded, Some(&mut ranges), false);
+            }
+            style_ranges_set(&mut p.border_status_line.ranges, ranges);
+            p.border_status_line.set_expanded(&expanded);
+
+            let changed = !grid_compare(p.status_screen.grid(), old.grid());
+            screen_free(&mut old);
+            changed
+        })
+    })
+    .unwrap_or(false)
 }

@@ -11,14 +11,13 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 /// List all commands.
-const LIST_COMMANDS_TEMPLATE: &CStr = cstring_concat!(
-    "#{command_list_name}",
-    "#{?command_list_alias, (#{command_list_alias}),} ",
-    "#{command_list_usage}"
-);
+const LIST_COMMANDS_TEMPLATE: &[u8] =
+    b"#{command_list_name}#{?command_list_alias, (#{command_list_alias}),} #{command_list_usage}";
 
 pub static CMD_LIST_COMMANDS_ENTRY: cmd_entry = cmd_entry {
     name: "list-commands",
@@ -28,69 +27,58 @@ pub static CMD_LIST_COMMANDS_ENTRY: cmd_entry = cmd_entry {
     usage: "[-F format] [command]",
 
     flags: cmd_flag::CMD_STARTSERVER.union(cmd_flag::CMD_AFTERHOOK),
-    exec: cmd_list_commands,
+    exec: CmdExec::Safe(cmd_list_commands),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_list_single_command(
+fn cmd_list_single_command(
     entry: &cmd_entry,
-    ft: *mut format_tree,
-    template: *const u8,
-    item: *mut cmdq_item,
+    ft: &mut FormatTree,
+    template: &[u8],
+    item: CmdqItemId,
 ) {
-    unsafe {
-        format_add!(ft, "command_list_name", "{}", entry.name);
-        format_add!(
-            ft,
-            "command_list_alias",
-            "{}",
-            entry.alias.unwrap_or_default()
-        );
-        format_add!(ft, "command_list_usage", "{}", entry.usage);
+    ft.add("command_list_name", entry.name);
+    ft.add("command_list_alias", entry.alias.unwrap_or_default());
+    ft.add("command_list_usage", entry.usage);
 
-        let line = format_expand(ft, template);
-        if *line != b'\0' {
-            cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
-        }
-        free_(line);
+    let line = ft.expand(template);
+    if !line.is_empty() {
+        cmdq_print_bytes_id(item, &line);
     }
 }
 
-unsafe fn cmd_list_commands(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
+fn cmd_list_commands(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
 
-        let mut template = args_get_(args, 'F');
-        if template.is_null() {
-            template = LIST_COMMANDS_TEMPLATE.as_ptr().cast();
-        }
+    let template = args
+        .flag_values(b'F')
+        .last()
+        .and_then(args_value::as_bytes)
+        .unwrap_or(LIST_COMMANDS_TEMPLATE);
 
-        let ft = format_create(
-            cmdq_get_client(item),
-            item,
-            FORMAT_NONE,
-            format_flags::empty(),
-        );
-        format_defaults(ft, null_mut(), None, None, None);
+    let mut ft = FormatTree::new(
+        cmdq_get_client_id(item),
+        Some(item),
+        FORMAT_NONE,
+        format_flags::empty(),
+    );
+    ft.defaults(None, None, None, None);
 
-        let command = args_string(args, 0);
-        if command.is_null() {
+    match args.string(0) {
+        None => {
             for entry in CMD_TABLE {
-                cmd_list_single_command(entry, ft, template, item);
-            }
-        } else {
-            match cmd_find(&cstr_to_str(command)) {
-                Ok(entry) => cmd_list_single_command(entry, ft, template, item),
-                Err(cause) => {
-                    cmdq_error!(item, "{}", cause);
-                    format_free(ft);
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
+                cmd_list_single_command(entry, &mut ft, template, item);
             }
         }
-
-        format_free(ft);
-        cmd_retval::CMD_RETURN_NORMAL
+        Some(command) => match cmd_find(command.to_bytes()) {
+            Ok(entry) => cmd_list_single_command(entry, &mut ft, template, item),
+            Err(cause) => {
+                cmdq_error_bytes_id(item, &cause);
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        },
     }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

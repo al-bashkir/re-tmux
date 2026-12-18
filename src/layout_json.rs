@@ -36,6 +36,8 @@
 //    "a": true if the active pane
 //    "i": pane index
 //    "z": z-index, if a floating pane
+#![forbid(unsafe_code)]
+
 use std::cmp::Reverse;
 
 use crate::*;

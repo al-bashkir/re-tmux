@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::options_::*;
 use crate::*;
 
@@ -28,7 +30,7 @@ pub static CMD_SHOW_OPTIONS_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_show_options_exec,
+    exec: CmdExec::Safe(cmd_show_options_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -46,7 +48,7 @@ pub static CMD_SHOW_WINDOW_OPTIONS_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_show_options_exec,
+    exec: CmdExec::Safe(cmd_show_options_exec),
 
     source: cmd_entry_flag::zeroed(),
 };
@@ -65,339 +67,368 @@ pub static CMD_SHOW_HOOKS_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_show_options_exec,
+    exec: CmdExec::Safe(cmd_show_options_exec),
 
     source: cmd_entry_flag::zeroed(),
 };
 
-const SHOW_OPTIONS_TEMPLATE: *const u8 = c!("#{?option_value_only,\
+const SHOW_OPTIONS_TEMPLATE: &[u8] = b"#{?option_value_only,\
      #{option_value},\
      #{option_name}#{?option_has_array_key,\
      [#{option_array_key}],}\
      #{?option_is_parent,*,}\
      #{?option_has_value, \
-     #{?option_is_string,#{q/a:option_value},#{option_value}},}}");
-const SHOW_HOOKS_MONITOR_TEMPLATE: *const u8 =
-    c!("#{option_name}:#{hook_monitor_target}:#{hook_monitor_format}");
+     #{?option_is_string,#{q/a:option_value},#{option_value}},}}";
+const SHOW_HOOKS_MONITOR_TEMPLATE: &[u8] =
+    b"#{option_name}:#{hook_monitor_target}:#{hook_monitor_format}";
 
-unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let mut oo: *mut options = null_mut();
-        let argument: *mut u8;
-        let mut cause: *mut u8 = null_mut();
+/// The text of the -F flag, if the command has one.
+fn cmd_show_options_template(args: &args) -> Option<&[u8]> {
+    args.flag_values(b'F').last().and_then(args_value::as_bytes)
+}
 
-        let mut array_key: Option<String> = None;
-        let mut ambiguous = 0;
-        let parent;
-        let mut o: *mut options_entry;
+fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let window = std::ptr::eq(self_.entry, &raw const CMD_SHOW_WINDOW_OPTIONS_ENTRY);
+    let hooks = std::ptr::eq(self_.entry, &raw const CMD_SHOW_HOOKS_ENTRY);
+    let flags = OptionsScopeFlags::from_args(args);
 
-        let window = std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_WINDOW_OPTIONS_ENTRY) as i32;
-
-        'fail: {
-            'out: {
-                if args_count(args) == 0 {
-                    let scope =
-                        options_scope_from_flags(args, window, target, &raw mut oo, &raw mut cause);
-                    if scope == OPTIONS_TABLE_NONE {
-                        if args_has(args, 'q') {
-                            return cmd_retval::CMD_RETURN_NORMAL;
-                        }
-                        cmdq_error!(item, "{}", _s(cause));
-                        free_(cause);
-                        return cmd_retval::CMD_RETURN_ERROR;
-                    }
-                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY)
-                        && args_has(args, 'B')
-                    {
-                        o = options_first(oo);
-                        while !o.is_null() {
-                            cmd_show_hooks_print_monitor(self_, item, o);
-                            o = options_next(o);
-                        }
-                        return cmd_retval::CMD_RETURN_NORMAL;
-                    }
-                    return cmd_show_options_all(self_, item, scope, oo);
+    if args.count() == 0 {
+        let (scope, owner) = match options_scope_from_flags_state(&flags, window, &target) {
+            Ok(found) => found,
+            Err(cause) => {
+                if args.has(b'q') {
+                    return cmd_retval::CMD_RETURN_NORMAL;
                 }
-                argument = format_single_from_target(item, args_string(args, 0));
-
-                let Some(name) =
-                    options_match(&cstr_to_str(argument), &mut array_key, &raw mut ambiguous)
-                else {
-                    if args_has(args, 'q') {
-                        break 'out;
-                    }
-                    if ambiguous != 0 {
-                        cmdq_error!(item, "ambiguous option: {}", _s(argument));
-                    } else {
-                        cmdq_error!(item, "invalid option: {}", _s(argument));
-                    }
-                    break 'fail;
-                };
-                let scope = options_scope_from_name(
-                    args,
-                    window,
-                    &name,
-                    target,
-                    &raw mut oo,
-                    &raw mut cause,
-                );
-                if scope == OPTIONS_TABLE_NONE {
-                    if args_has(args, 'q') {
-                        break 'out;
-                    }
-                    cmdq_error!(item, "{}", _s(cause));
-                    free_(cause);
-                    break 'fail;
-                }
-                o = options_get_only(oo, &name);
-                if args_has(args, 'A') && o.is_null() {
-                    o = options_get(&mut *oo, &name);
-                    parent = 1;
-                } else {
-                    parent = 0;
-                }
-                if !o.is_null() {
-                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY)
-                        && args_has(args, 'B')
-                    {
-                        cmd_show_hooks_print_monitor(self_, item, o);
-                    } else {
-                        let mut print_parent = parent;
-                        if array_key.is_none()
-                            && options_is_array(o)
-                            && options_array_first(o).is_null()
-                        {
-                            print_parent = 0;
-                        }
-                        cmd_show_options_print(self_, item, o, array_key.as_deref(), print_parent);
-                    }
-                } else if name.starts_with('@') {
-                    if args_has(args, 'q') {
-                        break 'out;
-                    }
-                    cmdq_error!(item, "invalid option: {}", _s(argument));
-                    break 'fail;
-                }
+                cmdq_error_bytes_id(item, &cause);
+                return cmd_retval::CMD_RETURN_ERROR;
             }
-            // out:
-            free_(argument);
+        };
+        // The scope found the owner a moment ago, so its options are there. The options are read
+        // first, and printed after.
+        let Some(output) = options_read(&[owner], |sets| {
+            if hooks && args.has(b'B') {
+                ShowOutput::Monitor(
+                    sets[0]
+                        .entries()
+                        .filter_map(cmd_show_hooks_monitor_line)
+                        .collect(),
+                )
+            } else {
+                ShowOutput::Options(cmd_show_options_all(args, hooks, scope, sets[0]))
+            }
+        }) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        cmd_show_options_print_output(args, item, hooks, &output);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    let argument =
+        format_single_from_target_bytes(item, args.string(0).map_or(&[][..], CStr::to_bytes));
+
+    let (name, array_key) = match options_match_name(&argument) {
+        Ok(found) => found,
+        Err(why) => {
+            if args.has(b'q') {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+            if why == OptionsMatchError::Ambiguous {
+                cmdq_error_bytes_id(item, &[b"ambiguous option: ", argument.as_slice()].concat());
+            } else {
+                cmdq_error_bytes_id(item, &[b"invalid option: ", argument.as_slice()].concat());
+            }
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    };
+    let (_, owner) = match options_scope_from_name_state(&flags, window, &name, &target) {
+        Ok(found) => found,
+        Err(cause) => {
+            if args.has(b'q') {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+            cmdq_error_bytes_id(item, &cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    };
+    // The option of a parent is read in the walk, and printed after it.
+    let output = |o: &options_entry, parent: bool| {
+        if hooks && args.has(b'B') {
+            ShowOutput::Monitor(cmd_show_hooks_monitor_line(o).into_iter().collect())
+        } else {
+            // An array with no item is not shown as inherited.
+            let empty_array = array_key.is_none() && o.is_array() && o.array_keys().is_empty();
+            let print_parent = parent && !empty_array;
+            ShowOutput::Options(cmd_show_options_lines(
+                args,
+                o,
+                array_key.as_deref(),
+                print_parent,
+            ))
+        }
+    };
+    let output = options_read(&[owner], |sets| match sets[0].find_only(&name) {
+        Some(o) => Some(output(o, false)),
+        None if args.has(b'A') => sets[0].find_with(&name, |o| output(o, true)),
+        None => None,
+    });
+    let Some(output) = output else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    if let Some(output) = output {
+        cmd_show_options_print_output(args, item, hooks, &output);
+    } else if is_user_option_name(&name) {
+        if args.has(b'q') {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        // fail:
-        free_(argument);
-        cmd_retval::CMD_RETURN_ERROR
-    }
-}
-
-/// Print the subscription of a hook, if it has one.
-unsafe fn cmd_show_hooks_print_monitor(
-    self_: *mut cmd,
-    item: *mut cmdq_item,
-    o: *mut options_entry,
-) {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let mut template = args_get(args, b'F');
-
-        let Some(value) = hooks_monitor_to_string(o) else {
-            return;
-        };
-        let Some((type_, id, format)) = hooks_monitor_get(o) else {
-            return;
-        };
-        if template.is_null() {
-            template = SHOW_HOOKS_MONITOR_TEMPLATE;
-        }
-
-        let target = match type_ {
-            monitor_type::MONITOR_SESSION => String::new(),
-            monitor_type::MONITOR_PANE => format!("%{id}"),
-            monitor_type::MONITOR_ALL_PANES => "%*".to_string(),
-            monitor_type::MONITOR_WINDOW => format!("@{id}"),
-            monitor_type::MONITOR_ALL_WINDOWS => "@*".to_string(),
-        };
-
-        let ft = format_create_from_target(item);
-        format_add!(ft, "option_name", "{}", options_name(o));
-        format_add!(ft, "option_value", "{}", value);
-        format_add!(ft, "option_value_only", "{}", 0);
-        format_add!(ft, "option_is_parent", "{}", 0);
-        format_add!(ft, "option_is_array", "{}", 0);
-        format_add!(ft, "option_is_string", "{}", 1);
-        format_add!(ft, "option_is_hook", "{}", 1);
-        format_add!(ft, "option_is_user", "{}", 1);
-        format_add!(ft, "option_has_value", "{}", 1);
-        format_add!(ft, "option_array_key", "{}", "");
-        format_add!(ft, "option_has_array_key", "0");
-        format_add!(ft, "hook_monitor_target", "{}", target);
-        format_add_cstr(ft, "hook_monitor_format", format.as_ptr().cast());
-
-        let fire_count = hooks_monitor_get_fire_count(o);
-        format_add!(ft, "hook_fire_count", "{}", fire_count);
-
-        let fire_time = hooks_monitor_get_fire_time(o);
-        if fire_time != 0 {
-            let tv = timeval {
-                tv_sec: fire_time,
-                tv_usec: 0,
-            };
-            format_add_tv(ft, c!("hook_fire_time"), &tv);
-        }
-
-        let line = format_expand(ft, template);
-        format_free(ft);
-
-        cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
-        free_(line);
-    }
-}
-
-pub unsafe fn cmd_show_options_print(
-    self_: *mut cmd,
-    item: *mut cmdq_item,
-    o: *mut options_entry,
-    array_key: Option<&str>,
-    parent: i32,
-) {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let name = options_name(o);
-        let mut template = args_get(args, b'F');
-        let value: *mut u8;
-        let mut has_value = 1;
-        let oe = options_table_entry(o);
-
-        if array_key.is_some() {
-            value = options_to_string(o, array_key, 0);
-        } else if options_is_array(o) {
-            let mut a = options_array_first(o);
-            if !a.is_null() {
-                while !a.is_null() {
-                    cmd_show_options_print(self_, item, o, Some(options_array_item_key(a)), parent);
-                    a = options_array_next(a);
-                }
-                return;
-            }
-            if template.is_null() && args_has(args, 'v') {
-                return;
-            }
-            value = xstrdup(c!("")).as_ptr();
-            has_value = 0;
-        } else {
-            value = options_to_string(o, None, 0);
-        }
-
-        if template.is_null() {
-            template = SHOW_OPTIONS_TEMPLATE;
-        }
-
-        let mut is_hook = 0;
-        let mut is_user = 0;
-        if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_HOOK != 0 {
-            is_hook = 1;
-        } else if oe.is_null() {
-            is_user = 1;
-        }
-
-        let ft = format_create_from_target(item);
-        format_add!(ft, "option_name", "{}", name);
-        format_add_cstr(ft, "option_value", value);
-        format_add!(ft, "option_value_only", "{}", args_has_count(args, b'v'));
-        format_add!(ft, "option_is_parent", "{}", parent);
-        format_add!(ft, "option_is_array", "{}", options_is_array(o) as i32);
-        format_add!(ft, "option_is_string", "{}", options_is_string(o) as i32);
-        format_add!(ft, "option_is_hook", "{}", is_hook);
-        format_add!(ft, "option_is_user", "{}", is_user);
-        format_add!(ft, "option_has_value", "{}", has_value);
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY) {
-            let fire_count = options_get_fire_count(o);
-            format_add!(ft, "hook_fire_count", "{}", fire_count);
-
-            let fire_time = options_get_fire_time(o);
-            if fire_time != 0 {
-                let tv = timeval {
-                    tv_sec: fire_time,
-                    tv_usec: 0,
-                };
-                format_add_tv(ft, c!("hook_fire_time"), &tv);
-            }
-        }
-        if let Some(key) = array_key {
-            format_add!(ft, "option_array_key", "{}", key);
-            format_add!(ft, "option_has_array_key", "1");
-        } else {
-            format_add!(ft, "option_array_key", "{}", "");
-            format_add!(ft, "option_has_array_key", "0");
-        }
-        let line = format_expand(ft, template);
-        format_free(ft);
-
-        cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
-        free_(line);
-        free_(value);
-    }
-}
-
-pub unsafe fn cmd_show_options_all(
-    self_: *mut cmd,
-    item: *mut cmdq_item,
-    scope: i32,
-    oo: *mut options,
-) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let mut o: *mut options_entry;
-        let mut parent;
-
-        o = options_first(oo);
-        while !o.is_null() {
-            if options_table_entry(o).is_null() {
-                let name = options_name(o);
-                let is_user_hook = name.starts_with('@')
-                    && (hooks_is_event(name) || !options_get_monitor_data(o).is_null());
-                if !std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY) {
-                    if !is_user_hook || args_has(args, 'H') {
-                        cmd_show_options_print(self_, item, o, None, 0);
-                    }
-                } else if is_user_hook {
-                    cmd_show_options_print(self_, item, o, None, 0);
-                }
-            }
-            o = options_next(o);
-        }
-
-        for oe in &OPTIONS_TABLE {
-            if !oe.scope & scope != 0 {
-                continue;
-            }
-
-            if !std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY)
-                && !args_has(args, 'H')
-                && (oe.flags & OPTIONS_TABLE_IS_HOOK != 0)
-                || (std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY)
-                    && (!oe.flags & OPTIONS_TABLE_IS_HOOK != 0))
-            {
-                continue;
-            }
-
-            o = options_get_only(oo, oe.name);
-            if o.is_null() {
-                if !args_has(args, 'A') {
-                    continue;
-                }
-                o = options_get(&mut *oo, oe.name);
-                if o.is_null() {
-                    continue;
-                }
-                parent = 1;
-            } else {
-                parent = 0;
-            }
-
-            cmd_show_options_print(self_, item, o, None, parent);
-        }
+        cmdq_error_bytes_id(item, &[b"invalid option: ", argument.as_slice()].concat());
+        return cmd_retval::CMD_RETURN_ERROR;
     }
     cmd_retval::CMD_RETURN_NORMAL
+}
+
+/// What the output of the subscription of a hook needs, as owned values: the options are not held
+/// while the template expands.
+struct ShowMonitorLine {
+    name: Vec<u8>,
+    value: Vec<u8>,
+    target: String,
+    format: Vec<u8>,
+    fire_count: u32,
+    fire_time: time_t,
+}
+
+/// What the output of one option, or of one item of an array option, needs, as owned values.
+struct ShowLine {
+    name: Vec<u8>,
+    value: Vec<u8>,
+    array_key: Option<Vec<u8>>,
+    parent: bool,
+    is_array: bool,
+    is_string: bool,
+    is_hook: u32,
+    is_user: u32,
+    has_value: u32,
+    fire_count: u32,
+    fire_time: time_t,
+}
+
+/// What a command prints for an option that it found.
+enum ShowOutput {
+    /// The subscriptions of hooks.
+    Monitor(Vec<ShowMonitorLine>),
+    /// The lines of an option.
+    Options(Vec<ShowLine>),
+}
+
+/// The subscription of a hook, if it has one.
+fn cmd_show_hooks_monitor_line(o: &options_entry) -> Option<ShowMonitorLine> {
+    let (value, monitor, fire_count, fire_time) = (
+        hooks_monitor_to_bytes(o),
+        hooks_monitor_get(o),
+        hooks_monitor_get_fire_count(o),
+        hooks_monitor_get_fire_time(o),
+    );
+    let (Some(value), Some((type_, id, format))) = (value, monitor) else {
+        return None;
+    };
+
+    let target = match type_ {
+        monitor_type::MONITOR_SESSION => String::new(),
+        monitor_type::MONITOR_PANE => format!("%{id}"),
+        monitor_type::MONITOR_ALL_PANES => "%*".to_string(),
+        monitor_type::MONITOR_WINDOW => format!("@{id}"),
+        monitor_type::MONITOR_ALL_WINDOWS => "@*".to_string(),
+    };
+    Some(ShowMonitorLine {
+        name: o.name().to_vec(),
+        value,
+        target,
+        format: format.into_bytes(),
+        fire_count,
+        fire_time,
+    })
+}
+
+/// Print the subscription of a hook.
+fn cmd_show_hooks_print_monitor(args: &args, item: CmdqItemId, line: &ShowMonitorLine) {
+    let template = cmd_show_options_template(args).unwrap_or(SHOW_HOOKS_MONITOR_TEMPLATE);
+
+    let mut ft = FormatTree::from_target(item);
+    ft.add_bytes("option_name", &line.name);
+    ft.add_bytes("option_value", &line.value);
+    ft.add("option_value_only", 0);
+    ft.add("option_is_parent", 0);
+    ft.add("option_is_array", 0);
+    ft.add("option_is_string", 1);
+    ft.add("option_is_hook", 1);
+    ft.add("option_is_user", 1);
+    ft.add("option_has_value", 1);
+    ft.add("option_array_key", "");
+    ft.add("option_has_array_key", "0");
+    ft.add("hook_monitor_target", &line.target);
+    ft.add_bytes("hook_monitor_format", &line.format);
+
+    ft.add("hook_fire_count", line.fire_count);
+    if line.fire_time != 0 {
+        let tv = timeval {
+            tv_sec: line.fire_time,
+            tv_usec: 0,
+        };
+        ft.add_tv("hook_fire_time", &tv);
+    }
+
+    let line = ft.expand(template);
+    cmdq_print_bytes_id(item, &line);
+}
+
+/// The lines for an option, or for one item of an array option, or for each item of an array
+/// option.
+fn cmd_show_options_lines(
+    args: &args,
+    o: &options_entry,
+    array_key: Option<&[u8]>,
+    parent: bool,
+) -> Vec<ShowLine> {
+    let mut has_value = 1;
+    let oe = o.table();
+    let template = cmd_show_options_template(args);
+
+    let value = if array_key.is_some() {
+        o.to_bytes(array_key, 0)
+    } else if o.is_array() {
+        let keys = o.array_keys();
+        if !keys.is_empty() {
+            return keys
+                .into_iter()
+                .flat_map(|key| cmd_show_options_lines(args, o, Some(key), parent))
+                .collect();
+        }
+        if template.is_none() && args.has(b'v') {
+            return Vec::new();
+        }
+        has_value = 0;
+        Vec::new()
+    } else {
+        o.to_bytes(None, 0)
+    };
+
+    let mut is_hook = 0;
+    let mut is_user = 0;
+    if oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0) {
+        is_hook = 1;
+    } else if oe.is_none() {
+        is_user = 1;
+    }
+
+    vec![ShowLine {
+        name: o.name().to_vec(),
+        value,
+        array_key: array_key.map(<[u8]>::to_vec),
+        parent,
+        is_array: o.is_array(),
+        is_string: o.is_string(),
+        is_hook,
+        is_user,
+        has_value,
+        fire_count: o.fire_count(),
+        fire_time: o.fire_time(),
+    }]
+}
+
+/// Print a line of an option.
+fn cmd_show_options_print_line(args: &args, item: CmdqItemId, hooks: bool, line: &ShowLine) {
+    let template = cmd_show_options_template(args).unwrap_or(SHOW_OPTIONS_TEMPLATE);
+
+    let mut ft = FormatTree::from_target(item);
+    ft.add_bytes("option_name", &line.name);
+    ft.add_bytes("option_value", &line.value);
+    ft.add("option_value_only", args.has_count(b'v'));
+    ft.add("option_is_parent", u32::from(line.parent));
+    ft.add("option_is_array", u32::from(line.is_array));
+    ft.add("option_is_string", u32::from(line.is_string));
+    ft.add("option_is_hook", line.is_hook);
+    ft.add("option_is_user", line.is_user);
+    ft.add("option_has_value", line.has_value);
+    if hooks {
+        ft.add("hook_fire_count", line.fire_count);
+
+        if line.fire_time != 0 {
+            let tv = timeval {
+                tv_sec: line.fire_time,
+                tv_usec: 0,
+            };
+            ft.add_tv("hook_fire_time", &tv);
+        }
+    }
+    if let Some(key) = &line.array_key {
+        ft.add_bytes("option_array_key", key);
+        ft.add("option_has_array_key", "1");
+    } else {
+        ft.add("option_array_key", "");
+        ft.add("option_has_array_key", "0");
+    }
+    let line = ft.expand(template);
+    cmdq_print_bytes_id(item, &line);
+}
+
+/// Print what a command found for an option.
+fn cmd_show_options_print_output(args: &args, item: CmdqItemId, hooks: bool, output: &ShowOutput) {
+    match output {
+        ShowOutput::Monitor(lines) => {
+            for line in lines {
+                cmd_show_hooks_print_monitor(args, item, line);
+            }
+        }
+        ShowOutput::Options(lines) => {
+            for line in lines {
+                cmd_show_options_print_line(args, item, hooks, line);
+            }
+        }
+    }
+}
+
+/// The lines of each option of a set (the options that the set has, then the ones of the table
+/// that the scope has).
+fn cmd_show_options_all(args: &args, hooks: bool, scope: i32, set: &options) -> Vec<ShowLine> {
+    let mut all = Vec::new();
+    for o in set.entries() {
+        if o.table().is_none() {
+            let name = o.name();
+            let is_user_hook =
+                is_user_option_name(name) && (hooks_is_event(name) || o.has_monitor());
+            if !hooks {
+                if !is_user_hook || args.has(b'H') {
+                    all.extend(cmd_show_options_lines(args, o, None, false));
+                }
+            } else if is_user_hook {
+                all.extend(cmd_show_options_lines(args, o, None, false));
+            }
+        }
+    }
+
+    for oe in &OPTIONS_TABLE {
+        if !oe.scope & scope != 0 {
+            continue;
+        }
+
+        if !hooks && !args.has(b'H') && (oe.flags & OPTIONS_TABLE_IS_HOOK != 0)
+            || (hooks && (!oe.flags & OPTIONS_TABLE_IS_HOOK != 0))
+        {
+            continue;
+        }
+
+        let lines = match set.find_only(oe.name) {
+            Some(o) => cmd_show_options_lines(args, o, None, false),
+            None if args.has(b'A') => {
+                match set.find_with(oe.name, |o| cmd_show_options_lines(args, o, None, true)) {
+                    Some(lines) => lines,
+                    None => continue,
+                }
+            }
+            None => continue,
+        };
+        all.extend(lines);
+    }
+    all
 }
