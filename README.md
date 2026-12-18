@@ -69,6 +69,26 @@ ln -sf /usr/lib64/libevent_core-2.1.so.7 ~/.cache/libevent-link/libevent_core.so
 RUSTFLAGS="-L $HOME/.cache/libevent-link" cargo build --release
 ```
 
+### systemd
+
+On Linux, retmux works with systemd as tmux 3.8 does when it is built with
+`--enable-systemd`:
+
+- A server that systemd starts by socket activation uses the socket that
+  systemd gives it.
+- Each new pane runs in its own scope of the user manager
+  (`tmux-spawn-<uuid>.scope`), so systemd-oomd can stop one pane and not the
+  whole server.
+
+retmux does this itself: it needs no libsystemd at build time or at run time.
+Without a systemd user manager, the panes stay in the cgroup of the server, as
+in a build without systemd. On other systems these features do nothing. To
+build without them (as `--disable-systemd`):
+
+```sh
+cargo build --release --no-default-features --features sixel
+```
+
 ## Authors
 
 - Collin Richards: started the project and wrote the port of tmux 3.5a.

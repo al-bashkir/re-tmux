@@ -2,7 +2,12 @@ pub mod b64;
 pub mod getopt;
 pub mod imsg;
 pub mod imsg_buffer;
+#[cfg(systemd)]
 pub mod systemd;
+#[cfg(cgroups)]
+mod systemd_bus;
+#[cfg(cgroups)]
+mod systemd_cgroup;
 
 mod setproctitle;
 mod strtonum;

@@ -5,6 +5,21 @@ fn main() {
     println!("cargo::rerun-if-changed=src/cmd_parse.lalrpop");
     lalrpop::process_root().unwrap();
 
+    // The features systemd and cgroups (on by default) work only on Linux: on another system the
+    // build is the one of tmux 3.8 without systemd. The code tests `cfg(systemd)` and
+    // `cfg(cgroups)`, which are set here from the target (not the host, for a cross build).
+    println!("cargo::rustc-check-cfg=cfg(systemd)");
+    println!("cargo::rustc-check-cfg=cfg(cgroups)");
+    let linux = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
+    if linux && std::env::var_os("CARGO_FEATURE_SYSTEMD").is_some() {
+        println!("cargo::rustc-cfg=systemd");
+        // The feature cgroups turns systemd on as well (Cargo.toml), as configure of tmux 3.8
+        // refuses cgroups without systemd.
+        if std::env::var_os("CARGO_FEATURE_CGROUPS").is_some() {
+            println!("cargo::rustc-cfg=cgroups");
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         use std::path::PathBuf;

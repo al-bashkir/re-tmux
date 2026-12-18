@@ -339,7 +339,7 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
     let socket_path = socket_path.as_slice();
 
     // #ifdef HAVE_SYSTEMD
-    #[cfg(feature = "systemd")]
+    #[cfg(systemd)]
     {
         if crate::compat::systemd::systemd_activated() {
             // There is no lock file. As in tmux 3.8 the server gets 0 in its place, and closes
@@ -349,7 +349,7 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
             fd = client_connect(&base, socket_path, client_flags_now);
         }
     }
-    #[cfg(not(feature = "systemd"))]
+    #[cfg(not(systemd))]
     {
         fd = client_connect(&base, socket_path, client_flags_now);
     }
