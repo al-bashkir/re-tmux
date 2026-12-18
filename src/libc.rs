@@ -909,8 +909,14 @@ mod multibyte_tests {
         assert_eq!(mbrtowc("\u{e9}".as_bytes()), MbChar::Char(0xe9));
         assert_eq!(mbrtowc("\u{4e2d}x".as_bytes()), MbChar::Char(0x4e2d));
         assert_eq!(mbrtowc("\u{1f600}".as_bytes()), MbChar::Char(0x1f600));
-        // As mbtowc did: a value above U+10FFFF with a valid 4 byte form is a character.
-        assert_eq!(mbrtowc(b"\xf4\x90\x80\x80"), MbChar::Char(0x110000));
+        // As mbtowc did: glibc reads a value above U+10FFFF with a valid 4 byte form as a
+        // character; the C library of macOS refuses it.
+        let above = if cfg!(target_env = "gnu") {
+            MbChar::Char(0x110000)
+        } else {
+            MbChar::Invalid(::libc::EILSEQ)
+        };
+        assert_eq!(mbrtowc(b"\xf4\x90\x80\x80"), above);
         assert_eq!(mbrtowc(b"\0a"), MbChar::Nul);
     }
 
@@ -948,9 +954,15 @@ mod multibyte_tests {
         assert_eq!(out[..4], [0xe4, 0xb8, 0xad, 0xaa]);
         assert_eq!(wcrtomb(0x1f600, &mut out), Ok(4));
         assert_eq!(out[..4], "\u{1f600}".as_bytes()[..]);
-        // As wctomb did: NUL is one byte, above U+10FFFF has 4 bytes, a surrogate is an error.
+        // As wctomb did: NUL is one byte, a surrogate is an error, and glibc writes 4 bytes for a
+        // value above U+10FFFF (the C library of macOS refuses it).
         assert_eq!(wcrtomb(0, &mut out), Ok(1));
-        assert_eq!(wcrtomb(0x110000, &mut out), Ok(4));
+        let above = if cfg!(target_env = "gnu") {
+            Ok(4)
+        } else {
+            Err(::libc::EILSEQ)
+        };
+        assert_eq!(wcrtomb(0x110000, &mut out), above);
         assert_eq!(wcrtomb(0xd800, &mut out), Err(::libc::EILSEQ));
         assert_eq!(wcrtomb(-1, &mut out), Err(::libc::EILSEQ));
     }

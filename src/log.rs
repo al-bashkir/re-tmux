@@ -279,6 +279,8 @@ mod tests {
         assert!(text.contains(" %s-invalid-utf8 ["), "{text}");
     }
 
+    // macOS has no /dev/full.
+    #[cfg(target_os = "linux")]
     #[test]
     fn closing_a_log_that_cannot_flush_ends_the_log() {
         let _serial = SERIAL

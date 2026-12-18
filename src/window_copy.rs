@@ -8422,6 +8422,9 @@ mod tests {
         assert_eq!(bytes(b"a\tb"), b"a\tb");
     }
 
+    // mbrtowc of glibc reads the bytes of a code point above U+10FFFF as one character; the C
+    // library of macOS refuses them.
+    #[cfg(target_env = "gnu")]
     #[test]
     fn the_text_of_a_search_keeps_a_character_that_is_not_valid_utf8() {
         crate::libc::set_utf8_locale();

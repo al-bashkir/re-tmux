@@ -1741,6 +1741,26 @@ pub(crate) fn event_loop_once() -> libc::c_int {
     unsafe { crate::event_::event_loop(crate::event_::EVLOOP_ONCE) }
 }
 
+/// The two ends of a new pseudo-terminal, for tests: the master and the slave.
+#[cfg(test)]
+pub(crate) fn openpty() -> (OwnedFd, OwnedFd) {
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: the two ints live for the call, and the null pointers ask for no name, mode or
+    // size.
+    let rc = unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0);
+    // SAFETY: openpty made the two descriptors, and nothing else owns them.
+    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2115,8 +2135,17 @@ mod tests {
 
     #[test]
     fn strsignal_gives_the_text_of_the_signal() {
-        assert_eq!(strsignal(libc::SIGTERM), b"Terminated");
-        assert_eq!(strsignal(libc::SIGCONT), b"Continued");
+        // glibc gives the name; the C library of macOS adds the number ("Terminated: 15").
+        let check = |sig, name: &str| {
+            let want = if cfg!(target_os = "macos") {
+                format!("{name}: {sig}")
+            } else {
+                name.to_string()
+            };
+            assert_eq!(strsignal(sig), want.as_bytes());
+        };
+        check(libc::SIGTERM, "Terminated");
+        check(libc::SIGCONT, "Continued");
     }
 
     #[test]
@@ -2186,25 +2215,6 @@ mod tests {
         sigprocmask_set(&old).unwrap();
         assert!(!blocked(libc::SIGUSR1));
         assert!(!blocked(libc::SIGTERM));
-    }
-
-    /// The two ends of a new pseudo-terminal: the master and the slave.
-    fn openpty() -> (OwnedFd, OwnedFd) {
-        let (mut master, mut slave) = (-1, -1);
-        // SAFETY: the two ints live for the call, and the null pointers ask for no name, mode or
-        // size.
-        let rc = unsafe {
-            libc::openpty(
-                &raw mut master,
-                &raw mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(rc, 0);
-        // SAFETY: openpty made the two descriptors, and nothing else owns them.
-        unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
     }
 
     #[test]

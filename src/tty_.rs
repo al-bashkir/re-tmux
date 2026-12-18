@@ -4056,21 +4056,17 @@ mod tests {
         }
     }
 
-    /// The set-up of the tty of a client whose descriptor is a terminal (the master side of a
-    /// pseudo terminal, which needs no process): the tty is reset, but the overlay, the theme, the
-    /// theme colours and the count of lost bytes stay, and the tty takes a copy of the name.
+    /// The set-up of the tty of a client whose descriptor is a terminal (the slave side of a new
+    /// pseudo terminal, as a client has; it needs no process): the tty is reset, but the overlay,
+    /// the theme, the theme colours and the count of lost bytes stay, and the tty takes a copy of
+    /// the name.
     #[test]
     fn the_set_up_of_a_tty_keeps_the_fields_that_the_client_had_before() {
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/ptmx")
-        else {
-            return;
-        };
+        // macOS does not take the master side of a pseudo terminal as a terminal.
+        let (_master, slave) = crate::sys::openpty();
         let mut c = client::new(1);
         c.name = Some(Box::from(&b"client-1"[..]));
-        c.fd = Some(Box::new(std::os::fd::OwnedFd::from(file)));
+        c.fd = Some(Box::new(slave));
         // The size of a new client, and what the set-up must not reset.
         assert_eq!((c.tty.sx, c.tty.sy), (80, 24));
         assert!(c.tty.theme == client_theme::THEME_UNKNOWN);

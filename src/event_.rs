@@ -1042,14 +1042,23 @@ mod tests {
         assert!(!sig.pending(EV_SIGNAL));
         assert_eq!(sig.add(None), 0);
         assert!(sig.pending(EV_SIGNAL));
-        // SAFETY: the signal is handled by libevent while the event is added.
-        unsafe { ::libc::raise(::libc::SIGUSR2) };
+        // raise sends the signal to this thread. The base of the tests uses kqueue on macOS, which
+        // sees only a signal sent to the process, so there the signal goes to the process.
+        let send_usr2 = || {
+            if cfg!(target_os = "macos") {
+                let pid = ::libc::pid_t::try_from(std::process::id()).unwrap();
+                crate::sys::kill(pid, ::libc::SIGUSR2).unwrap();
+            } else {
+                // SAFETY: the signal is handled by libevent while the event is added.
+                unsafe { ::libc::raise(::libc::SIGUSR2) };
+            }
+        };
+        send_usr2();
         // SAFETY: as above.
         unsafe { event_loop(EVLOOP_NONBLOCK) };
         assert_eq!(FIRED.get(), 17);
         assert!(sig.pending(EV_SIGNAL));
-        // SAFETY: as above.
-        unsafe { ::libc::raise(::libc::SIGUSR2) };
+        send_usr2();
         // SAFETY: as above.
         unsafe { event_loop(EVLOOP_NONBLOCK) };
         assert_eq!(FIRED.get(), 27);

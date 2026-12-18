@@ -159,16 +159,7 @@ pub fn checkshell_bytes(shell: &[u8]) -> bool {
     crate::sys::can_execute(&shell)
 }
 
-/// The name of the program: `argv[0]` after the last "/" (`getprogname` of glibc). The macOS build
-/// has always used the fixed name "tmux".
-fn getprogname() -> Vec<u8> {
-    if cfg!(target_os = "macos") {
-        return b"tmux".to_vec();
-    }
-    getprogname_argv0()
-}
-
-/// `argv[0]` after the last "/", on every system.
+/// The name of the program: `argv[0]` after the last "/" (`getprogname` of glibc and of macOS).
 fn getprogname_argv0() -> Vec<u8> {
     let argv0 = std::env::args_os().next().unwrap_or_default().into_vec();
     argv0
@@ -182,7 +173,7 @@ fn getprogname_argv0() -> Vec<u8> {
 /// program, as a login shell has it, is not part of the name.)
 fn areshell(shell: &[u8]) -> bool {
     let name = shell.rsplit(|&b| b == b'/').next().unwrap_or_default();
-    let progname = getprogname();
+    let progname = getprogname_argv0();
     name == progname.strip_prefix(b"-").unwrap_or(&progname)
 }
 

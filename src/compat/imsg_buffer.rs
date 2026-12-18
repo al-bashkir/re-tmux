@@ -63,6 +63,10 @@ impl MsgBuf {
                 passed = Some(fd.as_fd());
             }
         }
+        // Nothing queued: no call (macOS refuses a sendmsg with no data, EMSGSIZE).
+        if iov.is_empty() {
+            return Ok(false);
+        }
         let has_fd = passed.is_some();
 
         let n = loop {
