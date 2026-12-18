@@ -1590,9 +1590,17 @@ mod tests {
         assert_eq!(x11(b"#-1-1-1-"), -1);
         assert_eq!(x11(b"#+f+f+f"), colour_join_rgb(15, 15, 15));
         assert_eq!(x11(b"#f f f "), colour_join_rgb(15, 15, 15));
-        // A 0x prefix is not a number of two digits.
-        assert_eq!(x11(b"rgb:0x/0x/0x"), -1);
-        assert_eq!(x11(b"#0x1f20"), -1);
+        // A 0x prefix in two digits: the sscanf of the C library decides, as in tmux 3.8. glibc
+        // 2.39 reads `0x` as 0 (`#0x1f20` is 0, 0x1f, 0x20); glibc 2.43 refuses it (-1).
+        let scanned = |text: &std::ffi::CStr, format| {
+            sscanf_rgb(text, format)
+                .map_or(-1, |[r, g, b]| colour_join_rgb(r as u8, g as u8, b as u8))
+        };
+        assert_eq!(
+            x11(b"rgb:0x/0x/0x"),
+            scanned(c"rgb:0x/0x/0x", ScanRgb::RgbHex2)
+        );
+        assert_eq!(x11(b"#0x1f20"), scanned(c"#0x1f20", ScanRgb::HashHex2));
         // A letter that is not a digit stops the match.
         assert_eq!(x11(b"rgb:zz/80/00"), -1);
         assert_eq!(x11(b"#ff80zz"), -1);
