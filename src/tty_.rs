@@ -759,6 +759,13 @@ pub fn tty_stop_tty(c: &mut client) {
         return;
     }
 
+    // A sync can be open while a redraw is deferred: without its end the terminal stays frozen.
+    if tty.flags.intersects(tty_flags::TTY_SYNCING) {
+        tty.flags &= !tty_flags::TTY_SYNCING;
+        if tty.has(tty_code_code::TTYC_SYNC) {
+            tty_raw(fd, &tty.term().string_i(tty_code_code::TTYC_SYNC, 2));
+        }
+    }
     tty_raw(
         fd,
         &tty.term()
@@ -4093,6 +4100,42 @@ mod tests {
         assert_eq!((c.tty.ccolour, c.tty.fg, c.tty.bg), (-1, -1, -1));
         assert_eq!(c.tty.mouse_last_pane, -1);
         assert!(c.tty.cstyle == screen_cursor_style::SCREEN_CURSOR_DEFAULT);
+    }
+
+    /// A tty that stops while a synchronized update is open (a redraw is deferred) ends the update:
+    /// else the terminal does not show what comes after the client.
+    #[test]
+    fn a_tty_that_stops_ends_an_open_synchronized_update() {
+        use std::io::Read;
+
+        crate::options_::options_ensure_global_defaults();
+        let (master, slave) = crate::sys::openpty();
+        let mut c = client::new(1);
+        c.fd = Some(Box::new(slave));
+        assert!(tty_init(&mut c).is_ok());
+        let mut term = tty_term::blank();
+        tty_term_apply(
+            &mut term,
+            b"Sync=\\E[?2026%?%p1%{1}%-%tl%eh%;",
+            true,
+            term_flags::empty(),
+        );
+        c.tty.term = Some(Box::new(term));
+        c.tty.flags |= tty_flags::TTY_STARTED | tty_flags::TTY_SYNCING;
+
+        tty_stop_tty(&mut c);
+        assert!(!c.tty.flags.intersects(tty_flags::TTY_SYNCING));
+
+        // The mark ends the read when nothing else was written.
+        tty_raw(std::os::fd::AsFd::as_fd(c.fd.as_deref().unwrap()), b"MARK");
+        let mut master = std::fs::File::from(master);
+        let mut got = Vec::new();
+        while !got.ends_with(b"MARK") {
+            let mut byte = [0];
+            master.read_exact(&mut byte).unwrap();
+            got.push(byte[0]);
+        }
+        assert_eq!(got, b"\x1b[?2026lMARK");
     }
 
     #[test]

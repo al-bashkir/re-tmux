@@ -2829,7 +2829,8 @@ fn window_has_mouse_all_pane(w: WindowId) -> bool {
 }
 
 /// Set the mode of the terminal of a client for the screen of a source, then reset the attributes,
-/// end the sync and put the flags back. A source with no screen sets the mode with no screen.
+/// end the sync (if no redraw of the window is deferred) and put the flags back. A source with no
+/// screen sets the mode with no screen.
 fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, flags: tty_flags) {
     client_update(c, |cl| {
         let tty = &mut cl.tty;
@@ -2859,8 +2860,14 @@ fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, fla
         }
         tty_reset(tty);
 
-        // All writing must be done, send a sync end (if it was started).
-        tty_sync_end(tty);
+        // All writing must be done, send a sync end (if it was started). If the redraw of the
+        // window is deferred, what is written is only a part of the change (an erase whose new
+        // lines wait for the redraw): the sync goes on until the redraw, or the terminal shows
+        // that part. A blocked terminal can wait long for its redraw, so its sync ends.
+        let deferred = cl.flags.intersects(client_flag::REDRAWWINDOW);
+        if !deferred || flags.intersects(tty_flags::TTY_BLOCK) {
+            tty_sync_end(tty);
+        }
         tty.flags |= flags;
     });
 }
