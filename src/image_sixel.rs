@@ -1077,8 +1077,14 @@ mod tests {
     #[test]
     fn strtoul_gives_the_value_and_the_end_of_glibc() {
         // Every white space byte of the C locale, both signs, digits, a bytes that stops the
-        // number, a byte of a multi-byte character and the NUL that ends the C string.
-        let alphabet = b" \t\n\x0b\x0c\r+-059a;\x85\xa0\0";
+        // number, a byte of a multi-byte character and the NUL that ends the C string. The parser
+        // takes the white space of glibc; the C library of macOS also skips 0x85 and 0xa0 in a
+        // UTF-8 locale, so those bytes are compared on glibc only.
+        let alphabet: &[u8] = if cfg!(target_env = "gnu") {
+            b" \t\n\x0b\x0c\r+-059a;\x85\xa0\0"
+        } else {
+            b" \t\n\x0b\x0c\r+-059a;\0"
+        };
         for len in 0..=4 {
             same_as_glibc(alphabet, len);
         }
