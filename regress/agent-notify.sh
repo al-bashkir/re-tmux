@@ -64,6 +64,13 @@ done
 # An agent in the window that the client shows is seen: it goes working and idle,
 # and no message is shown.
 $TMUX splitw -d -t:0 "$D/claude" || fail "splitw failed"
+# Output before the program runs would use up the check for an agent (at most one in a second).
+n=0
+while [ "$($TMUX display -p -t%2 '#{pane_current_command}')" != claude ]; do
+	n=$((n + 1))
+	[ $n -le 300 ] || fail "pane %2 does not run claude"
+	sleep 0.05
+done
 $TMUX send-keys -t%2 'esc to interrupt' Enter
 wait_state %2 working
 $TMUX send-keys -R -t%2
