@@ -175,6 +175,11 @@ spaces or commas; the default is `terminal`):
   retmux notification, turn that off in omp or start omp with
   `PI_NO_DESKTOP_NOTIFY=1`.
 
+With `set -s focus-events on`, a client counts only while its terminal has the
+focus. While you work in another application, you also get a notice for an
+agent in the current window, and the agent stays `done` until you come back.
+The terminal must report its focus.
+
 The user hooks `@agent-done` and `@agent-blocked` run on each notice,
 whatever `@agents-notify` is. They run for the pane of the agent, with the
 formats `hook_agent_name`, `hook_agent_state`, `hook_pane`, `hook_window`,
@@ -269,7 +274,7 @@ output while an agent does nothing. retmux looks for the signs once a second:
 - A permission dialog at the bottom of the screen, or a bell, makes it
   `blocked`.
 - When the signs of work have been gone for 3 seconds, the state is `done`,
-  or `idle` if a client shows the pane.
+  or `idle` if a client with the focus shows the pane (see "Notifications").
 - An agent that shows none of these signs stays `idle`.
 
 This is a guess. For exact states, an agent can report its true state from

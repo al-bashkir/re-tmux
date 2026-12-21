@@ -136,7 +136,7 @@ pub enum AgentEvent {
 }
 
 /// The state after an event. An agent that has a reported state only takes reports. `seen` is
-/// true when the window of the pane is the current window of an attached client.
+/// true when an attached client that has the focus shows the pane (`pane_seen`).
 pub fn next_state(state: AgentState, reported: bool, event: AgentEvent, seen: bool) -> AgentState {
     match event {
         AgentEvent::Report(AgentState::Done) if seen => AgentState::Idle,
@@ -606,7 +606,8 @@ fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) 
 }
 
 /// True if a client that is not a control client shows the window of pane `id` as its current
-/// window.
+/// window, and its terminal has the focus. A terminal that does not report the focus (or
+/// `focus-events` is off) always has it.
 fn pane_seen(id: PaneId) -> bool {
     let w = pane_window_id(id);
     all_client_ids().any(|c| {
@@ -614,6 +615,7 @@ fn pane_seen(id: PaneId) -> bool {
             return false;
         };
         !flags.intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)
+            && flags.intersects(client_flag::FOCUSED)
             && session_curw(s).is_some_and(|wl| {
                 with_state(|st| st.winlinks.with(wl, |x| x.window_id == w)) == Some(true)
             })
@@ -1014,7 +1016,7 @@ fn agents_notify(id: PaneId, state: AgentState) {
     if notify_channels(global_user_option("@agents-notify").as_deref()).system {
         notify_system(&text);
     }
-    // No client shows the window of the pane: the pane is not seen, or no message is made.
+    // The pane is not seen, or no message is made: a client that shows it does not have the focus.
     for c in all_client_ids() {
         let Some((flags, Some(_))) = client_flags_and_session(c) else {
             continue;
