@@ -2,6 +2,10 @@
 
 ## main
 
+## 0.4.0 - 2026-12-21
+
+- Change the agents notices: an agent in the current window now also sends a notice and runs `@agent-done` and `@agent-blocked` when the terminal has no focus (needs `focus-events`)
+
 ## 0.3.0 - 2026-12-18
 
 - Add systemd scopes on Linux: each pane runs in its own scope, as tmux 3.8 of the distributions does, so when memory is low `systemd-oomd` can stop one pane and not the whole server

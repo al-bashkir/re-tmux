@@ -4,7 +4,8 @@
 #
 # When an agent that nobody sees is done or needs input, the attached clients get
 # a message in the status line (the channel "message" of @agents-notify, which the script sets:
-# the default is "terminal"). An agent in the window that a client shows gives no message.
+# the default is "terminal"). An agent in the window that a client shows gives no message, unless
+# the terminal of the client has lost the focus (the user is in another application).
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -51,6 +52,7 @@ wait_state() {
 $TMUX new -d -x80 -y24 -s main cat || { cleanup; exit 1; }
 $TMUX set -g display-time 60000 || fail "set failed"
 $TMUX set -g @agents-notify message || fail "set failed"
+$TMUX set -g focus-events on || fail "set failed"
 # The agent of window 1 is not seen: the client shows window 0.
 $TMUX neww -d "$D/claude" || fail "neww failed"
 $TMUX2 new -d -x80 -y24 "env TERM=xterm-256color LC_ALL=C.UTF-8 $TMUX -u attach" || fail "new failed"
@@ -64,11 +66,29 @@ done
 # An agent in the window that the client shows is seen: it goes working and idle,
 # and no message is shown.
 $TMUX splitw -d -t:0 "$D/claude" || fail "splitw failed"
+# Output before the program runs would use up the check for an agent (at most one in a second).
+n=0
+while [ "$($TMUX display -p -t%2 '#{pane_current_command}')" != claude ]; do
+	n=$((n + 1))
+	[ $n -le 300 ] || fail "pane %2 does not run claude"
+	sleep 0.05
+done
 $TMUX send-keys -t%2 'esc to interrupt' Enter
 wait_state %2 working
 $TMUX send-keys -R -t%2
 wait_state %2 idle
 $TMUX2 capture-pane -p -t0 | grep -q "agent claude" && fail "a seen agent gave a message"
+
+# The terminal loses the focus: the same agent is not seen, so the client gets a message and the
+# agent stays done until the focus is back.
+$TMUX send-keys -t%2 'esc to interrupt' Enter
+wait_state %2 working
+$TMUX2 send-keys -t0 -l "$(printf '\033[O')"
+$TMUX send-keys -R -t%2
+wait_screen "agent claude in main:0.1 is done"
+wait_state %2 done
+$TMUX2 send-keys -t0 -l "$(printf '\033[I')"
+wait_state %2 idle
 
 # An agent in another window is done: the client gets a message.
 $TMUX send-keys -t%1 'esc to interrupt' Enter
