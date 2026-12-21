@@ -105,6 +105,12 @@ cannot pass: after a change of an option that changes the command, wait for a
 text that the check before did not show, and not for a text that can be the old
 one.
 
+## Test of the zsh completion
+
+`regress/completion-zsh.sh` runs `zsh` with `retmux completion zsh` in a pane,
+types lines and Tab, and reads the screen. Without `zsh` it checks only that the
+command prints the completion. It fails on tmux 3.8 on purpose.
+
 ## Tests of the automatic save and restore
 
 The scripts for [persist.md](persist.md). Each one fails on tmux 3.8 on purpose

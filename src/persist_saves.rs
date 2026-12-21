@@ -28,8 +28,22 @@ pub fn client_command(args: &[Vec<u8>], socket: &[u8]) -> Option<i32> {
         b"list-saves" => Some(list_saves(rest, socket)),
         b"restore-save" => Some(restore_save(rest, socket)),
         b"setup-agents" => Some(crate::agent_setup::setup_agents(rest)),
+        b"completion" => Some(completion(rest)),
         _ => None,
     }
+}
+
+/// `retmux completion zsh`: print the zsh completion of retmux and tmux.
+fn completion(args: &[Vec<u8>]) -> i32 {
+    if !matches!(args, [shell] if shell == b"zsh") {
+        c_eprintln!("usage: completion zsh");
+        return 1;
+    }
+    c_println!(
+        "{}",
+        include_str!("../contrib/completion/retmux.zsh").trim_end()
+    );
+    0
 }
 
 /// One saved state: `now` (`state.json`), a backup number (1 is the newest) or `bad`
