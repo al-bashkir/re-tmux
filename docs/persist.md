@@ -22,7 +22,7 @@ starts, so for a restore the option must be in the configuration.
 | --- | --- |
 | Sessions, with name and order | Running processes |
 | Windows, with index, name, active window and last window | Session groups |
-| Panes, with the layout (also floating panes), zoom and active pane | Windows linked into more than one session |
+| Panes, with title, the layout (also floating panes), zoom and active pane | Windows linked into more than one session |
 | The directory of each pane | Options that you set at run time |
 | The screen text of each pane, with colours and history | The environment of a session |
 | Programs of a list (see "Programs") | Marks and paste buffers |
@@ -37,19 +37,26 @@ are saved in each session that has them. After a restore they are separate
 sessions and separate windows.
 
 A window that you named keeps its name. A window that has an automatic name
-gets automatic names again.
+gets automatic names again. A window that has its own `automatic-rename-format`
+keeps that format. The mark of the tmux-window-name plugin that a window has a
+name from you (`@tmux_window_name_enabled`) is kept too, so the plugin does not
+name that window again.
+
+A pane gets its saved title back. A program that sets a title, for example the
+shell, replaces it.
 
 ## When it saves
 
 - A change of the structure (a session, window or pane is made, closed,
-  renamed or moved; a layout, zoom, active window or active pane changes) is
-  written 5 seconds after the last change. A change that comes in the meantime
+  renamed or moved; a layout, zoom, active window or active pane changes;
+  `select-pane -T` sets a title) is written 5 seconds after the last change. A change that comes in the meantime
   moves the time.
 - A change that has no event (the directory of a pane, the program in front)
   is found by a check every 5 seconds.
 - The screen text of a pane is written with the next save, at most once in 60
   seconds for each pane, and only when the pane printed something since. Text
   never moves the 5 seconds: a pane with endless output does not stop a save.
+  A title that a program sets is also written with the next save.
 - A pane that is in the alternate screen (for example nvim) saves the lines of
   its main screen that are visible, not the screen of the program.
 - A program counts only after it has been in front for 5 seconds.
