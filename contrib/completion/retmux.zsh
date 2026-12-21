@@ -8,7 +8,7 @@
 
 # The commands that retmux runs in the client. `list-commands` does not have them.
 _retmux_client_commands=(
-  'completion zsh'
+  'completion shell'
   'list-saves '
   'restore-save number'
   'setup-agents [agent ...]'
@@ -79,6 +79,7 @@ _retmux_value() {
     layout-name)
       _wanted layouts expl layout compadd even-horizontal even-vertical main-horizontal \
         main-horizontal-mirrored main-vertical main-vertical-mirrored tiled ;;
+    shell) _wanted shells expl shell compadd bash zsh ;;
     *) _message -e values ${1//-/ } ;;
   esac
 }

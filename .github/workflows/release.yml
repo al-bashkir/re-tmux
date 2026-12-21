@@ -64,6 +64,7 @@ jobs:
           name=retmux-$GITHUB_REF_NAME-$TARGET
           mkdir -p "$name/completions"
           cp target/release/retmux README.md CHANGELOG.md COPYING "$name"/
+          target/release/retmux completion bash > "$name/completions/retmux.bash"
           target/release/retmux completion zsh > "$name/completions/_retmux"
           tar czf "$name.tar.gz" "$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

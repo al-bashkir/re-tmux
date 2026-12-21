@@ -105,11 +105,11 @@ cannot pass: after a change of an option that changes the command, wait for a
 text that the check before did not show, and not for a text that can be the old
 one.
 
-## Test of the zsh completion
+## Test of the shell completions
 
-`regress/completion-zsh.sh` runs `zsh` with `retmux completion zsh` in a pane,
-types lines and Tab, and reads the screen. Without `zsh` it checks only that the
-command prints the completion. It fails on tmux 3.8 on purpose.
+`regress/completion.sh` runs `bash` and `zsh` with `retmux completion SHELL` in a
+pane, types the same lines and Tab in each, and reads the screen. A shell that
+is not installed is skipped. It fails on tmux 3.8 on purpose.
 
 ## Tests of the automatic save and restore
 

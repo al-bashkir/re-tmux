@@ -33,16 +33,18 @@ pub fn client_command(args: &[Vec<u8>], socket: &[u8]) -> Option<i32> {
     }
 }
 
-/// `retmux completion zsh`: print the zsh completion of retmux and tmux.
+/// `retmux completion bash` and `retmux completion zsh`: print the completion of retmux and tmux
+/// for the shell.
 fn completion(args: &[Vec<u8>]) -> i32 {
-    if !matches!(args, [shell] if shell == b"zsh") {
-        c_eprintln!("usage: completion zsh");
-        return 1;
-    }
-    c_println!(
-        "{}",
-        include_str!("../contrib/completion/retmux.zsh").trim_end()
-    );
+    let script = match args {
+        [shell] if shell == b"bash" => include_str!("../contrib/completion/retmux.bash"),
+        [shell] if shell == b"zsh" => include_str!("../contrib/completion/retmux.zsh"),
+        _ => {
+            c_eprintln!("usage: completion bash|zsh");
+            return 1;
+        }
+    };
+    c_println!("{}", script.trim_end());
     0
 }
 
