@@ -327,6 +327,8 @@ fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let title = format_single_from_target_bytes(item, template);
         if window_pane_set_title_id(wp, &title) {
             window_pane_fire_title_changed_id(wp, &title);
+            // Not for each pane-title-changed event: a program can set many titles in a second.
+            persist_dirty();
             if let Some(w) = pane_window_id(wp) {
                 server_redraw_window_borders_id(w);
                 server_status_window_id(w);

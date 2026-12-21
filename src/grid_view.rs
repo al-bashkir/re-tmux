@@ -57,7 +57,7 @@ pub fn grid_view_clear_history(gd: &mut grid, bg: u32) {
         return;
     }
 
-    for _ in 0..sy {
+    for _ in 0..last {
         grid_collect_history(gd, false);
         grid_scroll_history(gd, bg);
     }

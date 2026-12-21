@@ -47,9 +47,9 @@ use crate::options_::{
     options_write,
 };
 use crate::persist_state::{
-    PersistState, SETTLE_MS, SavedAgent, SavedPane, SavedSession, SavedWindow, TEXT_MS,
-    agent_command, decode, encode, program_command, program_listed, replay_filter, save_due,
-    state_key, template_command, valid_agent_id,
+    NAME_OPTIONS, PersistState, SETTLE_MS, SavedAgent, SavedPane, SavedSession, SavedWindow,
+    TEXT_MS, agent_command, decode, encode, program_command, program_listed, replay_filter,
+    save_due, state_key, template_command, valid_agent_id,
 };
 use crate::*;
 
@@ -289,7 +289,7 @@ fn screen_text(s: &screen) -> Vec<u8> {
 
 /// The live server as a state, and the panes of it in the same order (sessions in creation
 /// order, windows by index, panes in the order of the window). Nothing is read from a pane's
-/// screen: the panes have no text yet.
+/// screen: the panes have no text and no title yet.
 fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
     let stable: BTreeMap<PaneId, Option<Vec<Vec<u8>>>> = SAVER.with_borrow(|saver| {
         saver
@@ -345,13 +345,19 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
             }) else {
                 continue;
             };
-            let auto_rename = options_read(&[OptionsOwner::Window(w)], |sets| {
-                sets[0].number("automatic-rename")
-            });
+            let (auto_rename, options) = options_read(&[OptionsOwner::Window(w)], |sets| {
+                let own = NAME_OPTIONS.iter().filter_map(|&name| {
+                    let value = sets[0].find_only(name)?.to_bytes(None, 0);
+                    Some((name.as_bytes().to_vec(), value))
+                });
+                (sets[0].number("automatic-rename") != 0, own.collect())
+            })
+            .unwrap_or_default();
             let mut window = SavedWindow {
                 index,
                 name,
-                auto_rename: auto_rename.is_some_and(|number| number != 0),
+                auto_rename,
+                options,
                 layout: layout_dump(w, false, 0).unwrap_or_default().into_bytes(),
                 zoomed,
                 ..SavedWindow::default()
@@ -377,6 +383,7 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
                 .unwrap_or((None, None));
                 window.panes.push(SavedPane {
                     index: index as u32,
+                    title: Vec::new(),
                     cwd: running
                         .filter(|dir| !dir.is_empty())
                         .or(saved)
@@ -776,6 +783,7 @@ fn save(now: u64, text_on: bool) {
     let old = SAVER.with_borrow(|saver| saver.texts.clone());
     let mut tracks = BTreeMap::new();
     let mut texts = Vec::new();
+    let host = host_name();
     let mut ids = ids.into_iter();
     for pane in state
         .sessions
@@ -784,13 +792,21 @@ fn save(now: u64, text_on: bool) {
         .flat_map(|w| &mut w.panes)
     {
         let Some(id) = ids.next() else { break };
+        // The pane is live.
+        let Some((generation, title)) = with_state(|st| {
+            st.panes
+                .with(id, |p| (p.output_generation, p.base.title().to_vec()))
+        }) else {
+            continue;
+        };
+        // A title goes with the next save, as the text does: a program can set a new one many
+        // times in a second.
+        if Some(&title) != host.as_ref() {
+            pane.title = title;
+        }
         if !text_on {
             continue;
         }
-        // The pane is live.
-        let Some(generation) = with_state(|st| st.panes.with(id, |p| p.output_generation)) else {
-            continue;
-        };
         // A window linked into two sessions has its panes twice: the first one is the capture.
         let mut track = tracks.get(&id).or_else(|| old.get(&id)).copied();
         if track
@@ -1214,6 +1230,9 @@ fn restore_panes(r: &Restore, w: WindowId, sw: &SavedWindow, made: &[Made]) {
             .map_or(&[][..], Vec::as_slice);
         let bytes = replay_text(m.note.as_deref(), text);
         input_parse_buffer(m.wp, &bytes);
+        if !m.saved.title.is_empty() {
+            window_pane_set_title_id(m.wp, &m.saved.title);
+        }
         if let Some(line) = r.line(m.saved, &m.cwd) {
             type_line(m.wp, &line);
         }
@@ -1271,13 +1290,18 @@ fn restore_window(r: &Restore, s: SessionId, sw: &SavedWindow) -> bool {
     let Some(w) = winlink_window(wl) else {
         return false;
     };
-    // A name given to the window turned automatic-rename off for it: only a window that the
-    // user named stays so.
-    if name.is_some() && sw.auto_rename {
-        let _ = options_write(OptionsOwner::Window(w), |oo| {
-            options_remove_or_default_name(oo, "automatic-rename", None)
-        });
-    }
+    options_write(OptionsOwner::Window(w), |oo| {
+        // A name given to the window turned automatic-rename off for it: only a window that the
+        // user named stays so.
+        if name.is_some() && sw.auto_rename {
+            let _ = options_remove_or_default_name(oo, "automatic-rename", None);
+        }
+        for name in NAME_OPTIONS {
+            if let Some((_, value)) = sw.options.iter().find(|(n, _)| n == name.as_bytes()) {
+                oo.set_string(name, false, value);
+            }
+        }
+    });
     if let Ok(root) = layout_json_parse(&sw.layout) {
         resize_window(w, root.sx, root.sy, -1, -1);
     }
