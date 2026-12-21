@@ -2,7 +2,7 @@
 
 ## main
 
-- Add `retmux completion zsh`: a zsh completion for `retmux` and `tmux`, with the commands and flags of the installed version and the sessions, windows, panes, buffers and options of the running server
+- Add `retmux completion zsh`: a zsh completion for `retmux` and `tmux`, with the commands and flags of the installed version and the sessions, windows, panes, buffers and options of the running server; the release archives have it as `completions/_retmux`
 - Fix the clear of the screen (Ctrl+L): only the used lines go to the history, as in tmux 3.8, and no longer a screen of empty lines for each clear
 - Fix the restore (`@persist`) losing names: the title of a pane comes back, and so does the name of a window that the tmux-window-name plugin named or that you named while the plugin is in use
 

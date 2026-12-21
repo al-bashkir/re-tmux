@@ -76,7 +76,7 @@ mkdir -p ~/.zsh/completions
 retmux completion zsh > ~/.zsh/completions/_retmux
 ```
 
-In `~/.zshrc`, add the directory before `compinit`:
+The release archives have the same file as `completions/_retmux`. In `~/.zshrc`, add the directory before `compinit`:
 
 ```sh
 fpath=(~/.zsh/completions $fpath)
