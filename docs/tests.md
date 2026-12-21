@@ -105,6 +105,12 @@ cannot pass: after a change of an option that changes the command, wait for a
 text that the check before did not show, and not for a text that can be the old
 one.
 
+## Test of the shell completions
+
+`regress/completion.sh` runs `bash` and `zsh` with `retmux completion SHELL` in a
+pane, types the same lines and Tab in each, and reads the screen. A shell that
+is not installed is skipped. It fails on tmux 3.8 on purpose.
+
 ## Tests of the automatic save and restore
 
 The scripts for [persist.md](persist.md). Each one fails on tmux 3.8 on purpose
@@ -130,6 +136,9 @@ times short.
   (also `nvim -S Session.vim`), an agent in its conversation, a session whose
   name exists already, a `state.json` that does not decode (moved to
   `state.json.bad`), and a layout that does not fit its panes.
+- `regress/persist-names.sh`: the names after a restart. The title of a pane, a
+  window with its own `automatic-rename-format`, and a window that the user
+  named with the mark of the tmux-window-name plugin.
 - `regress/persist-attach.sh`: a bare `new-session` from a client that is not
   attached yet attaches to the restored last session, once; flags do not use it
   up; a client that is attached already makes a new session. The clients run in

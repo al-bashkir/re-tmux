@@ -9,6 +9,11 @@ use crate::bar_plugin::sh_quote;
 /// The version of the file format that `encode` writes and `decode` reads.
 pub const STATE_VERSION: i64 = 1;
 
+/// The string options of a window that its name depends on: the format of its automatic name, and
+/// the mark of the tmux-window-name plugin (0: the user named the window, so the plugin does not).
+/// Other options stay out: they can hold IDs of panes, which are other panes after a restore.
+pub const NAME_OPTIONS: [&str; 2] = ["automatic-rename-format", "@tmux_window_name_enabled"];
+
 /// The whole saved state of a server.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistState {
@@ -35,6 +40,8 @@ pub struct SavedWindow {
     pub name: Vec<u8>,
     /// False when the user named the window: `automatic-rename` is off for it.
     pub auto_rename: bool,
+    /// The options of `NAME_OPTIONS` that the window itself has: name and value.
+    pub options: Vec<(Vec<u8>, Vec<u8>)>,
     /// A `layout_dump` string.
     pub layout: Vec<u8>,
     pub zoomed: bool,
@@ -47,6 +54,8 @@ pub struct SavedWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SavedPane {
     pub index: u32,
+    /// The title; empty if it is the host name, which every new pane gets.
+    pub title: Vec<u8>,
     pub cwd: Vec<u8>,
     /// The argv of the foreground program, when it is one that is started again.
     pub program: Option<Vec<Vec<u8>>>,
@@ -92,6 +101,10 @@ fn put_pane(out: &mut Vec<u8>, pane: &SavedPane) {
     out.push(b'{');
     put_key(out, "index");
     out.extend_from_slice(pane.index.to_string().as_bytes());
+    if !pane.title.is_empty() {
+        put_key(out, "title");
+        put_str(out, &pane.title);
+    }
     put_key(out, "cwd");
     put_str(out, &pane.cwd);
     if let Some(argv) = &pane.program {
@@ -133,6 +146,22 @@ fn put_window(out: &mut Vec<u8>, window: &SavedWindow) {
     } else {
         b"false"
     });
+    if !window.options.is_empty() {
+        put_key(out, "options");
+        out.push(b'[');
+        for (i, (name, value)) in window.options.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.push(b'{');
+            put_key(out, "name");
+            put_str(out, name);
+            put_key(out, "value");
+            put_str(out, value);
+            out.push(b'}');
+        }
+        out.push(b']');
+    }
     put_key(out, "layout");
     put_str(out, &window.layout);
     put_key(out, "zoomed");
@@ -417,6 +446,7 @@ fn read_pane(obj: &Json) -> Result<SavedPane, String> {
         .transpose()?;
     Ok(SavedPane {
         index: as_u32(req(obj, "index")?, "index")?,
+        title: str_or_empty(obj, "title")?,
         cwd: str_or_empty(obj, "cwd")?,
         program,
         agent,
@@ -431,6 +461,16 @@ fn read_window(obj: &Json) -> Result<SavedWindow, String> {
         index: as_u32(req(obj, "index")?, "index")?,
         name: as_bytes(req(obj, "name")?, "name")?,
         auto_rename: flag_or(obj, "auto_rename", true)?,
+        options: field(obj, "options")?
+            .map_or(Ok(&[][..]), |v| as_list(v, "options"))?
+            .iter()
+            .map(|o| {
+                Ok::<_, String>((
+                    as_bytes(req(o, "name")?, "name")?,
+                    as_bytes(req(o, "value")?, "value")?,
+                ))
+            })
+            .collect::<Result<_, _>>()?,
         layout: str_or_empty(obj, "layout")?,
         zoomed: flag_or(obj, "zoomed", false)?,
         active_pane: u32_or_zero(obj, "active_pane")?,
@@ -733,12 +773,17 @@ mod tests {
                             index: 0,
                             name: b"edit".to_vec(),
                             auto_rename: false,
+                            options: vec![
+                                (b"automatic-rename-format".to_vec(), b"edit".to_vec()),
+                                (b"@tmux_window_name_enabled".to_vec(), b"0".to_vec()),
+                            ],
                             layout: b"abcd,80x24,0,0,1".to_vec(),
                             zoomed: true,
                             active_pane: 2,
                             panes: vec![
                                 SavedPane {
                                     index: 0,
+                                    title: b"build".to_vec(),
                                     cwd: b"/home/u".to_vec(),
                                     program: Some(vec![b"nvim".to_vec(), b"a b.txt".to_vec()]),
                                     agent: None,
@@ -746,6 +791,7 @@ mod tests {
                                 },
                                 SavedPane {
                                     index: 1,
+                                    title: Vec::new(),
                                     cwd: b"/tmp".to_vec(),
                                     program: None,
                                     agent: Some(SavedAgent {
@@ -756,6 +802,7 @@ mod tests {
                                 },
                                 SavedPane {
                                     index: 2,
+                                    title: Vec::new(),
                                     cwd: b"/".to_vec(),
                                     program: None,
                                     agent: None,
@@ -804,6 +851,8 @@ mod tests {
             s.last_session = word.to_vec();
             s.sessions[0].name = word.to_vec();
             s.sessions[0].windows[0].name = word.to_vec();
+            s.sessions[0].windows[0].options[0].1 = word.to_vec();
+            s.sessions[0].windows[0].panes[0].title = word.to_vec();
             s.sessions[0].windows[0].panes[0].cwd = word.to_vec();
             s.sessions[0].windows[0].panes[0].program = Some(vec![word.to_vec(), Vec::new()]);
             s.sessions[0].windows[0].panes[1].agent = Some(SavedAgent {

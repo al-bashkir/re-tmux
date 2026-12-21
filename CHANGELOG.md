@@ -2,6 +2,10 @@
 
 ## main
 
+- Add `retmux completion bash` and `retmux completion zsh`: a completion for `retmux` and `tmux`, with the commands and flags of the installed version and the sessions, windows, panes, buffers and options of the running server; the release archives have them as `completions/retmux.bash` and `completions/_retmux`
+- Fix the clear of the screen (Ctrl+L): only the used lines go to the history, as in tmux 3.8, and no longer a screen of empty lines for each clear
+- Fix the restore (`@persist`) losing names: the title of a pane comes back, and so does the name of a window that the tmux-window-name plugin named or that you named while the plugin is in use
+
 ## 0.4.0 - 2026-12-21
 
 - Change the agents notices: an agent in the current window now also sends a notice and runs `@agent-done` and `@agent-blocked` when the terminal has no focus (needs `focus-events`)

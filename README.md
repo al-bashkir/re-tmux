@@ -69,6 +69,38 @@ ln -sf /usr/lib64/libevent_core-2.1.so.7 ~/.cache/libevent-link/libevent_core.so
 RUSTFLAGS="-L $HOME/.cache/libevent-link" cargo build --release
 ```
 
+### Completion for bash and zsh
+
+It completes `retmux` and `tmux`: the commands and flags of the version that is
+installed, and the sessions, windows, panes, buffers and options of the running
+server. The release archives have the files as `completions/retmux.bash` and
+`completions/_retmux`.
+
+For bash, add this line to `~/.bashrc`:
+
+```sh
+eval "$(retmux completion bash)"
+```
+
+For zsh, write the file:
+
+```sh
+mkdir -p ~/.zsh/completions
+retmux completion zsh > ~/.zsh/completions/_retmux
+```
+
+In `~/.zshrc`, add the directory before `compinit`:
+
+```sh
+fpath=(~/.zsh/completions $fpath)
+autoload -Uz compinit && compinit
+```
+
+For `tmux` it replaces the completion that the shell has. The one of zsh has a
+text for each flag but not all commands of tmux 3.8. To keep the old one, add
+`complete -r tmux` after the line in `~/.bashrc`, or `compdef _tmux tmux` after
+`compinit`.
+
 ### systemd
 
 On Linux, retmux works with systemd as tmux 3.8 does when it is built with
