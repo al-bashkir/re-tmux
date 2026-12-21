@@ -2,6 +2,8 @@
 
 ## main
 
+- Fix the clear of the screen (Ctrl+L): only the used lines go to the history, as in tmux 3.8, and no longer a screen of empty lines for each clear
+
 ## 0.4.0 - 2026-12-21
 
 - Change the agents notices: an agent in the current window now also sends a notice and runs `@agent-done` and `@agent-blocked` when the terminal has no focus (needs `focus-events`)
