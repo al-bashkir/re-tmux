@@ -16,9 +16,11 @@ _retmux_client_commands=(
 
 # The usage lines of all commands, or of the command (an alias or a prefix is enough) $1.
 # list-commands needs a server: it gets one of its own with no configuration, because a start of
-# the server of the user would run the configuration and could restore sessions.
+# the server of the user would run the configuration and could restore sessions. The second try is
+# for the server of the call before, which refuses a client while it exits.
 _retmux_usage() {
-  command $prog -L completion -f /dev/null list-commands "$@" 2>/dev/null
+  command $prog -L completion -f /dev/null list-commands "$@" 2>/dev/null ||
+    command $prog -L completion -f /dev/null list-commands "$@" 2>/dev/null
   if [[ $prog == retmux ]]; then
     print -rl -- ${(M)_retmux_client_commands:#${1:+${(b)1} }*}
   fi

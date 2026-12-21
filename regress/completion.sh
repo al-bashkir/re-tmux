@@ -21,7 +21,7 @@ TMUX="$TEST_TMUX -f/dev/null -Ltest"
 cleanup() {
 	stop_server $TMUX
 	rm -f "$D/bin/retmux" "$D/bin/tmux" "$D/fpath/_retmux" "$D/retmux.bash" "$D/dump" \
-		"$D/dir/tmux" "$D/ran"
+		"$D/dir/tmux" "$D/ran" "$D/refuse"
 	rmdir "$D/bin" "$D/fpath" "$D/dir" "$D"
 }
 fail() { echo "$shell: $1"; cleanup; exit 1; }
@@ -56,7 +56,10 @@ start() {
 # The lines that complete in the same way in each shell.
 check_lines() {
 	tab 'retmux kill-ses' '^> retmux kill-session$'
+	# The server that gives the usage texts refuses a client while it exits.
+	: >"$D/refuse"
 	tab 'retmux next-ag' '^> retmux next-agent$'
+	[ -e "$D/refuse" ] && fail "the completion did not ask for the commands"
 	tab 'retmux restore-s' '^> retmux restore-save$'
 	tab 'retmux completion ba' '^> retmux completion bash$'
 	tab 'tmux rename-w' '^> tmux rename-window$'
@@ -100,7 +103,14 @@ shell=completion
 mkdir "$D/bin" "$D/fpath" "$D/dir" || exit 1
 printf '#!/bin/sh\n: >"%s/ran"\nexec "%s" "$@"\n' "$D" "$TEST_TMUX" >"$D/dir/tmux"
 chmod 755 "$D/dir/tmux" || fail "chmod failed"
-ln -s "$TEST_TMUX" "$D/bin/retmux" && ln -s "$TEST_TMUX" "$D/bin/tmux" || fail "ln failed"
+ln -s "$TEST_TMUX" "$D/bin/tmux" || fail "ln failed"
+# This retmux fails one list-commands if the file "refuse" exists.
+cat >"$D/bin/retmux" <<EOF
+#!/bin/sh
+case "\$*" in *list-commands*) rm "$D/refuse" 2>/dev/null && exit 1 ;; esac
+exec "$TEST_TMUX" "\$@"
+EOF
+chmod 755 "$D/bin/retmux" || fail "chmod failed"
 
 $TEST_TMUX completion zsh >"$D/fpath/_retmux" 2>/dev/null || fail "completion zsh failed"
 [ "$(head -1 "$D/fpath/_retmux")" = "#compdef retmux tmux" ] || fail "not a zsh completion"
