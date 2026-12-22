@@ -13,6 +13,7 @@ TERM=screen
 python3 - "$TEST_TMUX" <<'PY'
 import fcntl
 import os
+import re
 import select
 import struct
 import subprocess
@@ -75,6 +76,13 @@ for name, report in reports:
                 run("new-session", "-d", "-s", "replies", "-x", "80",
                     "-y", "24", "stty raw -echo; exec cat -v")
                 run("set-option", "-g", "status", "off")
+                if name == "pixels":
+                    # Draw the window cell size so it can be read from the
+                    # client's output without running another command, since
+                    # each command's client recalculates the window sizes.
+                    run("set-option", "-g", "status", "on")
+                    run("set-option", "-g", "status-format[0]",
+                        "W=#{window_cell_width}x#{window_cell_height}")
                 run("set-option", "-g", "assume-paste-time", "0")
                 run("set-option", "-s", "escape-time", "1000")
                 run("set-option", "-g", "@seen", "")
@@ -126,6 +134,16 @@ for name, report in reports:
                 # A trailing key confirms that the entire reply has been
                 # processed, including cases with no extra Escape.
                 os.write(fd, chunks[-1] + b"Z")
+                if name == "pixels":
+                    # With no command run since the reply, the window must
+                    # have followed the client's new cell size by itself.
+                    output = b""
+                    time.sleep(.3)
+                    while select.select([fd], [], [], .2)[0]:
+                        output += os.read(fd, 65536)
+                    drawn = re.findall(rb"W=(\d+x\d+)", output)
+                    assert drawn and drawn[-1] == b"10x20", (
+                        context, "window cell size", drawn)
                 deadline = time.monotonic() + 5
                 while run("capture-pane", "-p") != expected:
                     assert time.monotonic() < deadline, (context,

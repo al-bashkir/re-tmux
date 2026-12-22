@@ -254,6 +254,8 @@ struct WindowInfo {
     id: WindowId,
     manual_sx: u32,
     manual_sy: u32,
+    xpixel: u32,
+    ypixel: u32,
     /// The latest client.
     latest: Option<ClientId>,
 }
@@ -276,6 +278,8 @@ pub fn clients_calculate_size(
                 id: w,
                 manual_sx: win.manual_sx,
                 manual_sy: win.manual_sy,
+                xpixel: win.xpixel,
+                ypixel: win.ypixel,
                 latest: win.latest,
             })
         })
@@ -301,8 +305,11 @@ pub fn clients_calculate_size(
     } else {
         (u32::MAX, u32::MAX)
     };
-    let mut xpixel = 0;
-    let mut ypixel = 0;
+    // A window of manual size keeps its pixel size.
+    let (mut xpixel, mut ypixel) = win
+        .as_ref()
+        .filter(|_| type_ == window_size_option::WINDOW_SIZE_MANUAL)
+        .map_or((0, 0), |win| (win.xpixel, win.ypixel));
 
     // For latest, count the number of clients with this window. We only
     // care if there is more than one.
@@ -598,15 +605,13 @@ pub fn recalculate_size(w: WindowId, now: bool) {
 
     // Do not attempt to resize windows which have no pane, they must be on
     // the way to destruction.
-    let Some((no_pane, sx, sy, flags, new_sx, new_sy, options)) = with_state(|st| {
+    let Some((no_pane, old, flags, new, options)) = with_state(|st| {
         st.windows.with_any(w, |win| {
             (
                 win.active_id.is_none(),
-                win.sx,
-                win.sy,
+                (win.sx, win.sy, win.xpixel, win.ypixel),
                 win.flags,
-                win.new_sx,
-                win.new_sy,
+                (win.new_sx, win.new_sy, win.new_xpixel, win.new_ypixel),
                 win.options
                     .as_deref()
                     .map(|o| (o.number("window-size"), o.number("aggressive-resize"))),
@@ -618,7 +623,7 @@ pub fn recalculate_size(w: WindowId, now: bool) {
     if no_pane {
         return;
     }
-    log_debug!("{}: @{} is {}x{}", __func__, w.0, sx, sy);
+    log_debug!("{}: @{} is {}x{}", __func__, w.0, old.0, old.1);
     let Some((type_, current)) = options else {
         return;
     };
@@ -630,7 +635,7 @@ pub fn recalculate_size(w: WindowId, now: bool) {
     let current = current != 0;
 
     // Look for a suitable client and get the new size.
-    let (mut changed, size) = clients_calculate_size(
+    let (mut changed, mut size) = clients_calculate_size(
         type_,
         current,
         None,
@@ -638,14 +643,21 @@ pub fn recalculate_size(w: WindowId, now: bool) {
         Some(w),
         recalculate_size_skip_client,
     );
+    if size.xpixel == 0 {
+        size.xpixel = DEFAULT_XPIXEL;
+    }
+    if size.ypixel == 0 {
+        size.ypixel = DEFAULT_YPIXEL;
+    }
 
     // Make sure the size has actually changed. If the window has already
     // got a resize scheduled, then use the new size; otherwise the old.
-    if flags.intersects(window_flag::RESIZE) {
-        if !now && changed && new_sx == size.sx && new_sy == size.sy {
-            changed = false;
-        }
-    } else if !now && changed && sx == size.sx && sy == size.sy {
+    let last = if flags.intersects(window_flag::RESIZE) {
+        new
+    } else {
+        old
+    };
+    if !now && changed && last == (size.sx, size.sy, size.xpixel, size.ypixel) {
         changed = false;
     }
 
