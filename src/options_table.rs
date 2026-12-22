@@ -308,7 +308,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 270 + cfg!(feature = "utempter")
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_ARRAY,
         default_str: Some(
-            "split-pane=split-window,splitp=split-window,server-info=show-messages -JT,info=show-messages -JT,choose-window=choose-tree -w,choose-session=choose-tree -s",
+            "split-pane=split-window,splitp=split-window,server-info=show-messages -JT,info=show-messages -JT,choose-window=choose-tree -w,choose-session=choose-tree -s,help=list-commands -h",
         ),
         separator: Some(","),
         text: Some(
