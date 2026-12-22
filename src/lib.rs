@@ -790,6 +790,8 @@ bitflags::bitflags! {
         const HYPERLINK     = 1 << 8; // 0x100
         /// The OSC 133 D of the line gave an exit status.
         const END_OUTPUT_STATUS = 1 << 9; // 0x200
+        /// Cells with extended entries were moved or cut: some entries can be unused.
+        const NEEDS_COMPACT = 1 << 10; // 0x400
 
         /// All OSC 133 flags.
         const OSC133_FLAGS = Self::START_PROMPT.bits()
