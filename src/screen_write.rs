@@ -2035,10 +2035,15 @@ impl screen_write_ctx<'_> {
             return;
         }
 
+        if cx > sx - 1 {
+            return;
+        }
         let s = self.screen_mut();
         let y = s.grid().hsize + cy;
-        let cellsize = grid_get_line(s.grid_mut(), y).cellsize as u32;
-        if cx > sx - 1 || (cx >= cellsize && COLOUR_DEFAULT(bg as i32)) {
+        let gl = grid_get_line(s.grid_mut(), y);
+        // Nothing to clear, but the line does not wrap any more.
+        if cx >= gl.cellsize as u32 && COLOUR_DEFAULT(bg as i32) {
+            gl.flags &= !grid_line_flag::WRAPPED;
             return;
         }
 
