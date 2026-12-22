@@ -717,6 +717,79 @@ fn format_draw_many(w: &mut ScreenWriter, sy: &mut style, ch: u8, n: u32) {
     }
 }
 
+/// The style at a point in a format.
+#[derive(Copy, Clone)]
+struct FormatStyle {
+    sy: style,
+    cur_def: grid_cell,
+    base_def: grid_cell,
+    fill: i32,
+}
+
+impl FormatStyle {
+    /// The style at the start of a format.
+    fn new(base: &grid_cell) -> Self {
+        let mut sy = style::ZERO;
+        style_set(&mut sy, base);
+        Self {
+            sy,
+            cur_def: *base,
+            base_def: *base,
+            fill: -1,
+        }
+    }
+}
+
+/// Update the defaults if a style pushed, popped or set them. `previous` is the cell in use
+/// before the style.
+fn format_update_defaults(
+    sy: &mut style,
+    previous: &grid_cell,
+    cur_def: &mut grid_cell,
+    base_def: &mut grid_cell,
+) {
+    match sy.default_type {
+        style_default_type::STYLE_DEFAULT_BASE => return,
+        style_default_type::STYLE_DEFAULT_PUSH => *cur_def = *previous,
+        style_default_type::STYLE_DEFAULT_POP => *cur_def = *base_def,
+        style_default_type::STYLE_DEFAULT_SET => {
+            *base_def = *previous;
+            *cur_def = *previous;
+        }
+    }
+    sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
+}
+
+/// The hyperlink of a style in the set of a screen, 0 for none. The URI doubles as the internal
+/// ID so repeated links share one entry and the ID stays stable across redraws.
+fn format_put_link(sy: &style, hyperlinks: Option<HyperlinksId>) -> u32 {
+    match (style_link(sy), hyperlinks) {
+        (Some(link), Some(hl)) => {
+            hyperlinks_put(hl, link.uri.to_bytes(), Some(link.uri.to_bytes()))
+        }
+        _ => 0,
+    }
+}
+
+impl FormatRange {
+    /// A range that starts at column `start` of a part, for the range of a style.
+    fn new(part: Part, start: u32, sy: &style) -> Self {
+        // The string of the range is a C string of 15 bytes at most, and the rest is zero.
+        let mut string = [0u8; 16];
+        let text = until_nul(&sy.range_string);
+        let text = &text[..text.len().min(15)];
+        string[..text.len()].copy_from_slice(text);
+        Self {
+            part,
+            start,
+            end: 0,
+            type_: sy.range_type,
+            argument: sy.range_argument,
+            string,
+        }
+    }
+}
+
 /// Draw a format to a screen: the text, with its styles, in `available` columns from the cursor of
 /// `out`. `ranges` gets the ranges of the styles, in the order of the text. The text ends at the
 /// first NUL, as a C string does.
@@ -725,8 +798,31 @@ pub fn format_draw_to(
     base: &grid_cell,
     available: u32,
     expanded: &[u8],
+    ranges: Option<&mut Vec<style_range>>,
+    default_colours: bool,
+) {
+    let start = FormatStyle::new(base);
+    format_draw_from(
+        out,
+        &start,
+        available,
+        expanded,
+        ranges,
+        default_colours,
+        false,
+    );
+}
+
+/// `format_draw_to` with the style that the text starts with. With `no_list` the list styles
+/// are not used: a row of a format over several rows.
+fn format_draw_from(
+    out: &mut DrawCtx<'_, '_>,
+    start: &FormatStyle,
+    available: u32,
+    expanded: &[u8],
     mut ranges: Option<&mut Vec<style_range>>,
     default_colours: bool,
+    no_list: bool,
 ) {
     let text = format_cut_nul(expanded);
     // The byte at a position, and a NUL after the end, as the end of a C string.
@@ -734,10 +830,6 @@ pub fn format_draw_to(
     let size = text.len() as u32;
     let func = "format_draw";
     {
-        let base_cell = *base;
-        let mut current = Part::Left;
-        let mut last = Part::Left;
-
         let (ocx, ocy) = out.cursor();
         let mut s: [screen; PARTS] = std::array::from_fn(|_| screen_new(size, 1, 0));
         let mut width: [u32; PARTS] = [0; PARTS];
@@ -753,20 +845,33 @@ pub fn format_draw_to(
         let mut focus_start: i32 = -1;
         let mut focus_end: i32 = -1;
         let mut list_state: i32 = -1;
-        let mut fill = -1;
         let mut list_align = style_align::STYLE_ALIGN_DEFAULT;
 
         let mut gc: grid_cell;
-        let mut base_default = base_cell;
-        let mut current_default = base_cell;
-        let mut sy: style = style::ZERO;
+        let FormatStyle {
+            mut sy,
+            mut cur_def,
+            mut base_def,
+            mut fill,
+        } = *start;
         let mut saved_sy: style = style::ZERO;
 
         let mut fr: Option<FormatRange> = None;
         let mut frs: Vec<FormatRange> = Vec::new();
 
-        // From here the default is the copy, which set-default can change.
-        style_set(&mut sy, &current_default);
+        // The starting style is treated like a parsed style: the flags apply and it gives the
+        // alignment, the hyperlink and the range. It is only different from the base for a row
+        // of a format over several rows.
+        if default_colours {
+            sy.gc.bg = base_def.bg;
+            sy.gc.fg = base_def.fg;
+        }
+        if no_list {
+            sy.list = style_list::STYLE_LIST_OFF;
+        }
+        let mut current = map[sy.align as usize];
+        let mut last = current;
+        sy.gc.link = format_put_link(&sy, out.hyperlinks());
         // log_debug("%s: %s", __func__, expanded);
 
         // We build three screens for left, right, centre alignment, one for
@@ -777,7 +882,14 @@ pub fn format_draw_to(
             // they keep them borrowed until the stop below (or the end of this block).
             let mut w: [ScreenWriter; PARTS] = s.each_mut().map(ScreenWriter::start);
             for wi in &mut w {
-                wi.clearendofline(current_default.bg as u32);
+                wi.clearendofline(cur_def.bg as u32);
+            }
+            if ranges.is_some() && sy.range_type != style_range_type::STYLE_RANGE_NONE {
+                fr = Some(FormatRange::new(
+                    current,
+                    w[current as usize].screen().cx,
+                    &sy,
+                ));
             }
 
             // Walk the string and add to the corresponding screens,
@@ -856,7 +968,7 @@ pub fn format_draw_to(
                 };
                 let tmp = &text[i + 2..end];
                 style_copy(&mut saved_sy, &sy);
-                if style_parse(&mut sy, &current_default, tmp).is_err() {
+                if style_parse(&mut sy, &cur_def, tmp).is_err() {
                     log_debug!("{}: invalid style '{}'", func, _b(tmp));
                     i = end + 1;
                     continue;
@@ -871,19 +983,15 @@ pub fn format_draw_to(
                     );
                 }
                 if default_colours {
-                    sy.gc.bg = base_default.bg;
-                    sy.gc.fg = base_default.fg;
+                    sy.gc.bg = base_def.bg;
+                    sy.gc.fg = base_def.fg;
+                }
+                if no_list {
+                    sy.list = style_list::STYLE_LIST_OFF;
                 }
 
-                // Resolve any hyperlink and store it in the cell. The URI doubles as the internal
-                // ID so repeated links share one entry and the ID stays stable across redraws.
-                let link = style_link(&sy);
-                sy.gc.link = match (link, out.hyperlinks()) {
-                    (Some(link), Some(hl)) => {
-                        hyperlinks_put(hl, link.uri.to_bytes(), Some(link.uri.to_bytes()))
-                    }
-                    _ => 0,
-                };
+                // Resolve any hyperlink and store it in the cell.
+                sy.gc.link = format_put_link(&sy, out.hyperlinks());
 
                 // If this style has a fill colour, store it for later.
                 if sy.fill != 8 {
@@ -891,17 +999,7 @@ pub fn format_draw_to(
                 }
 
                 // If this style pushed or popped the default, update it.
-                if sy.default_type == style_default_type::STYLE_DEFAULT_PUSH {
-                    current_default = saved_sy.gc;
-                    sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
-                } else if sy.default_type == style_default_type::STYLE_DEFAULT_POP {
-                    current_default = base_default;
-                    sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
-                } else if sy.default_type == style_default_type::STYLE_DEFAULT_SET {
-                    base_default = saved_sy.gc;
-                    current_default = saved_sy.gc;
-                    sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
-                }
+                format_update_defaults(&mut sy, &saved_sy.gc, &mut cur_def, &mut base_def);
 
                 // Check the list state.
                 // A C break in the switch leaves the switch only: the code after it runs.
@@ -999,20 +1097,8 @@ pub fn format_draw_to(
                         }
                     }
                     if fr.is_none() && sy.range_type != style_range_type::STYLE_RANGE_NONE {
-                        // The string of the range is a C string of 15 bytes at most, and the rest
-                        // is zero.
-                        let mut string = [0u8; 16];
-                        let text = until_nul(&sy.range_string);
-                        let text = &text[..text.len().min(15)];
-                        string[..text.len()].copy_from_slice(text);
-                        fr = Some(FormatRange {
-                            part: current,
-                            start: w[current as usize].screen().cx,
-                            end: 0,
-                            type_: sy.range_type,
-                            argument: sy.range_argument,
-                            string,
-                        });
+                        let cx = w[current as usize].screen().cx;
+                        fr = Some(FormatRange::new(current, cx, &sy));
                     }
                 }
 
@@ -1155,6 +1241,262 @@ pub fn format_draw_to(
 
         // Restore the original cursor position.
         out.cursormove(ocx as i32, ocy as i32);
+    }
+}
+
+/// A row of a format over several rows.
+#[derive(Clone)]
+struct FormatLine {
+    chunk: Vec<u8>,
+    /// The style at the start of the row.
+    fs: FormatStyle,
+    in_list: bool,
+    has_focus: bool,
+    marker: Option<FormatMarker>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum FormatMarker {
+    Up,
+    Down,
+}
+
+impl FormatLine {
+    fn new(fs: &FormatStyle) -> Self {
+        Self {
+            chunk: Vec::new(),
+            fs: *fs,
+            in_list: false,
+            has_focus: false,
+            marker: None,
+        }
+    }
+
+    /// A row is classified by the list state that its text was drawn under.
+    fn text(&mut self, list: style_list) {
+        match list {
+            style_list::STYLE_LIST_ON => self.in_list = true,
+            style_list::STYLE_LIST_FOCUS => {
+                self.in_list = true;
+                self.has_focus = true;
+            }
+            style_list::STYLE_LIST_LEFT_MARKER => {
+                self.marker.get_or_insert(FormatMarker::Up);
+            }
+            style_list::STYLE_LIST_RIGHT_MARKER => {
+                self.marker.get_or_insert(FormatMarker::Down);
+            }
+            style_list::STYLE_LIST_OFF => (),
+        }
+    }
+}
+
+/// End the current row with `chunk` and carry the style over to the start of the next one. A
+/// marker is one row, so the marker state does not carry.
+fn format_draw_lines_break(
+    lines: &mut Vec<FormatLine>,
+    current: &mut FormatLine,
+    fs: &mut FormatStyle,
+    nomarker: style_list,
+    chunk: &[u8],
+) {
+    let mut chunk = chunk.to_vec();
+    // Close an open range at the break; the carried style opens it again.
+    if fs.sy.range_type != style_range_type::STYLE_RANGE_NONE {
+        chunk.extend_from_slice(b"#[norange]");
+    }
+    if matches!(
+        fs.sy.list,
+        style_list::STYLE_LIST_LEFT_MARKER | style_list::STYLE_LIST_RIGHT_MARKER
+    ) {
+        fs.sy.list = nomarker;
+    }
+    let mut line = std::mem::replace(current, FormatLine::new(fs));
+    line.chunk = chunk;
+    lines.push(line);
+}
+
+/// Split a text into rows at `nl` styles and newlines, walking it and parsing the styles as
+/// `format_draw` does.
+fn format_draw_lines_split(text: &[u8], base: &grid_cell) -> Vec<FormatLine> {
+    let at = |i: usize| text.get(i).copied().unwrap_or(0);
+    let mut fs = FormatStyle::new(base);
+    let mut current = FormatLine::new(&fs);
+    let mut lines = Vec::new();
+    let mut nomarker = style_list::STYLE_LIST_OFF;
+    let mut saved_sy = style::ZERO;
+    let mut start = 0;
+    let mut i = 0;
+
+    while i < text.len() {
+        // Handle sequences of # in the same way as format_draw.
+        if at(i) == b'#' && at(i + 1) != b'[' && at(i + 1) != b'\0' {
+            current.text(fs.sy.list);
+            let n = text[i..].iter().take_while(|&&b| b == b'#').count();
+            i += if at(i + n) != b'[' {
+                n
+            } else if n.is_multiple_of(2) {
+                n + 1
+            } else {
+                n - 1
+            };
+            continue;
+        }
+
+        // Is this not a style?
+        if at(i) != b'#' || at(i + 1) != b'[' || fs.sy.ignore != 0 {
+            if at(i) == b'\n' {
+                format_draw_lines_break(
+                    &mut lines,
+                    &mut current,
+                    &mut fs,
+                    nomarker,
+                    &text[start..i],
+                );
+                start = i + 1;
+            } else {
+                current.text(fs.sy.list);
+            }
+            i += 1;
+            continue;
+        }
+
+        // This is a style. Work out where the end is and parse it.
+        let Some(end) = format_style_end(text, i) else {
+            break;
+        };
+        style_copy(&mut saved_sy, &fs.sy);
+        if style_parse(&mut fs.sy, &fs.cur_def, &text[i + 2..end]).is_err() {
+            i = end + 1;
+            continue;
+        }
+
+        // If this style has a fill colour, store it for later.
+        if fs.sy.fill != 8 {
+            fs.fill = fs.sy.fill;
+        }
+        format_update_defaults(&mut fs.sy, &saved_sy.gc, &mut fs.cur_def, &mut fs.base_def);
+
+        // Track the last list state that was not a marker.
+        if !matches!(
+            fs.sy.list,
+            style_list::STYLE_LIST_LEFT_MARKER | style_list::STYLE_LIST_RIGHT_MARKER
+        ) {
+            nomarker = fs.sy.list;
+        }
+
+        // End the row after the style if it has a line break, so that the rest of the style
+        // (such as norange) applies to the row.
+        i = end + 1;
+        if fs.sy.nl {
+            fs.sy.nl = false;
+            format_draw_lines_break(&mut lines, &mut current, &mut fs, nomarker, &text[start..i]);
+            start = i;
+        }
+    }
+    if i != start || lines.is_empty() {
+        current.chunk = text.get(start..i).unwrap_or_default().to_vec();
+        lines.push(current);
+    }
+    lines
+}
+
+/// Draw a text over several rows, from the cursor's row, in `width` columns from column `ox` and
+/// at most `height` rows. `rows` gets the ranges of each drawn row.
+pub(crate) fn format_draw_lines(
+    out: &mut DrawCtx<'_, '_>,
+    base: &grid_cell,
+    ox: u32,
+    width: u32,
+    height: u32,
+    expanded: &[u8],
+    rows: &mut Vec<style_ranges>,
+) {
+    rows.clear();
+    if height == 0 {
+        return;
+    }
+    let lines = format_draw_lines_split(format_cut_nul(expanded), base);
+    let ocy = out.cursor().1;
+
+    // The list section and the marker rows.
+    let marker = |m| lines.iter().position(|l| l.marker == Some(m));
+    let (up, down) = (marker(FormatMarker::Up), marker(FormatMarker::Down));
+    let in_list = |l: &FormatLine| l.marker.is_none() && l.in_list;
+    let first_list = lines.iter().position(in_list);
+    let last_list = lines.iter().rposition(in_list);
+
+    // The rows above, inside and below the list.
+    let (mut top, mut list, mut bottom) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, line) in lines.iter().enumerate() {
+        if line.marker.is_some() {
+            continue;
+        }
+        if first_list.is_none_or(|first| i < first) {
+            top.push(i);
+        } else if last_list.is_some_and(|last| i <= last) {
+            list.push(i);
+        } else {
+            bottom.push(i);
+        }
+    }
+
+    // Trim the list first, then the bottom, then the top.
+    let height = height as usize;
+    let vis_top = top.len().min(height);
+    let vis_bottom = bottom.len().min(height - vis_top);
+    let vis_list = list.len().min(height - vis_top - vis_bottom);
+
+    // Scroll the list to keep the focus row visible.
+    let f = list.iter().position(|&i| lines[i].has_focus).unwrap_or(0);
+    let mut lstart = if vis_list == 0 || f < vis_list / 2 {
+        0
+    } else {
+        f - vis_list / 2
+    };
+    lstart = lstart.min(list.len() - vis_list);
+
+    // Markers replace the first and last list rows but never the focus.
+    let shown_list = (0..vis_list).map(|i| {
+        let n = lstart + i;
+        if n != f {
+            if i == 0
+                && lstart > 0
+                && let Some(up) = up
+            {
+                return up;
+            }
+            if i + 1 == vis_list
+                && lstart + vis_list < list.len()
+                && let Some(down) = down
+            {
+                return down;
+            }
+        }
+        list[n]
+    });
+    let shown = top[..vis_top]
+        .iter()
+        .copied()
+        .chain(shown_list)
+        .chain(bottom[..vis_bottom].iter().copied());
+
+    for (y, line) in shown.map(|i| &lines[i]).enumerate() {
+        out.cursormove(ox as i32, ocy as i32 + y as i32);
+        let mut ranges = Vec::new();
+        // The list styles have already been used to choose the rows.
+        format_draw_from(
+            out,
+            &line.fs,
+            width,
+            &line.chunk,
+            Some(&mut ranges),
+            false,
+            true,
+        );
+        let mut row = None;
+        style_ranges_set(&mut row, ranges);
+        rows.push(row);
     }
 }
 

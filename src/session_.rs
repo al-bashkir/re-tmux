@@ -120,6 +120,8 @@ pub fn session_create_id(
         windows: RbIndex::new(),
         statusat: 0,
         statuslines: 0,
+        sidestatusat: -1,
+        sidestatuswidth: 0,
         options,
         flags: 0,
         attached: 0,

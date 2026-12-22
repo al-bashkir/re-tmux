@@ -2092,7 +2092,7 @@ pub fn options_changed(name: impl ByteName) {
         }
     }
 
-    if name == "status" || name == "status-interval" {
+    if name == "status" || name == "status-interval" || name == "side-status" {
         status_timer_start_all();
     }
 
@@ -2100,6 +2100,8 @@ pub fn options_changed(name: impl ByteName) {
         name,
         "status"
             | "status-position"
+            | "side-status"
+            | "side-status-width"
             | "pane-border-indicators"
             | "pane-border-lines"
             | "pane-border-status"

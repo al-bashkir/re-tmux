@@ -48,7 +48,8 @@ fn client_state(c: ClientId) -> Option<(client_flag, Option<SessionId>)> {
 }
 
 /// What the size of a window needs from a client: the size of its terminal (less the columns of
-/// the sidebar), the lines of its status line, and the size of a cell in pixels.
+/// the side status line and the sidebar), the lines of its status line, and the size of a cell in
+/// pixels.
 struct ClientSize {
     sx: u32,
     sy: u32,
@@ -61,7 +62,7 @@ struct ClientSize {
 fn client_size(c: ClientId) -> Option<ClientSize> {
     with_state(|st| {
         st.clients.with_any(c, |c| ClientSize {
-            sx: c.tty.sx - sidebar_width(c),
+            sx: c.tty.sx.saturating_sub(status_window_taken(c)),
             sy: c.tty.sy,
             xpixel: c.tty.xpixel,
             ypixel: c.tty.ypixel,
@@ -721,14 +722,21 @@ pub fn recalculate_sizes_now(now: bool) {
                         .with_mut(s, |s| s.attached = s.attached.wrapping_add(1));
                 }
                 // Also a client whose size is ignored has a status line or none.
-                let Some(statuslines) = s.and_then(|s| st.sessions.with(s, |s| s.statuslines))
-                else {
+                let Some((statuslines, sideat, sidewidth)) = s.and_then(|s| {
+                    st.sessions
+                        .with(s, |s| (s.statuslines, s.sidestatusat, s.sidestatuswidth))
+                }) else {
                     return;
                 };
                 if cl.tty.sy <= statuslines || cl.flags.intersects(client_flag::CONTROL) {
                     cl.flags |= client_flag::STATUSOFF;
                 } else {
                     cl.flags &= !client_flag::STATUSOFF;
+                }
+                if sideat != -1 && cl.tty.sx <= sidewidth {
+                    cl.flags |= client_flag::SIDESTATUSOFF;
+                } else {
+                    cl.flags &= !client_flag::SIDESTATUSOFF;
                 }
             })
         });

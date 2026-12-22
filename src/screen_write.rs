@@ -438,11 +438,13 @@ pub fn screen_write_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> 
 
         // The session is read once: the current winlink, and the status line (position and size).
         let session = c.session.and_then(|s| {
-            st.sessions
-                .with_any(s, |s| (s.curw_id, s.statusat, s.statuslines))
+            st.sessions.with_any(s, |s| {
+                let side = (s.sidestatusat, s.sidestatuswidth);
+                (s.curw_id, s.statusat, s.statuslines, side.0, side.1)
+            })
         });
         // The window of the current winlink of the client against the window of the pane, by ID.
-        let shown = session.and_then(|(curw, _, _)| {
+        let shown = session.and_then(|(curw, ..)| {
             st.winlinks
                 .with(curw?, |x| x.window_ref.as_ref().map(Held::id))
                 .flatten()
@@ -476,10 +478,22 @@ pub fn screen_write_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> 
             ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         }
 
-        // The sidebar takes columns of the terminal as the status lines take rows. The offset is
-        // signed (a floating pane can be partly outside the window): the sum wraps.
+        // A side status line and the sidebar take columns of the terminal as the status lines
+        // take rows. The offset is signed (a floating pane can be partly outside the window): the
+        // sum wraps.
         ttyctx.rxoff = xoff as u32;
-        ttyctx.xoff = (xoff as u32).wrapping_add(sidebar_width(c));
+        // As `status_window_left`, with the values of the session that is read above.
+        let side = match session {
+            Some((.., 0, width))
+                if !c
+                    .flags
+                    .intersects(client_flag::SIDESTATUSOFF | client_flag::CONTROL) =>
+            {
+                width
+            }
+            _ => 0,
+        };
+        ttyctx.xoff = (xoff as u32).wrapping_add(side + sidebar_width(c));
 
         ttyctx.ryoff = yoff as u32;
         ttyctx.yoff = yoff as u32;
@@ -487,7 +501,7 @@ pub fn screen_write_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> 
         // The status line is at the top only when it is on (a client with no status or a control
         // client has none): this is `status_at_line_in` and `status_line_size_in`, with the
         // values of the session that is read above.
-        if let Some((_, statusat, lines)) = session
+        if let Some((_, statusat, lines, ..)) = session
             && !c
                 .flags
                 .intersects(client_flag::STATUSOFF | client_flag::CONTROL)

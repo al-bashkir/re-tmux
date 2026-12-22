@@ -271,6 +271,7 @@ impl client {
             source_file_depth: 0,
             id,
             agent_sidebar: AgentSidebar::default(),
+            side_status: crate::status::SideStatus::default(),
         })
     }
 }
@@ -2662,7 +2663,7 @@ fn server_client_prompt_cursor(
 
     // The positions are signed: a floating pane can be partly outside the window.
     let Some(((_, ox, oy, sx, sy), sidebar)) =
-        with_client(c, |cl| (tty_window_offset(&cl.tty), sidebar_width(cl)))
+        with_client(c, |cl| (tty_window_offset(&cl.tty), status_window_left(cl)))
     else {
         return true;
     };
@@ -2859,7 +2860,8 @@ pub fn server_client_reset_state(c: ClientId) {
         (cx, cy) = status_prompt_cursor(c);
     } else if let Some(wp) = wp {
         let offset = || {
-            with_client(c, |cl| (tty_window_offset(&cl.tty), sidebar_width(cl))).unwrap_or_default()
+            with_client(c, |cl| (tty_window_offset(&cl.tty), status_window_left(cl)))
+                .unwrap_or_default()
         };
         if menu.is_some() {
             let ((_, ox, oy, sx, sy), sidebar) = offset();

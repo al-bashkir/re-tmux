@@ -1430,8 +1430,8 @@ struct Offset {
 
 /// What offset should this window be drawn at? The same sums as the C code, with the same wraps.
 fn tty_window_offset1(i: &OffsetInput) -> Offset {
-    // The window area: the terminal less the sidebar and the status lines.
-    let tsx = i.tty_sx - i.sidebar;
+    // The window area: the terminal less the side status line, the sidebar and the status lines.
+    let tsx = i.tty_sx.saturating_sub(i.sidebar);
     let mut out = Offset {
         flag: 0,
         ox: 0,
@@ -1512,7 +1512,7 @@ fn offset_input(cid: ClientId) -> Option<(OffsetInput, (u32, u32, u32, u32))> {
                     c.flags.intersects(client_flag::TERMINAL),
                     c.tty.sx,
                     c.tty.sy,
-                    sidebar_width(c),
+                    status_window_taken(c),
                     status_line_size_in(st, c),
                     c.pan_window,
                     c.pan_ox,
@@ -2076,7 +2076,7 @@ fn tty_image_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
         ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
     }
 
-    ttyctx.xoff = ttyctx.rxoff.wrapping_add(sidebar_width(c));
+    ttyctx.xoff = ttyctx.rxoff.wrapping_add(status_window_left(c));
 
     ttyctx.yoff = yoff as u32;
     ttyctx.ryoff = yoff as u32;

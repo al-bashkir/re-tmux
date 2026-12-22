@@ -33,6 +33,7 @@ static OPTIONS_TABLE_STATUS_KEYS_LIST: [&str; 2] = ["emacs", "vi"];
 static OPTIONS_TABLE_STATUS_JUSTIFY_LIST: [&str; 4] =
     ["left", "centre", "right", "absolute-centre"];
 static OPTIONS_TABLE_STATUS_POSITION_LIST: [&str; 2] = ["top", "bottom"];
+static OPTIONS_TABLE_SIDE_STATUS_LIST: [&str; 3] = ["off", "left", "right"];
 static OPTIONS_TABLE_BELL_ACTION_LIST: [&str; 4] = ["none", "any", "current", "other"];
 static OPTIONS_TABLE_VISUAL_BELL_LIST: [&str; 3] = ["off", "on", "both"];
 static OPTIONS_TABLE_CURSOR_STYLE_LIST: [&str; 7] = [
@@ -148,6 +149,69 @@ pub const OPTIONS_TABLE_STATUS_FORMAT1: &str = concat!(
     "#[pop-default]",
     "#[norange default]"
 );
+
+/// The default of `side-status-format`: the sessions (when there is more than one), with the
+/// windows of the session of the client below its row, or else the windows.
+const OPTIONS_TABLE_SIDE_STATUS_FORMAT: &str = {
+    macro_rules! window {
+        () => {
+            concat!(
+                "#[range=window|#{window_index} #{E:window-status-style}]",
+                "#I:#W#{?window_flags,#{window_flags}, }",
+                "#[norange default]#[nl]"
+            )
+        };
+    }
+    macro_rules! current {
+        () => {
+            concat!(
+                "#[range=window|#{window_index} list=focus ",
+                "#{?#{!=:#{E:window-status-current-style},default},",
+                "#{E:window-status-current-style},",
+                "#{E:window-status-style}",
+                "}",
+                "]",
+                "#I:#W#{?window_flags,#{window_flags}, }",
+                "#[norange list=on default]#[nl]"
+            )
+        };
+    }
+    macro_rules! branch {
+        () => {
+            concat!(
+                "#[acs fg=themelightgrey]#{?window_end_flag,mq,tq}+",
+                "#[noacs default] "
+            )
+        };
+    }
+    concat!(
+        "#[list=on]",
+        "#[list=left-marker]#[acs]-#[noacs]#[nl]",
+        "#[list=right-marker]#[acs].#[noacs]#[nl]",
+        "#{?#{e|>:#{server_sessions},1},",
+        "#{S:",
+        "#[range=session|#{session_id}]",
+        "#{session_name}",
+        "#[norange]#[nl]",
+        "#{?#{==:#{session_name},#{client_session}},",
+        "#{W:",
+        branch!(),
+        window!(),
+        ",",
+        branch!(),
+        current!(),
+        "}",
+        ",}",
+        "}",
+        ",",
+        "#{W:",
+        window!(),
+        ",",
+        current!(),
+        "}",
+        "}"
+    )
+};
 
 pub const OPTIONS_TABLE_STATUS_FORMAT2: &str = concat!(
     "#[align=left]",
@@ -270,7 +334,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 274 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 278 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -1059,6 +1123,43 @@ pub static OPTIONS_TABLE: [options_table_entry; 274 + cfg!(feature = "utempter")
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("#S:#I:#W - \"#T\" #{session_alerts}"),
         text: Some("Format of the terminal title to set."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "side-status",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_SESSION,
+        choices: &OPTIONS_TABLE_SIDE_STATUS_LIST,
+        default_num: 0,
+        text: Some("Whether to draw a vertical status line at the left or right of the terminal."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "side-status-format",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_SESSION,
+        default_str: Some(OPTIONS_TABLE_SIDE_STATUS_FORMAT),
+        text: Some("Format for the side status line."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "side-status-style",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_SESSION,
+        default_str: Some("fg=themegreen"),
+        flags: OPTIONS_TABLE_IS_STYLE,
+        separator: Some(","),
+        text: Some("Style of the side status line."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "side-status-width",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SESSION,
+        minimum: 1,
+        maximum: i16::MAX as u32,
+        default_num: 14,
+        text: Some("Width of the side status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

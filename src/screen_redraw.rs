@@ -83,6 +83,7 @@ const REDRAW_PANE_STATUS: i32 = 0x10;
 const REDRAW_PANE_SCROLLBAR: i32 = 0x20;
 const REDRAW_STATUS: i32 = 0x40;
 const REDRAW_MENU: i32 = 0x80;
+const REDRAW_SIDE_STATUS: i32 = 0x100;
 const REDRAW_SIDEBAR: i32 = 0x200;
 
 // Draw everything.
@@ -377,8 +378,11 @@ struct redraw_draw_ctx<'a> {
     marked: Option<PaneId>,
 
     status_lines: u32,
-    /// The columns of the agents sidebar: the window area starts at this column of the tty.
-    sidebar: u32,
+    /// The columns left of the window area (a side status line at the left edge and the agents
+    /// sidebar): the window area starts at this column of the tty.
+    left: u32,
+    /// The column, the width and the rows of the side status line: none if it is off.
+    side: Option<(u32, u32, u32)>,
     pane_lines: pane_lines,
     default_gc: grid_cell,
     default_dim: u32,
@@ -435,6 +439,15 @@ impl redraw_draw_ctx<'_> {
         });
     }
 
+    /// Draw a line of the screen of the side status line.
+    fn draw_side_status_line(&self, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
+        with_state(|st| {
+            st.clients.with_mut_any(self.cid, |c| {
+                tty_draw_line(&mut c.tty, c.side_status.screen(), px, py, n, x, y, None);
+            })
+        });
+    }
+
     /// Begin the draw: start the synchronized update and hide the cursor.
     fn start(&self) {
         self.with_tty(|tty| {
@@ -465,6 +478,7 @@ fn redraw_flags_to_string(flags: i32) -> String {
         (REDRAW_PANE_STATUS, "pane-status"),
         (REDRAW_PANE_SCROLLBAR, "scrollbar"),
         (REDRAW_MENU, "menu"),
+        (REDRAW_SIDE_STATUS, "side-status"),
         (REDRAW_SIDEBAR, "sidebar"),
     ] {
         if flags & flag != 0 {
@@ -489,7 +503,7 @@ fn redraw_get_window_offset(cid: ClientId) -> Option<(u32, u32, u32, u32)> {
             let (ox, oy, sx, sy) = (tty.oox, tty.ooy, tty.osx, tty.osy);
 
             let lines = status_line_size_in(st, c);
-            let tty_sx = tty.sx - sidebar_width(c);
+            let tty_sx = tty.sx.saturating_sub(status_window_taken(c));
             let tty_sy = tty.sy.saturating_sub(lines);
             (ox, oy, max(sx, tty_sx), max(sy, tty_sy))
         })
@@ -1774,9 +1788,9 @@ fn redraw_draw_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, y: u32) {
         return;
     }
 
-    // The scene is in columns of the window area; on the tty they start after the sidebar.
+    // The scene is in columns of the window area; on the tty they start after what is left of it.
     let shifted = redraw_span {
-        x: span.x + dctx.sidebar,
+        x: span.x + dctx.left,
         width: span.width,
         data: span.data,
     };
@@ -1926,11 +1940,15 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         .then_some(mark.wp)
         .flatten();
 
-    let (status_lines, sidebar, isolates, tty_size, status_busy) = with_state(|st| {
+    let (status_lines, left, side, isolates, tty_size, status_busy) = with_state(|st| {
         st.clients.with_any(cid, |c| {
+            let side = u32::try_from(status_side_at_column(c))
+                .ok()
+                .map(|x| (x, status_side_size(c), status_side_rows(c)));
             (
                 status_line_size_in(st, c),
-                sidebar_width(c),
+                status_window_left(c),
+                side,
                 c.flags.intersects(client_flag::UTF8) && c.tty.term().has(tty_code_code::TTYC_BIDI),
                 (c.tty.sx, c.tty.sy),
                 c.message_string.is_some() || c.prompt_id.is_some(),
@@ -1944,7 +1962,8 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         active: window_active_id(w),
         marked,
         status_lines,
-        sidebar,
+        left,
+        side,
         pane_lines: pane_lines::PANE_LINES_SINGLE,
         default_gc: grid_cell::ZERO,
         default_dim: 0,
@@ -1988,6 +2007,13 @@ fn redraw_draw(cid: ClientId, wp: Option<PaneId>, mut flags: i32) {
             if flags == 0 {
                 return;
             }
+        }
+    }
+
+    if flags & REDRAW_SIDE_STATUS != 0 && !status_side_redraw(cid) && flags != REDRAW_ALL {
+        flags &= !REDRAW_SIDE_STATUS;
+        if flags == 0 {
+            return;
         }
     }
 
@@ -2078,7 +2104,7 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
     dctx.draw_line(
         &screen,
         (offset as u32, 0, width as u32),
-        (px as u32 + dctx.sidebar, cy as u32),
+        (px as u32 + dctx.left, cy as u32),
         None,
     );
     screen_free(&mut screen);
@@ -2126,7 +2152,7 @@ fn redraw_damage_draw_pane_prompt(dctx: &redraw_draw_ctx, span: &redraw_span, y:
         dctx.draw_line(
             &screen,
             (px, 0, min(span.width, psx - px)),
-            (span.x + dctx.sidebar, y),
+            (span.x + dctx.left, y),
             None,
         );
     }
@@ -2350,6 +2376,13 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
     }
 
     let (tty_sx, tty_sy) = dctx.tty_size;
+    if flags & REDRAW_SIDE_STATUS != 0
+        && let Some((x, width, rows)) = dctx.side
+    {
+        for i in 0..rows {
+            dctx.draw_side_status_line((0, i, width), (x, redraw_client_line(&dctx, i as usize)));
+        }
+    }
     if flags & REDRAW_SIDEBAR != 0 {
         let rows = tty_sy.saturating_sub(dctx.status_lines);
         agent_sidebar_draw(cid, redraw_client_line(&dctx, 0), rows);
@@ -2441,8 +2474,9 @@ pub fn redraw_get_status_border_cell_type(
 /// Draw the screen of a client (nothing happens if the client is gone).
 pub fn redraw_screen_id(id: ClientId) {
     // The values of the client that decide what to draw, copied once.
-    let Some((client_flags, sidebar)) = with_client(id, |c| (c.flags, sidebar_width(c) != 0))
-    else {
+    let Some((client_flags, sidebar, side)) = with_client(id, |c| {
+        (c.flags, sidebar_width(c) != 0, status_side_size(c) != 0)
+    }) else {
         return;
     };
     let Some(menu) = redraw_window_has_menu(id) else {
@@ -2460,6 +2494,9 @@ pub fn redraw_screen_id(id: ClientId) {
     }
     if client_flags.intersects(client_flag::REDRAWSTATUS) {
         flags |= REDRAW_STATUS | REDRAW_PANE_STATUS;
+        if side {
+            flags |= REDRAW_SIDE_STATUS;
+        }
         // Only with a sidebar: else nothing is drawn when the status line is the same.
         if sidebar {
             flags |= REDRAW_SIDEBAR;

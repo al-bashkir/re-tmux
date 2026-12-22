@@ -142,7 +142,11 @@ pub fn sidebar_width(c: &client) -> u32 {
         return 0;
     }
     let option = ClientOptions::of(c).user("@agents-width");
-    width(c.tty.sx, max_width(option.as_deref()))
+    // The side status line is at the edge of the terminal and takes its columns first.
+    width(
+        c.tty.sx.saturating_sub(status_side_size(c)),
+        max_width(option.as_deref()),
+    )
 }
 
 /// One agent in the list.
@@ -723,8 +727,11 @@ fn scrollbar(len: usize, first: usize, page: usize, track: usize) -> Vec<char> {
 /// Draw the sidebar of the client in `rows` rows of the tty from row `top`. The rows are the
 /// window area.
 pub fn agent_sidebar_draw(c: ClientId, top: u32, rows: u32) {
-    let Some((w, sidebar, oo)) = with_client(c, |cl| {
-        (sidebar_width(cl), cl.agent_sidebar, ClientOptions::of(cl))
+    // A side status line at the left edge is left of the sidebar.
+    let Some((w, left, sidebar, oo)) = with_client(c, |cl| {
+        let w = sidebar_width(cl);
+        let left = status_window_left(cl) - w;
+        (w, left, cl.agent_sidebar, ClientOptions::of(cl))
     }) else {
         return;
     };
@@ -790,7 +797,7 @@ pub fn agent_sidebar_draw(c: ClientId, top: u32, rows: u32) {
     with_state(|st| {
         st.clients.with_mut_any(c, |cl| {
             for y in 0..rows {
-                tty_draw_line(&mut cl.tty, &screen, 0, y, w, 0, top + y, None);
+                tty_draw_line(&mut cl.tty, &screen, 0, y, w, left, top + y, None);
             }
         })
     });

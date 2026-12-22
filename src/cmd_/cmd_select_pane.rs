@@ -66,7 +66,7 @@ fn cmd_select_pane_redraw(w: WindowId) {
                         && st
                             .windows
                             .with_any(w, |win| {
-                                cl.tty.sx.wrapping_sub(sidebar_width(cl)) < win.sx
+                                cl.tty.sx.wrapping_sub(status_window_taken(cl)) < win.sx
                                     || cl.tty.sy.wrapping_sub(status_line_size_in(st, cl)) < win.sy
                             })
                             .unwrap_or(false);

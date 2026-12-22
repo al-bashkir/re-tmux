@@ -2079,6 +2079,9 @@ struct session {
 
     statusat: i32,
     statuslines: u32,
+    /// The side status line: -1 off, 0 left, 1 right.
+    sidestatusat: i32,
+    sidestatuswidth: u32,
 
     /// Taken at the free of the session (`session_free`), so the order of the free stays as it is.
     options: Option<Box<options>>,
@@ -2850,6 +2853,7 @@ bitflags::bitflags! {
         const WRITE_ACK          = 0x4000000000u64;
         const NO_DETACH_ON_DESTROY = 0x8000000000u64;
         const CONTROL_DISCARD    = 0x10000000000u64;
+        const SIDESTATUSOFF      = 0x20000000000u64;
     }
 }
 
@@ -3009,6 +3013,7 @@ struct client {
 
     /// The agents sidebar (`src/agent_sidebar.rs`). All zero means hidden.
     agent_sidebar: AgentSidebar,
+    side_status: crate::status::SideStatus,
 }
 
 /// A field of a client that holds a C string (see `client::text`).

@@ -5448,6 +5448,8 @@ mod tests {
             windows: RbIndex::new(),
             statusat: 0,
             statuslines: 0,
+            sidestatusat: -1,
+            sidestatuswidth: 0,
             options: None,
             flags: 0,
             attached: 0,
