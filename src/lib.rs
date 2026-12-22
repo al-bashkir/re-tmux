@@ -939,14 +939,6 @@ impl grid_cell_entry {
         self.bytes[3]
     }
 
-    fn set_attr(&mut self, attr: u8) {
-        self.bytes[0] = attr;
-    }
-
-    fn set_fg(&mut self, fg: u8) {
-        self.bytes[1] = fg;
-    }
-
     fn set_bg(&mut self, bg: u8) {
         self.bytes[2] = bg;
     }

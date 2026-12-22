@@ -7857,7 +7857,7 @@ mod tests {
     fn text_grid(sx: u32, rows: &[&[u8]]) -> Box<grid> {
         let mut gd = grid_create(sx, rows.len() as u32, 0);
         for (y, row) in rows.iter().enumerate() {
-            grid_set_cells(&mut gd, 0, y as u32, &GRID_DEFAULT_CELL, row);
+            grid_set_cells(&mut gd, 0, y as u32, &GRID_DEFAULT_CELL, row, false);
         }
         gd
     }

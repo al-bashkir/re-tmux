@@ -3652,9 +3652,16 @@ impl screen_write_ctx<'_> {
             return;
         }
 
+        // The input of a pane does not draw cells again that do not change. A wrapped run and a
+        // screen with images are written in full.
+        let mut check = self.has_pane() && self.flags & SCREEN_WRITE_INPUT != 0 && !ci.wrapped;
+
         #[cfg(feature = "sixel")]
-        if crate::image_::image_check_area(&mut self.screen_mut().images, cx, cy, ci.used, 1) {
-            self.pane_redraw();
+        {
+            check &= self.screen().images.as_deref().is_none_or(Vec::is_empty);
+            if crate::image_::image_check_area(&mut self.screen_mut().images, cx, cy, ci.used, 1) {
+                self.pane_redraw();
+            }
         }
 
         // The line is looked up once, and the reference lives until the cursor moves: nothing in
@@ -3686,6 +3693,7 @@ impl screen_write_ctx<'_> {
                 }
             }
             let ex = bx + u32::from(gc.data.width);
+            check = false;
             screen_write_clear_padding(gd, px, cy);
             if !gc.flags.intersects(grid_flag::TAB) {
                 if bx < cx {
@@ -3698,15 +3706,26 @@ impl screen_write_ctx<'_> {
         }
 
         // collect_add wrote `used` bytes at `x` in the data of the line (it has sx bytes).
+        let mut changed = true;
         if let Some(bytes) = cl.data.get(ci.x as usize..(ci.x + ci.used) as usize) {
-            grid_view_set_cells(gd, cx, cy, &ci.gc, bytes);
+            // Only the changed part of the run goes into the list.
+            match grid_view_set_cells(gd, cx, cy, &ci.gc, bytes, check) {
+                Some(part) => {
+                    ci.x += part.start as u32;
+                    ci.used = part.len() as u32;
+                }
+                None => changed = false,
+            }
         }
-        // The item goes in after the grid has its cells: it may take in the items next to it.
-        if pending {
-            ci.type_ = screen_write_citem_type::Redraw;
+        if changed {
+            // The item goes in after the grid has its cells: it may take in the items next to
+            // it.
+            if pending {
+                ci.type_ = screen_write_citem_type::Redraw;
+            }
+            cl.insert(ci);
+            self.mark_lines(cy, cy + 1);
         }
-        cl.insert(ci);
-        self.mark_lines(cy, cy + 1);
         self.set_cursor(end as i32, -1);
     }
 

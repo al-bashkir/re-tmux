@@ -37,9 +37,17 @@ pub fn grid_view_set_padding(gd: &mut grid, px: u32, py: u32, bg: i32) {
     grid_set_padding(gd, px, py, bg);
 }
 
-pub fn grid_view_set_cells(gd: &mut grid, px: u32, py: u32, gc: &grid_cell, s: &[u8]) {
+/// As `grid_set_cells`.
+pub fn grid_view_set_cells(
+    gd: &mut grid,
+    px: u32,
+    py: u32,
+    gc: &grid_cell,
+    s: &[u8],
+    check: bool,
+) -> Option<std::ops::Range<usize>> {
     let (px, py) = (grid_view_x(gd, px), grid_view_y(gd, py));
-    grid_set_cells(gd, px, py, gc, s);
+    grid_set_cells(gd, px, py, gc, s, check)
 }
 
 pub fn grid_view_clear_history(gd: &mut grid, bg: u32) {

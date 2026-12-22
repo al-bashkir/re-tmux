@@ -104,6 +104,39 @@ impl Clone for grid_line {
     }
 }
 
+/// Does the cell need an extended entry?
+fn grid_cell_needs_extended(gc: &grid_cell) -> bool {
+    gc.attr.bits() > 0xff
+        || gc.data.size > 1
+        || gc.data.width > 1
+        || (gc.fg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME)) != 0
+        || (gc.bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME)) != 0
+        // Only supports 256 or RGB.
+        || gc.us != 8
+        || gc.link != 0
+        || gc.flags.intersects(grid_flag::TAB)
+}
+
+impl grid_cell_entry {
+    /// The entry of a cell that needs no extended entry, with the byte `c`.
+    fn compact(gc: &grid_cell, c: u8) -> Self {
+        let mut flags = gc.flags & !grid_flag::CLEARED;
+        if gc.fg & COLOUR_FLAG_256 != 0 {
+            flags |= grid_flag::FG256;
+        }
+        if gc.bg & COLOUR_FLAG_256 != 0 {
+            flags |= grid_flag::BG256;
+        }
+        Self::new(
+            gc.attr.bits() as u8,
+            (gc.fg & 0xff) as u8,
+            (gc.bg & 0xff) as u8,
+            c,
+            flags,
+        )
+    }
+}
+
 impl grid_line {
     /// The number of extended entries.
     pub(crate) fn extdsize(&self) -> u32 {
@@ -218,50 +251,45 @@ impl grid_line {
 
     /// Store a cell with the data byte `c` in the entry at `px`.
     fn store_cell(&mut self, px: usize, gc: &grid_cell, c: u8) {
-        let gce = &mut self.cells[px];
-        gce.flags = gc.flags & !grid_flag::CLEARED;
-
-        gce.set_fg((gc.fg & 0xff) as u8);
-        if gc.fg & COLOUR_FLAG_256 != 0 {
-            gce.flags |= grid_flag::FG256;
-        }
-
-        gce.set_bg((gc.bg & 0xff) as u8);
-        if gc.bg & COLOUR_FLAG_256 != 0 {
-            gce.flags |= grid_flag::BG256;
-        }
-
-        gce.set_attr(gc.attr.bits() as u8);
-        gce.set_data(c);
+        self.cells[px] = grid_cell_entry::compact(gc, c);
     }
 
-    /// Check if the cell at `px` should be an extended cell for this cell.
+    /// Check if the cell at `px` should be an extended cell for this cell (an extended entry
+    /// stays one).
     fn need_extended_cell(&self, px: usize, gc: &grid_cell) -> bool {
-        if self.cells[px].flags.contains(grid_flag::EXTENDED) {
-            return true;
+        self.cells[px].flags.contains(grid_flag::EXTENDED) || grid_cell_needs_extended(gc)
+    }
+
+    /// Does the cell at `px` hold the byte `c` with the style of `gc`? `compact` is the entry
+    /// of `gc`, None if it needs an extended entry.
+    fn cell_matches(
+        &self,
+        px: usize,
+        gc: &grid_cell,
+        compact: Option<grid_cell_entry>,
+        c: u8,
+    ) -> bool {
+        let old = self.cells[px];
+        if old.flags.contains(grid_flag::EXTENDED) {
+            let flags = (gc.flags & !grid_flag::CLEARED).bits();
+            self.extd.get(old.offset() as usize).is_some_and(|gee| {
+                gee.data == utf8_build_one(c)
+                    && gee.attr == gc.attr.bits()
+                    && gee.flags == flags
+                    && gee.fg == gc.fg
+                    && gee.bg == gc.bg
+                    && gee.us == gc.us
+                    && gee.link == gc.link
+            })
+        } else {
+            compact.is_some_and(|new| {
+                old.data() == c
+                    && old.flags == new.flags
+                    && old.attr() == new.attr()
+                    && old.fg() == new.fg()
+                    && old.bg() == new.bg()
+            })
         }
-        if gc.attr.bits() > 0xff {
-            return true;
-        }
-        if gc.data.size > 1 || gc.data.width > 1 {
-            return true;
-        }
-        if (gc.fg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) != 0)
-            || (gc.bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) != 0)
-        {
-            return true;
-        }
-        if gc.us != 8 {
-            // only supports 256 or RGB
-            return true;
-        }
-        if gc.link != 0 {
-            return true;
-        }
-        if gc.flags.intersects(grid_flag::TAB) {
-            return true;
-        }
-        false
     }
 
     /// Put into `buf` the printable ASCII of the cells from `px` to `end` (not included) that
@@ -811,28 +839,67 @@ pub fn grid_set_padding(gd: &mut grid, px: c_uint, py: c_uint, bg: i32) {
     grid_set_cell(&mut *gd, px, py, &gc);
 }
 
-/// Set cells at position.
-pub fn grid_set_cells(gd: &mut grid, px: u32, py: u32, gc: &grid_cell, s: &[u8]) {
+/// Set cells at position. With `check`, cells at both ends that already hold their byte with
+/// this style are not written. Gives the part of `s` that was written, None if no cell changed.
+pub fn grid_set_cells(
+    gd: &mut grid,
+    px: u32,
+    py: u32,
+    gc: &grid_cell,
+    s: &[u8],
+    check: bool,
+) -> Option<std::ops::Range<usize>> {
+    let (mut start, mut end) = (0, s.len());
     if grid_check_y(gd, "grid_set_cells", py) {
-        return;
+        return Some(start..end);
     }
 
-    let slen = s.len() as c_uint;
-    grid_expand_line(gd, py, px + slen, 8);
+    // The entry of a cell that needs no extended entry, without its byte.
+    let compact = (!grid_cell_needs_extended(gc)).then(|| grid_cell_entry::compact(gc, 0));
 
-    let gl = &mut gd.linedata[py as usize];
-    if px + slen > gl.cellused as u32 {
-        gl.cellused = (px + slen) as u16;
-    }
-
-    for (i, &byte) in s.iter().enumerate() {
-        let cx = (px + i as c_uint) as usize;
-        if gl.need_extended_cell(cx, gc) {
-            gl.store_extended_cell(cx, gc, utf8_build_one(byte));
-        } else {
-            gl.store_cell(cx, gc, byte);
+    let gl = &gd.linedata[py as usize];
+    // A line that is part of a wrapped line is written in full: the terminal needs all of it.
+    if check
+        && px as usize + end <= gl.cellused as usize
+        && !gl.flags.intersects(grid_line_flag::WRAPPED)
+        && (py <= gd.hsize
+            || !gd.linedata[py as usize - 1]
+                .flags
+                .intersects(grid_line_flag::WRAPPED))
+    {
+        let same = |i: usize| gl.cell_matches(px as usize + i, gc, compact, s[i]);
+        while start < end && same(start) {
+            start += 1;
+        }
+        if start == end {
+            return None;
+        }
+        while end > start + 1 && same(end - 1) {
+            end -= 1;
         }
     }
+
+    let last = px + end as c_uint;
+    grid_expand_line(gd, py, last, 8);
+
+    let gl = &mut gd.linedata[py as usize];
+    if last > gl.cellused as u32 {
+        gl.cellused = last as u16;
+    }
+
+    for (i, &byte) in s.iter().enumerate().take(end).skip(start) {
+        let cx = px as usize + i;
+        match compact {
+            Some(mut entry) if !gl.cells[cx].flags.contains(grid_flag::EXTENDED) => {
+                entry.set_data(byte);
+                gl.cells[cx] = entry;
+            }
+            _ => {
+                gl.store_extended_cell(cx, gc, utf8_build_one(byte));
+            }
+        }
+    }
+    Some(start..end)
 }
 
 /// Clear area.
@@ -2447,7 +2514,7 @@ mod tests {
         let gd = &mut *owned;
         let gc = GRID_DEFAULT_CELL;
 
-        grid_set_cells(gd, 1, 0, &gc, b"abc");
+        grid_set_cells(gd, 1, 0, &gc, b"abc", false);
         assert_eq!(grid_get_line(gd, 0).cellused, 4);
         assert_eq!(grid_get_cell(gd, 1, 0).data.data[0], b'a');
         assert_eq!(grid_get_cell(gd, 3, 0).data.data[0], b'c');
@@ -2465,10 +2532,35 @@ mod tests {
 
         let before = grid_get_line(gd, 0).cellsize;
         grid_set_cell(gd, 0, 3, &gc);
-        grid_set_cells(gd, 0, 3, &gc, b"x");
+        grid_set_cells(gd, 0, 3, &gc, b"x", false);
         grid_clear(gd, 1, 3, 2, 1, 8);
         grid_move_cells(gd, 0, 1, 3, 2, 8);
         assert_eq!(grid_get_line(gd, 0).cellsize, before);
+        grid_destroy(owned);
+    }
+
+    /// With `check`, only the cells that change are written, and none for the same content.
+    #[test]
+    fn set_cells_skips_unchanged_cells_at_both_ends() {
+        let mut owned = grid_create(8, 2, 0);
+        let gd = &mut *owned;
+        let gc = GRID_DEFAULT_CELL;
+        assert_eq!(grid_set_cells(gd, 0, 0, &gc, b"abcdef", true), Some(0..6));
+        assert_eq!(grid_set_cells(gd, 0, 0, &gc, b"abcdef", true), None);
+        assert_eq!(grid_set_cells(gd, 0, 0, &gc, b"abXYef", true), Some(2..4));
+        assert_eq!(grid_get_cell(gd, 3, 0).data.data[0], b'Y');
+        // Another style is a change, also for an extended entry.
+        let rgb = grid_cell {
+            fg: COLOUR_FLAG_RGB | 0x010203,
+            ..gc
+        };
+        assert_eq!(grid_set_cells(gd, 0, 0, &rgb, b"a", true), Some(0..1));
+        assert_eq!(grid_set_cells(gd, 0, 0, &rgb, b"a", true), None);
+        // A wrapped line is written in full, and so is the line after it.
+        grid_get_line(gd, 0).flags |= grid_line_flag::WRAPPED;
+        assert_eq!(grid_set_cells(gd, 0, 0, &rgb, b"a", true), Some(0..1));
+        grid_set_cells(gd, 0, 1, &gc, b"z", false);
+        assert_eq!(grid_set_cells(gd, 0, 1, &gc, b"z", true), Some(0..1));
         grid_destroy(owned);
     }
 
