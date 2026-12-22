@@ -921,7 +921,11 @@ pub fn grid_clear(gd: &mut grid, px: c_uint, py: c_uint, nx: c_uint, ny: c_uint,
     }
 
     for yy in py..py + ny {
-        let gl = &gd.linedata[yy as usize];
+        let gl = &mut gd.linedata[yy as usize];
+        // A line that is cleared to its end does not go on into the next one.
+        if px + nx >= gd.sx {
+            gl.flags &= !grid_line_flag::WRAPPED;
+        }
 
         let mut sx = gd.sx;
         if sx > gl.cellsize as u32 {
@@ -2536,6 +2540,23 @@ mod tests {
         grid_clear(gd, 1, 3, 2, 1, 8);
         grid_move_cells(gd, 0, 1, 3, 2, 8);
         assert_eq!(grid_get_line(gd, 0).cellsize, before);
+        grid_destroy(owned);
+    }
+
+    #[test]
+    fn a_clear_to_the_end_of_a_line_resets_the_wrapped_flag() {
+        let mut owned = grid_create(8, 1, 0);
+        let gd = &mut *owned;
+        grid_set_cells(gd, 0, 0, &GRID_DEFAULT_CELL, b"abcdefgh", false);
+        let wrapped = |gd: &mut grid| {
+            let flags = grid_get_line(gd, 0).flags;
+            flags.intersects(grid_line_flag::WRAPPED)
+        };
+        grid_get_line(gd, 0).flags |= grid_line_flag::WRAPPED;
+        grid_clear(gd, 2, 0, 3, 1, 8);
+        assert!(wrapped(gd));
+        grid_clear(gd, 5, 0, 3, 1, 8);
+        assert!(!wrapped(gd));
         grid_destroy(owned);
     }
 
