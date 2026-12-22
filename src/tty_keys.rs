@@ -1622,7 +1622,8 @@ fn tty_keys_clipboard_parse(buf: &[u8]) -> Reply<ClipboardReply> {
     {
         rest = tail;
     }
-    if rest.len() < 2 {
+    // No second `;` gives no reply; nothing after it is an empty clipboard.
+    if rest.is_empty() {
         return Ok(ClipboardReply { size, data: None });
     }
     // The base64 text is read as a C string: up to the first NUL.
@@ -3373,7 +3374,10 @@ mod tests {
             reply(12, None)
         );
         // No text.
-        assert_eq!(tty_keys_clipboard_parse(b"\x1b]52;c;\x07"), reply(8, None));
+        assert_eq!(
+            tty_keys_clipboard_parse(b"\x1b]52;c;\x07"),
+            reply(8, Some((b'c', b"")))
+        );
         assert_eq!(tty_keys_clipboard_parse(b"\x1b]52;c\x07"), reply(7, None));
         assert_eq!(tty_keys_clipboard_parse(b"\x1b]52;\x07"), reply(6, None));
         assert_eq!(
