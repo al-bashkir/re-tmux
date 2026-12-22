@@ -2147,6 +2147,14 @@ pub fn tty_keys_next(id: ClientId) -> i32 {
             Effect::Theme { session, colours } => {
                 if colours {
                     server_client_update_theme_colours(id);
+                    with_state(|st| {
+                        st.clients.with_mut_any(id, |c| {
+                            if c.tty.flags.intersects(tty_flags::TTY_OPENED) {
+                                tty_invalidate(&mut c.tty);
+                            }
+                        })
+                    });
+                    server_redraw_client_id(id);
                 }
                 // A session that is gone has no panes.
                 if let Some(session) = session {
