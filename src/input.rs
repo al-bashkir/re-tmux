@@ -3525,6 +3525,27 @@ fn input_osc_133_command_line(p: &[u8]) -> Option<String> {
     crate::tmux::clean_name_bytes(&line, true)
 }
 
+/// Record the first primary or secondary (`k=s`, `k=c`) prompt marker on a line.
+fn input_osc_133_mark_prompt(gl: &mut grid_line, col: u16, p: &[u8]) {
+    if gl
+        .flags
+        .intersects(grid_line_flag::START_PROMPT | grid_line_flag::SECOND_PROMPT)
+    {
+        return;
+    }
+    let second = p.windows(3).enumerate().any(|(i, w)| {
+        w == b";k="
+            && matches!(p.get(i + 3), Some(b's' | b'c'))
+            && matches!(p.get(i + 4), None | Some(b';'))
+    });
+    gl.flags |= if second {
+        grid_line_flag::SECOND_PROMPT
+    } else {
+        grid_line_flag::START_PROMPT
+    };
+    gl.osc133_data.prompt_col = col;
+}
+
 /// Handle the OSC 133 sequence.
 fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     let pane = ictx.pane();
@@ -3543,10 +3564,7 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
 
     match p.first().copied().unwrap_or(0) {
         b'A' | b'N' => {
-            on_line(sctx, &mut |gl, cx| {
-                gl.osc133_data.prompt_col = cx;
-                gl.flags |= grid_line_flag::START_PROMPT;
-            });
+            on_line(sctx, &mut |gl, cx| input_osc_133_mark_prompt(gl, cx, p));
             if let Some(pane) = pane {
                 if p[0] == b'A' && window_pane_clear_program_status(pane, false) {
                     input_redraw_pane_window(pane);
@@ -3556,23 +3574,20 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
                 events_fire_pane("pane-shell-prompt", pane);
             }
         }
-        b'P' => on_line(sctx, &mut |gl, cx| {
-            match p.windows(4).position(|w| w == b";k=s") {
-                Some(i) if matches!(p.get(i + 4), None | Some(b';')) => {
-                    gl.flags |= grid_line_flag::SECOND_PROMPT;
-                }
-                _ => gl.flags |= grid_line_flag::START_PROMPT,
-            }
-            gl.osc133_data.prompt_col = cx;
-        }),
+        b'P' => on_line(sctx, &mut |gl, cx| input_osc_133_mark_prompt(gl, cx, p)),
+        // The first marker of a line stays.
         b'B' | b'I' => on_line(sctx, &mut |gl, cx| {
-            gl.flags |= grid_line_flag::START_COMMAND;
-            gl.osc133_data.cmd_col = cx;
+            if !gl.flags.intersects(grid_line_flag::START_COMMAND) {
+                gl.flags |= grid_line_flag::START_COMMAND;
+                gl.osc133_data.cmd_col = cx;
+            }
         }),
         b'C' => {
             on_line(sctx, &mut |gl, cx| {
-                gl.flags |= grid_line_flag::START_OUTPUT;
-                gl.osc133_data.out_start_col = cx;
+                if !gl.flags.intersects(grid_line_flag::START_OUTPUT) {
+                    gl.flags |= grid_line_flag::START_OUTPUT;
+                    gl.osc133_data.out_start_col = cx;
+                }
             });
             if let Some(pane) = pane {
                 let now = input_time();
