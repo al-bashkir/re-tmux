@@ -72,7 +72,7 @@ pub HiddenAssignment: () = {
 pub IfOpen: bool = {
     "%if" <arg2:Expanded> => {
       let value = crate::cmd_parse::cmd_parse_format_true(&arg2);
-      ps.borrow_mut().scopes.push(value);
+      ps.borrow_mut().scopes.push(crate::cmd_parse::cmd_parse_scope { flag: value, taken: value });
       value
     }
 };
@@ -80,16 +80,19 @@ pub IfOpen: bool = {
 pub IfElse: () = {
     "%else" => {
       if let Some(scope) = ps.borrow_mut().scopes.last_mut() {
-        *scope = !*scope;
+        scope.flag = !scope.taken;
+        scope.taken = true;
       }
     }
 };
 
 pub IfElif: bool = {
     "%elif" <arg2:Expanded> => {
-      let value = crate::cmd_parse::cmd_parse_format_true(&arg2);
+      let mut value = crate::cmd_parse::cmd_parse_format_true(&arg2);
       if let Some(scope) = ps.borrow_mut().scopes.last_mut() {
-        *scope = value;
+        value = value && !scope.taken;
+        scope.flag = value;
+        scope.taken |= value;
       }
       value
     }

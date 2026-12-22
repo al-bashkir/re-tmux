@@ -85,19 +85,27 @@ pub struct cmd_parse_state<'a> {
     /// The text of the first error.
     pub error: Option<Vec<u8>>,
 
-    /// The flag of each %if that is open: the last one is the one that the commands are in.
-    pub scopes: Vec<bool>,
+    /// The %if blocks that are open: the last one is the one that the commands are in.
+    pub scopes: Vec<cmd_parse_scope>,
+}
+
+/// One %if block.
+pub struct cmd_parse_scope {
+    /// The branch that the commands are in is taken.
+    pub flag: bool,
+    /// This branch or one before it was taken: no later branch is.
+    pub taken: bool,
 }
 
 impl cmd_parse_state<'_> {
     /// True if the commands here are taken: no %if is open, or the one that is open is true.
     pub fn scope_true(&self) -> bool {
-        self.scopes.last().is_none_or(|flag| *flag)
+        self.scopes.last().is_none_or(|scope| scope.flag)
     }
 
     /// True if every %if that is open is true.
     pub fn scopes_true(&self) -> bool {
-        self.scopes.iter().all(|flag| *flag)
+        self.scopes.iter().all(|scope| scope.flag)
     }
 
     /// The line of the input.
