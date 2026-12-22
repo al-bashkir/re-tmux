@@ -67,12 +67,15 @@ pub fn regsub(pattern: &[u8], with: &[u8], text: &[u8], flags: c_int) -> Option<
     c_text.push(b'\0');
 
     let mut buf = Vec::new();
-    let mut empty = false;
+    // A match of `^` at a later position is none, so a first match that is empty is expanded.
+    let mut empty = pattern.first() == Some(&b'^');
     let (mut start, mut last, end) = (0, 0, text.len());
 
     while start <= end {
-        let Some(m) = re.exec(&c_text[start..]) else {
-            buf.extend_from_slice(&text[start..end]);
+        // Only the start of the text may match ^.
+        let eflags = if start == 0 { 0 } else { REG_NOTBOL };
+        let Some(m) = re.exec_flags(&c_text[start..], eflags) else {
+            buf.extend_from_slice(text.get(last..end).unwrap_or_default());
             break;
         };
         // The positions are in the text from `start` on, and they are not negative for the match.
@@ -81,14 +84,6 @@ pub fn regsub(pattern: &[u8], with: &[u8], text: &[u8], flags: c_int) -> Option<
 
         // Append any text not part of this match (from the end of the last match).
         buf.extend_from_slice(text.get(last..start + so).unwrap_or_default());
-
-        // For anchored patterns, replace the first match only.
-        if pattern.first() == Some(&b'^') {
-            regsub_expand(&mut buf, with, &text[start..], &m);
-            last = start + eo;
-            buf.extend_from_slice(&text[last..end]);
-            break;
-        }
 
         // If the last match was empty and this one isn't (it is either later or has matched
         // text), expand this match. If it is empty, move on one character and try again from there.
@@ -158,6 +153,11 @@ mod tests {
         assert_eq!(sub("^a", "X", "aaa", EXT).as_deref(), Some("Xaa"));
         assert_eq!(sub("^", "> ", "abc", EXT).as_deref(), Some("> abc"));
         assert_eq!(sub("^z", "X", "abc", EXT).as_deref(), Some("abc"));
+        // ^ in a group or after | is at the start of the text only, and the other branches go on.
+        assert_eq!(sub("(^a)", "X", "aaa", EXT).as_deref(), Some("Xaa"));
+        assert_eq!(sub("^a|c", "X", "aacac", EXT).as_deref(), Some("XaXaX"));
+        // As in C, an empty match of a pattern that does not start with ^ is skipped at the start.
+        assert_eq!(sub("(^)", ">", "abc", EXT).as_deref(), Some("abc"));
     }
 
     #[test]
