@@ -418,7 +418,8 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
                 return 1;
             }
         };
-        let mut tio = sys::termios_zeroed();
+        // Start from the settings of the terminal: cfmakeraw changes some of them only.
+        let mut tio = saved;
         sys::cfmakeraw(&mut tio);
         tio.c_iflag = ICRNL | IXANY;
         tio.c_oflag = OPOST | ONLCR;
