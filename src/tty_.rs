@@ -3104,6 +3104,7 @@ pub fn tty_attributes(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_styl
     tty_check_fg(tty, palette, &mut gc2);
     tty_check_bg(tty, palette, &mut gc2);
     tty_check_us(tty, palette, &mut gc2);
+    tty_check_ncv(tty, &mut gc2);
 
     // If any bits are being cleared or the underline colour is now default,
     // reset everything.
@@ -3368,6 +3369,29 @@ pub fn tty_check_us(tty: &tty, palette: Option<&colour_palette>, gc: &mut grid_c
             gc.us = 8;
         } else {
             gc.us = c;
+        }
+    }
+}
+
+/// Remove the attributes that the terminal cannot combine with colours (the ncv capability).
+fn tty_check_ncv(tty: &tty, gc: &mut grid_cell) {
+    if COLOUR_DEFAULT(gc.fg) && COLOUR_DEFAULT(gc.bg) {
+        return;
+    }
+
+    let n = tty.term().number(tty_code_code::TTYC_NCV);
+    for (bit, attr) in [
+        (2, GRID_ATTR_ALL_UNDERSCORE),
+        (4, grid_attr::GRID_ATTR_REVERSE),
+        (8, grid_attr::GRID_ATTR_BLINK),
+        (16, grid_attr::GRID_ATTR_DIM),
+        (32, grid_attr::GRID_ATTR_BRIGHT),
+        (64, grid_attr::GRID_ATTR_HIDDEN),
+        (256, grid_attr::GRID_ATTR_CHARSET),
+        (32768, grid_attr::GRID_ATTR_ITALICS),
+    ] {
+        if n & bit != 0 {
+            gc.attr.remove(attr);
         }
     }
 }

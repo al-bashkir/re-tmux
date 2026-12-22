@@ -587,6 +587,7 @@ enum tty_code_code {
     TTYC_KUP6,
     TTYC_KUP7,
     TTYC_MS,
+    TTYC_NCV,
     TTYC_NOBR,
     TTYC_OL,
     TTYC_OP,
