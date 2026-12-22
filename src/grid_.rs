@@ -3042,7 +3042,10 @@ mod tests {
         let trim = grid_string_flags::GRID_STRING_TRIM_SPACES;
         assert_eq!(string_cells(&gd, 1, used, &mut last, None), b"ab  ");
         // With empty cells and no trim, the text has the full width.
-        assert_eq!(string_cells(&gd, 1, empty, &mut last, None), b"ab          ");
+        assert_eq!(
+            string_cells(&gd, 1, empty, &mut last, None),
+            b"ab          "
+        );
         assert_eq!(string_cells(&gd, 1, empty | trim, &mut last, None), b"ab");
         assert_eq!(string_cells(&gd, 1, used | trim, &mut last, None), b"ab");
         // A line that is not in the grid has no text.
