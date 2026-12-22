@@ -37,6 +37,9 @@
 // best-match-first.
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
 use crate::*;
 
 const FUZZY_BONUS_EXACT: i64 = 1000;
@@ -55,6 +58,38 @@ const LEFT: usize = style_align::STYLE_ALIGN_LEFT as usize;
 const CENTRE: usize = style_align::STYLE_ALIGN_CENTRE as usize;
 const RIGHT: usize = style_align::STYLE_ALIGN_RIGHT as usize;
 const ABSOLUTE_CENTRE: usize = style_align::STYLE_ALIGN_ABSOLUTE_CENTRE as usize;
+
+/// A match that takes longer than this is no match.
+const FUZZY_TIME_LIMIT: Duration = Duration::from_millis(100);
+/// The clock is read once in this number of loop steps.
+const FUZZY_TIME_LOOP_CHECK: u32 = 10_000;
+
+/// The time that a match has left.
+struct fuzzy_clock {
+    end: Instant,
+    check: Cell<u32>,
+    stopped: Cell<bool>,
+}
+
+impl fuzzy_clock {
+    fn new(limit: Duration) -> Self {
+        Self {
+            end: Instant::now() + limit,
+            check: Cell::new(0),
+            stopped: Cell::new(false),
+        }
+    }
+
+    /// One step of a loop: false if the match has taken too long.
+    fn running(&self) -> bool {
+        self.check.set(self.check.get().wrapping_add(1));
+        if !self.check.get().is_multiple_of(FUZZY_TIME_LOOP_CHECK) || Instant::now() < self.end {
+            return true;
+        }
+        self.stopped.set(true);
+        false
+    }
+}
 
 /// The result of a match.
 #[derive(Debug, PartialEq, Eq)]
@@ -184,7 +219,7 @@ fn fuzzy_ascii(ch: u8) -> utf8_data {
 impl<'a> fuzzy_scan<'a> {
     /// Scan the text into an array of visible characters, skipping styles and recording the
     /// alignment and intra-alignment offset of each. The text has no NUL.
-    fn run(text: &'a [u8]) -> fuzzy_text {
+    fn run(text: &'a [u8], clock: &fuzzy_clock) -> fuzzy_text {
         let mut sy = STYLE_DEFAULT;
         style_set(&mut sy, &GRID_DEFAULT_CELL);
         let mut scan = Self {
@@ -198,7 +233,7 @@ impl<'a> fuzzy_scan<'a> {
             },
         };
 
-        while scan.cp < text.len() {
+        while scan.cp < text.len() && clock.running() {
             let more = if text[scan.cp] == b'#' {
                 scan.hashes()
             } else {
@@ -336,7 +371,12 @@ fn fuzzy_score_positions(pos: &[usize], cs: &[fuzzy_char]) -> i64 {
 
 /// Find a subsequence of the visible characters from the start: the positions of the characters of
 /// the token.
-fn fuzzy_subsequence(tok: &[utf8_data], cs: &[fuzzy_char], fold: bool) -> Option<Vec<usize>> {
+fn fuzzy_subsequence(
+    tok: &[utf8_data],
+    cs: &[fuzzy_char],
+    fold: bool,
+    clock: &fuzzy_clock,
+) -> Option<Vec<usize>> {
     let mut pos = Vec::with_capacity(tok.len());
     let mut ci = 0;
     for t in tok {
@@ -344,6 +384,9 @@ fn fuzzy_subsequence(tok: &[utf8_data], cs: &[fuzzy_char], fold: bool) -> Option
             .get(ci)
             .is_some_and(|fc| !fuzzy_char_equal(t, &fc.ud, fold))
         {
+            if !clock.running() {
+                return None;
+            }
             ci += 1;
         }
         cs.get(ci)?;
@@ -359,10 +402,14 @@ fn fuzzy_compact(
     tok: &[utf8_data],
     cs: &[fuzzy_char],
     fold: bool,
+    clock: &fuzzy_clock,
 ) -> Option<()> {
     let mut ci = *pos.last()?;
     for pi in (0..tok.len()).rev() {
         while !fuzzy_char_equal(&tok[pi], &cs.get(ci)?.ud, fold) {
+            if !clock.running() {
+                return None;
+            }
             ci = ci.checked_sub(1)?;
         }
         *pos.get_mut(pi)? = ci;
@@ -375,12 +422,17 @@ fn fuzzy_compact(
 
 /// Match a token as a subsequence of the visible characters. Returns the positions of the
 /// characters, if the token matches.
-fn fuzzy_match_fuzzy(tok: &[utf8_data], cs: &[fuzzy_char], fold: bool) -> Option<Vec<usize>> {
+fn fuzzy_match_fuzzy(
+    tok: &[utf8_data],
+    cs: &[fuzzy_char],
+    fold: bool,
+    clock: &fuzzy_clock,
+) -> Option<Vec<usize>> {
     if tok.is_empty() || cs.is_empty() {
         return None;
     }
-    let mut pos = fuzzy_subsequence(tok, cs, fold)?;
-    fuzzy_compact(&mut pos, tok, cs, fold)?;
+    let mut pos = fuzzy_subsequence(tok, cs, fold, clock)?;
+    fuzzy_compact(&mut pos, tok, cs, fold, clock)?;
     Some(pos)
 }
 
@@ -441,6 +493,7 @@ fn fuzzy_match_exact(
     fold: bool,
     prefix: bool,
     suffix: bool,
+    clock: &fuzzy_clock,
 ) -> Option<(i64, usize)> {
     let toklen = tok.len();
     let (start, end) = fuzzy_exact_range(cs.len(), toklen, prefix, suffix)?;
@@ -453,8 +506,11 @@ fn fuzzy_match_exact(
         if !window
             .iter()
             .zip(tok)
-            .all(|(fc, t)| fuzzy_char_equal(t, &fc.ud, fold))
+            .all(|(fc, t)| clock.running() && fuzzy_char_equal(t, &fc.ud, fold))
         {
+            if clock.stopped.get() {
+                return None;
+            }
             continue;
         }
         let value = fuzzy_score_exact(i, toklen, cs, prefix, suffix);
@@ -516,6 +572,7 @@ fn fuzzy_match_term(
     fold: bool,
     score: &mut i64,
     matched: &mut [bool],
+    clock: &fuzzy_clock,
 ) -> bool {
     // A term with more characters than the text cannot match.
     let Some(tok) = fuzzy_decode(term.text, cs.len()) else {
@@ -523,12 +580,15 @@ fn fuzzy_match_term(
     };
 
     let found = if term.exact {
-        fuzzy_match_exact(&tok, cs, fold, term.prefix, term.suffix)
+        fuzzy_match_exact(&tok, cs, fold, term.prefix, term.suffix, clock)
             .map(|(value, start)| (value, (start..start + tok.len()).collect::<Vec<_>>()))
     } else {
-        fuzzy_match_fuzzy(&tok, cs, fold).map(|pos| (fuzzy_score_positions(&pos, cs), pos))
+        fuzzy_match_fuzzy(&tok, cs, fold, clock).map(|pos| (fuzzy_score_positions(&pos, cs), pos))
     };
 
+    if clock.stopped.get() {
+        return false;
+    }
     if term.inverse {
         return found.is_none();
     }
@@ -551,6 +611,7 @@ fn fuzzy_match_group(
     fold: bool,
     score: &mut i64,
     matched: &mut [bool],
+    clock: &fuzzy_clock,
 ) -> bool {
     let mut any = false;
 
@@ -560,7 +621,7 @@ fn fuzzy_match_group(
             return false;
         };
         any = true;
-        if !fuzzy_match_term(&term, cs, fold, score, matched) {
+        if !fuzzy_match_term(&term, cs, fold, score, matched, clock) {
             return false;
         }
     }
@@ -608,9 +669,19 @@ fn fuzzy_layout(
 }
 
 /// Fuzzy match the pattern against the text, which is drawn into a region of the given display
-/// width. Returns the columns of the matched characters, or None if there is no match. Both are
-/// bytes up to a NUL.
+/// width. Returns the columns of the matched characters, or None if there is no match or the match
+/// takes too long. Both are bytes up to a NUL.
 pub fn fuzzy_match(pattern: &[u8], text: &[u8], width: u32) -> Option<fuzzy_result> {
+    fuzzy_match_within(pattern, text, width, FUZZY_TIME_LIMIT)
+}
+
+fn fuzzy_match_within(
+    pattern: &[u8],
+    text: &[u8],
+    width: u32,
+    limit: Duration,
+) -> Option<fuzzy_result> {
+    let clock = fuzzy_clock::new(limit);
     let pattern = pattern.split(|&b| b == 0).next().unwrap_or_default();
     let text = text.split(|&b| b == 0).next().unwrap_or_default();
 
@@ -630,9 +701,12 @@ pub fn fuzzy_match(pattern: &[u8], text: &[u8], width: u32) -> Option<fuzzy_resu
     let fold = !pattern.iter().any(u8::is_ascii_uppercase);
 
     // Scan the text into visible characters.
-    let text = fuzzy_scan::run(text);
+    let text = fuzzy_scan::run(text, &clock);
+    if clock.stopped.get() {
+        return None;
+    }
 
-    let (bestscore, best) = fuzzy_best_group(pattern, &text.chars, fold)?;
+    let (bestscore, best) = fuzzy_best_group(pattern, &text.chars, fold, &clock)?;
     Some(fuzzy_result {
         columns: fuzzy_columns(&text, &best, width),
         score: u32::try_from(bestscore.max(0)).unwrap_or(u32::MAX),
@@ -641,18 +715,26 @@ pub fn fuzzy_match(pattern: &[u8], text: &[u8], width: u32) -> Option<fuzzy_resu
 
 /// Match each |-separated group and keep the best-scoring one: its score and the characters that
 /// it matched.
-fn fuzzy_best_group(pattern: &[u8], cs: &[fuzzy_char], fold: bool) -> Option<(i64, Vec<bool>)> {
+fn fuzzy_best_group(
+    pattern: &[u8],
+    cs: &[fuzzy_char],
+    fold: bool,
+    clock: &fuzzy_clock,
+) -> Option<(i64, Vec<bool>)> {
     let mut matched = vec![false; cs.len()];
     let mut best: Option<(i64, Vec<bool>)> = None;
     for group in pattern.split(|&b| b == b'|') {
         matched.fill(false);
         let mut groupscore = 0;
-        if fuzzy_match_group(group, cs, fold, &mut groupscore, &mut matched)
+        if fuzzy_match_group(group, cs, fold, &mut groupscore, &mut matched, clock)
             && best
                 .as_ref()
                 .is_none_or(|(bestscore, _)| groupscore > *bestscore)
         {
             best = Some((groupscore, matched.clone()));
+        }
+        if clock.stopped.get() {
+            return None;
         }
     }
     best
@@ -693,6 +775,13 @@ mod tests {
     /// Characters of more than one byte need a UTF-8 locale for their width.
     fn utf8_locale() {
         crate::libc::set_utf8_locale();
+    }
+
+    #[test]
+    fn a_match_that_takes_too_long_is_no_match() {
+        let text = vec![b'a'; 20_000];
+        assert!(fuzzy_match_within(b"aa", &text, 80, Duration::from_secs(60)).is_some());
+        assert_eq!(fuzzy_match_within(b"aa", &text, 80, Duration::ZERO), None);
     }
 
     fn result(pattern: &str, text: &str, width: u32) -> Option<fuzzy_result> {
