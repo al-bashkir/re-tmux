@@ -228,6 +228,16 @@ impl screen_write_cline {
     }
 }
 
+/// The kind of the scroll that is not written yet: a scroll up of the region, or a deletion or
+/// insertion of lines at `scroll_y`.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ScrollType {
+    #[default]
+    Up,
+    DeleteLines,
+    InsertLines,
+}
+
 /// The collected output of a screen: one line for each row, the rows `start` to `end` (not
 /// included) that may have items (none if the two are equal), and the scroll of the region
 /// `rupper` to `rlower` by `scrolled` lines with the background `bg` that is not written yet. It
@@ -237,6 +247,9 @@ pub struct screen_write_list {
     lines: Vec<screen_write_cline>,
     start: u32,
     end: u32,
+    scroll: ScrollType,
+    /// The line of the cursor of a `DeleteLines` or `InsertLines`.
+    scroll_y: u32,
     scrolled: u32,
     rupper: u32,
     rlower: u32,
@@ -1895,6 +1908,9 @@ impl screen_write_ctx<'_> {
 
         grid_view_insert_lines_region(self.screen_mut().grid_mut(), rlower, cy, ny, bg);
 
+        if self.collect_scroll_lines(ScrollType::InsertLines, ny, bg) {
+            return;
+        }
         self.collect_flush(0, "screen_write_insertline");
 
         ttyctx.data = tty_ctx_data::N(ny);
@@ -1939,6 +1955,9 @@ impl screen_write_ctx<'_> {
 
         grid_view_delete_lines_region(self.screen_mut().grid_mut(), rlower, cy, ny, bg);
 
+        if self.collect_scroll_lines(ScrollType::DeleteLines, ny, bg) {
+            return;
+        }
         self.collect_flush(0, "screen_write_deleteline");
         ttyctx.data = tty_ctx_data::N(ny);
 
@@ -3249,11 +3268,15 @@ impl screen_write_ctx<'_> {
         };
 
         // Only one scroll of one region can be held: draw all again for another one.
-        if list.scrolled != 0 && (list.rupper, list.rlower, list.bg) != (rupper, rlower, bg) {
+        if list.scrolled != 0
+            && (list.scroll != ScrollType::Up
+                || (list.rupper, list.rlower, list.bg) != (rupper, rlower, bg))
+        {
             list.redraw(sx, 0, 0, sx, u32::MAX);
             list.scrolled = 0;
         }
         if list.scrolled == 0 {
+            list.scroll = ScrollType::Up;
             (list.rupper, list.rlower, list.bg) = (rupper, rlower, bg);
         }
         if list.scrolled < rlower + 1 - rupper {
@@ -3274,6 +3297,70 @@ impl screen_write_ctx<'_> {
         list.mark_lines(rupper, rlower + 1);
     }
 
+    /// Can a deletion or insertion of lines wait for the flush? Only for the base screen that a
+    /// pane shows, with nothing drawn over it.
+    fn can_scroll_lines(&self) -> bool {
+        let Some(id) = self.pane else {
+            return false;
+        };
+        #[cfg(feature = "sixel")]
+        if self
+            .screen()
+            .images
+            .as_deref()
+            .is_some_and(|l| !l.is_empty())
+        {
+            return false;
+        }
+        self.screen().sel.is_none()
+            && !window_pane_has_prompt_id(id)
+            && window_pane_mode_first_id(id).is_none()
+    }
+
+    /// In a synchronized update, keep a deletion or insertion of `ny` lines at the cursor for the
+    /// flush, and collect a redraw of the lines that it exposes. False if the caller draws it now:
+    /// another scroll or collected cells are in the way.
+    fn collect_scroll_lines(&mut self, scroll: ScrollType, ny: u32, bg: u32) -> bool {
+        if !self.screen().mode.intersects(mode_flag::MODE_SYNC) || !self.can_scroll_lines() {
+            return false;
+        }
+        let (sx, _) = self.size();
+        let s = self.screen();
+        let (cy, rupper, rlower) = (s.cy, s.rupper, s.rlower);
+        let Some(list) = self.screen_mut().write_list.as_deref_mut() else {
+            return false;
+        };
+
+        // A second deletion or insertion draws the lines of the first again.
+        if list.scrolled != 0 {
+            if list.scroll != ScrollType::Up {
+                let (y, ny) = (list.scroll_y, list.rlower + 1 - list.scroll_y);
+                list.redraw(sx, 0, y, sx, ny);
+                list.scrolled = 0;
+            }
+            return false;
+        }
+        // All the lines from the cursor go, or collected items are on some of them.
+        if ny >= rlower + 1 - cy
+            || (list.start != list.end && list.start <= rlower && list.end > cy)
+        {
+            return false;
+        }
+
+        (list.scroll, list.scrolled, list.scroll_y) = (scroll, ny, cy);
+        (list.rupper, list.rlower, list.bg) = (rupper, rlower, bg);
+
+        // Draw the exposed lines, and mark all for a client that cannot scroll.
+        let y = if scroll == ScrollType::InsertLines {
+            cy
+        } else {
+            rlower + 1 - ny
+        };
+        list.redraw(sx, 0, y, sx, ny);
+        list.mark_lines(cy, rlower + 1);
+        true
+    }
+
     /// Throw away the collected cells and the collected scrolling: they are not written, or the
     /// pane was redrawn instead.
     fn collect_discard(&mut self) {
@@ -3287,11 +3374,24 @@ impl screen_write_ctx<'_> {
         let mut ttyctx = tty_ctx::default();
 
         self.initctx(&mut ttyctx, 1, 1);
-        if ttyctx
+        let list = self.screen().write_list.as_deref();
+        let Some((scroll, scroll_y, scrolled, rupper, rlower, bg)) =
+            list.map(|l| (l.scroll, l.scroll_y, l.scrolled, l.rupper, l.rlower, l.bg))
+        else {
+            return true;
+        };
+        let obscured = ttyctx
             .flags
-            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
-            && self.has_pane()
-        {
+            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED);
+        // A deletion or insertion that cannot scroll now is drawn line by line.
+        if scroll != ScrollType::Up && (obscured || !self.can_scroll_lines()) {
+            let (sx, _) = self.size();
+            if let Some(list) = self.screen_mut().write_list.as_deref_mut() {
+                list.redraw(sx, 0, scroll_y, sx, rlower + 1 - scroll_y);
+            }
+            return true;
+        }
+        if obscured && self.has_pane() {
             self.redraw_pane(&mut ttyctx);
             // The scrollbar is not redrawn with the borders any more (95afd7549c), so the pane
             // asks for it as when it scrolls without being obscured.
@@ -3304,12 +3404,6 @@ impl screen_write_ctx<'_> {
             return false;
         }
 
-        let list = self.screen().write_list.as_deref();
-        let Some((scrolled, rupper, rlower, bg)) =
-            list.map(|l| (l.scrolled, l.rupper, l.rlower, l.bg))
-        else {
-            return true;
-        };
         log_debug!(
             "screen_write_collect_flush_scrolled: scrolled {scrolled} (region {rupper}-{rlower})"
         );
@@ -3326,7 +3420,18 @@ impl screen_write_ctx<'_> {
         {
             ttyctx.target = TtyTarget::PanePending(id);
         }
-        self.tty_send(tty_cmd_scrollup, &mut ttyctx);
+        match scroll {
+            ScrollType::Up => self.tty_send(tty_cmd_scrollup, &mut ttyctx),
+            _ => {
+                (ttyctx.ocx, ttyctx.ocy) = (0, scroll_y);
+                let cmd = if scroll == ScrollType::DeleteLines {
+                    tty_cmd_deleteline
+                } else {
+                    tty_cmd_insertline
+                };
+                self.tty_send(cmd, &mut ttyctx);
+            }
+        }
 
         self.pane_scrollbar_redraw();
         true
