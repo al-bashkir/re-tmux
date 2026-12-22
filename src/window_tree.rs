@@ -1083,7 +1083,8 @@ fn window_tree_swap(
     true
 }
 
-const WINDOW_TREE_HELP_LINES: [&str; 13] = [
+const WINDOW_TREE_HELP_LINES: [&str; 14] = [
+    "#[fg=themelightgrey]          R #[#{E:tree-mode-border-style},acs]x#[default] Rename selected item or pane title",
     "#[fg=themelightgrey]      Enter #[#{E:tree-mode-border-style},acs]x#[default] Choose selected item",
     "#[fg=themelightgrey]       S-Up #[#{E:tree-mode-border-style},acs]x#[default] Swap current and previous window",
     "#[fg=themelightgrey]     S-Down #[#{E:tree-mode-border-style},acs]x#[default] Swap current and next window",
@@ -1343,6 +1344,100 @@ impl PromptHandler for CommandPrompt {
 
         prompt_result::PROMPT_CLOSE
     }
+}
+
+/// The prompt that asks for the new name of a session or window, or the new title of a pane.
+struct RenamePrompt {
+    mode: ModeId,
+    /// The command without its last argument, which is the text of the prompt.
+    command: String,
+    /// A title can be empty, a name cannot.
+    accept_empty: bool,
+}
+
+impl PromptHandler for RenamePrompt {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let Some(text) = text.filter(|text| self.accept_empty || !text.is_empty()) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if with_data(self.mode, |_| ()).is_none() {
+            return prompt_result::PROMPT_CLOSE;
+        }
+
+        let mut line = format!("{} ", self.command).into_bytes();
+        line.extend_from_slice(&args_escape_bytes(text));
+        // The text is one escaped argument, so the line always parses.
+        if let Ok(cmdlist) = cmd_parse_bytes(&line, None) {
+            let state = cmdq_state::new(None, None, cmdq_state_flags::empty());
+            cmdq_append_list(client, &cmdlist, &Rc::new(state));
+        }
+        window_tree_queue_done(client, self.mode);
+
+        prompt_result::PROMPT_CLOSE
+    }
+}
+
+/// Open the prompt that renames the item. It is not opened if the item names nothing now.
+fn window_tree_rename(mode: ModeId, client: Option<ClientId>, item: &TreeItem) {
+    let p = window_tree_pull_item(item);
+    let Some(wp) = p.wp else {
+        return;
+    };
+    let (prompt, input, command) = match item.type_ {
+        TreeType::None => return,
+        TreeType::Session => {
+            let Some((s, name)) = p.s.and_then(|s| Some((s, session_name(s)?))) else {
+                return;
+            };
+            (
+                "(session name) ",
+                name.into_bytes(),
+                format!("rename-session -nt ${} --", s.0),
+            )
+        }
+        TreeType::Window => {
+            let Some((w, name)) = p.wl.and_then(winlink_window).and_then(|w| {
+                let name = with_state(|st| st.windows.with_any(w, |w| w.name_bytes().to_vec()))?;
+                Some((w, name))
+            }) else {
+                return;
+            };
+            (
+                "(window name) ",
+                name,
+                format!("rename-window -nt @{} --", w.0),
+            )
+        }
+        TreeType::Pane => {
+            let Some(title) = with_state(|st| st.panes.with_any(wp, |p| p.base.title().to_vec()))
+            else {
+                return;
+            };
+            (
+                "(pane title) ",
+                title,
+                format!("select-pane -nt %{} -T", wp.0),
+            )
+        }
+    };
+    mode_tree_set_prompt_id(
+        mode,
+        client,
+        prompt.as_bytes(),
+        &input,
+        prompt_type::PROMPT_TYPE_COMMAND,
+        prompt_flags::PROMPT_NOFORMAT,
+        Rc::new(RenamePrompt {
+            mode,
+            command,
+            accept_empty: item.type_ == TreeType::Pane,
+        }),
+    );
 }
 
 /// Kill the object of an item.
@@ -1632,6 +1727,11 @@ fn window_tree_key(
                 });
                 if let Some(info) = info {
                     mode_tree_view_name_id(mode, if info { "info" } else { "preview" });
+                }
+            }
+            Some(b'R') => {
+                if let Some(current) = current.as_ref() {
+                    window_tree_rename(mode, client, current);
                 }
             }
             Some(b'x') => {

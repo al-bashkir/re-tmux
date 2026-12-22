@@ -183,6 +183,13 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             prompt_type,
         );
     } else {
+        // The text of -I is expanded for the current target (as a mouse binding has it).
+        let current = cmdq_get_current_id(item);
+        let target = if inputs.is_some() && !args.has(b't') && current.is_valid() {
+            current
+        } else {
+            target
+        };
         status_prompt_set(
             tc,
             Some(target),

@@ -35,6 +35,17 @@ wait_for()
 	done
 }
 
+# wait_gone TEXT: wait until the screen of the client does not have TEXT.
+wait_gone()
+{
+	i=0
+	while $OUTER capture-pane -p -t a | grep -qF -- "$1"; do
+		i=$((i + 1))
+		[ $i -lt 50 ] || return 1
+		sleep 0.1
+	done
+}
+
 # check NAME OTHER: open the menu in the session NAME, with a second session
 # OTHER. The names are set through an option, so that they are not expanded.
 check()
@@ -67,7 +78,18 @@ check()
 		{ echo "$2: not in the Switch To item" >&2; status=1; }
 	$OUTER send-keys -t a -l r
 	wait_for "(rename-session) $1" ||
-		{ echo "$1: not in the rename prompt" >&2; status=1; }
+		{ echo "$1: not in the rename prompt" >&2; status=1; return; }
+
+	# Enter keeps the name: it is not expanded again. A name with a ' is not
+	# checked: the '%%' of the command changes it, also in tmux.
+	case $1 in *\'*) return ;; esac
+	$OUTER send-keys -t a Enter
+	wait_gone '(rename-session)' ||
+		{ echo "$1: the rename prompt did not close" >&2; status=1; }
+	sleep 0.2
+	got=$($INNER display-message -p -t '$0' '#{session_name}')
+	[ "$got" = "$1" ] ||
+		{ echo "$1: Enter in the prompt made it '$got'" >&2; status=1; }
 }
 
 check plain other
