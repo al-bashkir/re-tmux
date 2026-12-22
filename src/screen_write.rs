@@ -1661,26 +1661,8 @@ impl screen_write_ctx<'_> {
         }
 
         let s = self.screen();
-        let (_, sy) = self.size();
         let (cy, rupper, rlower) = (s.cy, s.rupper, s.rlower);
         if cy < rupper || cy > rlower {
-            if ny > sy - cy {
-                ny = sy - cy;
-            }
-            if ny == 0 {
-                return;
-            }
-
-            self.initctx(&mut ttyctx, 1, 1);
-            ttyctx.bg = bg;
-
-            grid_view_insert_lines(self.screen_mut().grid_mut(), cy, ny, bg);
-
-            self.collect_flush(0, "screen_write_insertline");
-            ttyctx.data = tty_ctx_data::N(ny);
-
-            let (_, cy) = self.cursor();
-            self.write_lines(tty_cmd_insertline, &mut ttyctx, cy, sy - cy);
             return;
         }
 
@@ -1725,23 +1707,6 @@ impl screen_write_ctx<'_> {
         let s = self.screen();
         let (cy, rupper, rlower) = (s.cy, s.rupper, s.rlower);
         if cy < rupper || cy > rlower {
-            if ny > sy - cy {
-                ny = sy - cy;
-            }
-            if ny == 0 {
-                return;
-            }
-
-            self.initctx(&mut ttyctx, 1, 1);
-            ttyctx.bg = bg;
-
-            grid_view_delete_lines(self.screen_mut().grid_mut(), cy, ny, bg);
-
-            self.collect_flush(0, "screen_write_deleteline");
-            ttyctx.data = tty_ctx_data::N(ny);
-
-            let ry = rlower + 1 - rupper;
-            self.write_lines(tty_cmd_deleteline, &mut ttyctx, rupper, ry);
             return;
         }
 

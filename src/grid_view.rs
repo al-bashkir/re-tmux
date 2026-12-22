@@ -98,14 +98,6 @@ pub fn grid_view_scroll_region_down(gd: &mut grid, mut rupper: u32, mut rlower: 
     grid_move_lines(gd, rupper + 1, rupper, rlower - rupper, bg);
 }
 
-pub fn grid_view_insert_lines(gd: &mut grid, mut py: u32, ny: u32, bg: u32) {
-    py = grid_view_y(gd, py);
-
-    let sy = grid_view_y(gd, gd.sy);
-
-    grid_move_lines(gd, py + ny, py, sy - py - ny, bg);
-}
-
 /// Insert lines in region.
 pub fn grid_view_insert_lines_region(
     gd: &mut grid,
