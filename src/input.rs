@@ -1320,6 +1320,18 @@ fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]
         // is stopped where the parser leaves it.
         if !itr.handler_is_input_print && std::ptr::eq(current, &raw const INPUT_STATE_GROUND) {
             sctx.collect_end();
+
+            // A sequence that is all here, with numbers only, is parsed at once.
+            if ch == 0x1b
+                && let Some([b'[', rest @ ..]) = buf.get(off..)
+                && !rest.is_empty()
+            {
+                let n = input_csi_parse(ictx, sctx, rest);
+                if n != 0 {
+                    off += n + 1;
+                    continue;
+                }
+            }
         }
 
         // Execute the handler, if any. Don't switch state if it
@@ -1438,13 +1450,16 @@ fn input_number(field: &[u8]) -> Option<i32> {
     Some(n)
 }
 
-/// Split the parameter list (if any). An error stops the split: the parameters before it stay.
-fn input_split(ictx: &mut input_ctx) -> Result<(), ()> {
-    // The strings of the last split go.
+/// Forget the parameters of the last sequence (their strings go).
+fn input_clear_params(ictx: &mut input_ctx) {
     let old = ictx.param_list_len as usize;
     ictx.param_list[..old].fill_with(|| InputParam::Missing);
     ictx.param_list_len = 0;
+}
 
+/// Split the parameter list (if any). An error stops the split: the parameters before it stay.
+fn input_split(ictx: &mut input_ctx) -> Result<(), ()> {
+    input_clear_params(ictx);
     if ictx.param_len == 0 {
         return Ok(());
     }
@@ -1786,11 +1801,9 @@ fn input_esc_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
     0
 }
 
-/// Execute control sequence.
+/// Execute a control sequence that the state machine collected.
 fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let __func__ = "input_csi_dispatch";
-    // int i, n, m, ek;
-    let bg: u32 = ictx.cell.cell.bg as u32;
 
     if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
         return 0;
@@ -1807,11 +1820,66 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
     if input_split(&mut *ictx).is_err() {
         return 0;
     }
+    input_csi_execute(ictx, sctx);
+    0
+}
+
+/// Parse a whole control sequence whose parameters are all numbers or empty, from `buf` (the
+/// bytes after `ESC [`), without the state machine, and execute it. Returns the number of bytes
+/// used; 0 if it is not such a sequence or is not all there, so the state machine takes it.
+fn input_csi_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]) -> usize {
+    // With logging on, the state machine logs each step.
+    if log_get_level() != 0 {
+        return 0;
+    }
+    input_clear_params(ictx);
+
+    let mut nparams = 0;
+    let mut n: Option<i32> = None;
+    // The parameters fit in the buffer of the collector, as they must there.
+    for (i, &ch) in buf.iter().take(ictx.param_buf.len()).enumerate() {
+        match ch {
+            b'0'..=b'9' => {
+                let v = n.unwrap_or(0);
+                if v >= i32::MAX / 10 {
+                    return 0;
+                }
+                n = Some(v * 10 + i32::from(ch - b'0'));
+                continue;
+            }
+            b';' | b'@'..=b'~' => {}
+            _ => return 0,
+        }
+        if i != 0 || ch == b';' {
+            if nparams == INPUT_PARAMS - 1 {
+                return 0;
+            }
+            ictx.param_list[nparams] = n.map_or(InputParam::Missing, InputParam::Number);
+            nparams += 1;
+        }
+        if ch != b';' {
+            input_clear(ictx);
+            ictx.ch = i32::from(ch);
+            ictx.param_list_len = nparams as u32;
+            input_csi_execute(ictx, sctx);
+            input_ground(ictx);
+            return i + 1;
+        }
+        n = None;
+    }
+    0
+}
+
+/// Execute a control sequence: the final byte is in `ch`, the intermediates and the parameters are
+/// collected.
+fn input_csi_execute(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    let __func__ = "input_csi_execute";
+    let bg: u32 = ictx.cell.cell.bg as u32;
 
     let Ok(entry) = INPUT_CSI_TABLE.binary_search_by(|e| input_table_compare(ictx, e).reverse())
     else {
         log_debug!("{}: unknown '{}'", __func__, ictx.ch);
-        return 0;
+        return;
     };
 
     match input_csi_type::try_from(INPUT_CSI_TABLE[entry].type_) {
@@ -2191,7 +2259,6 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
     }
 
     ictx.flags &= !input_flags::INPUT_LAST;
-    0
 }
 
 /// Handle CSI RM.
@@ -4218,6 +4285,65 @@ mod tests {
     use progress_bar_state::*;
 
     use super::*;
+
+    /// Parse the chunks into a new screen of 20 by 4 cells. Gives the screen and the cursor.
+    fn parse_chunks(chunks: &[&[u8]]) -> (screen, u32, u32) {
+        // Not `screen_new`: it reads global options.
+        let mut s = screen {
+            grid: Some(grid_create(20, 4, 0)),
+            rlower: 3,
+            mode: mode_flag::MODE_CURSOR | mode_flag::MODE_WRAP,
+            ..Default::default()
+        };
+        screen_reset_tabs(&mut s);
+        let mut ictx = input_new(InputOwner::Pane(PaneId(u32::MAX - 1)));
+        let mut sctx = screen_write_start_screen(&mut s, WriteTarget::None);
+        for chunk in chunks {
+            input_parse(&mut ictx, &mut sctx, chunk);
+        }
+        sctx.stop();
+        let (cx, cy) = (s.cx, s.cy);
+        (s, cx, cy)
+    }
+
+    /// A control sequence that is all in the buffer does the same as one that the state machine
+    /// reads byte by byte, at the limits of both.
+    #[test]
+    fn a_control_sequence_parsed_at_once_does_what_the_state_machine_does() {
+        let params = |n: usize| format!("ab\x1b[{}31mX\x1b[2CY", "0;".repeat(n - 1));
+        let long = |digits: usize| format!("ab\x1b[{}3CY", "0".repeat(digits));
+        let mut cases: Vec<Vec<u8>> = [
+            "ab\x1b[3CY",
+            "ab\x1b[mX\x1b[;mY\x1b[1;31;mZ",
+            "\x1b[2;3Hk\x1b[;HJ\x1b[3;;Hq",
+            "a\x1b[214748364CY",
+            "a\x1b[214748365CY",
+            "a\x1b[2147483647bY",
+            "a\x1b[3:1CY\x1b[38:5:2mZ",
+            "a\x1b[?3CY\x1b[ 3CZ\x1b[3 CW",
+            "a\x1b[3\nCY\x1b[3\x18CZ\x1b[3\x1aCW\x1b[3\x1b[2CV",
+            "a\x1b[3\x7fCY\x1b[\u{e9}Z\x1b[",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        // The most parameters and the longest parameter text, and one more of each.
+        cases.extend(
+            [params(23), params(24), params(25), long(62), long(63)].map(String::into_bytes),
+        );
+
+        for case in &cases {
+            let bytes: Vec<&[u8]> = case.chunks(1).collect();
+            let (want, wx, wy) = parse_chunks(&bytes);
+            for at in 0..=case.len() {
+                let (got, x, y) = parse_chunks(&[&case[..at], &case[at..]]);
+                assert!(
+                    grid_compare(want.grid(), got.grid()) && (x, y) == (wx, wy),
+                    "{case:?} cut at {at}: ({x}, {y}), want ({wx}, {wy})"
+                );
+            }
+        }
+    }
 
     #[test]
     fn osc_133_command_line_has_a_length_limit() {
