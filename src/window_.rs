@@ -946,9 +946,68 @@ impl window_pane {
     }
 }
 
-/// Close the pty of a pane, if it has one: the record of the terminal is removed (with utempter),
-/// the event of the pty is freed first, and then the descriptor closes.
+/// Add a utmp record for the terminal of a pane with a process, if the option utmp is on and it has
+/// none. Without the feature utempter there are no records.
+pub fn window_pane_utmp_add(id: PaneId) {
+    #[cfg(feature = "utempter")]
+    {
+        use window_pane_flags as f;
+        if options_global_number("utmp") == 0 {
+            return;
+        }
+        let host =
+            CString::new(format!("tmux({}).%{}", std::process::id(), id.0)).unwrap_or_default();
+        let added = with_state(|st| {
+            st.panes.with_mut_any(id, |p| {
+                if p.flags
+                    .intersects(f::PANE_EMPTY | f::PANE_EXITED | f::PANE_UTMP)
+                {
+                    return false;
+                }
+                let Some(fd) = p.pty() else {
+                    return false;
+                };
+                crate::utempter::add_record(fd, &host);
+                p.flags |= f::PANE_UTMP;
+                true
+            })
+        });
+        if added == Some(true) {
+            let _ = crate::sys::kill(std::process::id() as i32, libc::SIGCHLD);
+        }
+    }
+    #[cfg(not(feature = "utempter"))]
+    let _ = id;
+}
+
+/// Remove the utmp record of the terminal of a pane, if it has one.
+pub fn window_pane_utmp_remove(id: PaneId) {
+    #[cfg(feature = "utempter")]
+    {
+        let removed = with_state(|st| {
+            st.panes.with_mut_any(id, |p| {
+                if !p.flags.intersects(window_pane_flags::PANE_UTMP) {
+                    return false;
+                }
+                if let Some(fd) = p.pty() {
+                    crate::utempter::remove_record(fd);
+                }
+                p.flags &= !window_pane_flags::PANE_UTMP;
+                true
+            })
+        });
+        if removed == Some(true) {
+            let _ = crate::sys::kill(std::process::id() as i32, libc::SIGCHLD);
+        }
+    }
+    #[cfg(not(feature = "utempter"))]
+    let _ = id;
+}
+
+/// Close the pty of a pane, if it has one: the utmp record is removed, the event of the pty is
+/// freed first, and then the descriptor closes.
 pub fn window_pane_close_pty(id: PaneId) {
+    window_pane_utmp_remove(id);
     // The pty and the event are taken out of the pane in one scope; the calls that free them run
     // after it.
     let taken = with_state(|st| {
@@ -959,11 +1018,6 @@ pub fn window_pane_close_pty(id: PaneId) {
     let Some((fd, event)) = taken else {
         return;
     };
-    #[cfg(feature = "utempter")]
-    {
-        crate::utempter::remove_record(std::os::fd::AsFd::as_fd(&fd));
-        let _ = crate::sys::kill(std::process::id() as i32, libc::SIGCHLD);
-    }
     drop(event);
     crate::sys::close(fd);
 }

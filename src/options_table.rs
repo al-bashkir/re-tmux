@@ -269,7 +269,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 270] = [
+pub static OPTIONS_TABLE: [options_table_entry; 270 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -748,6 +748,15 @@ pub static OPTIONS_TABLE: [options_table_entry; 270] = [
         text: Some(
             "User key assignments. Each sequence in the list is translated into a key: 'User0', 'User1' and so on.",
         ),
+        ..options_table_entry::const_default()
+    },
+    #[cfg(feature = "utempter")]
+    options_table_entry {
+        name: "utmp",
+        type_: options_table_type::OPTIONS_TABLE_FLAG,
+        scope: OPTIONS_TABLE_SERVER,
+        default_num: 1,
+        text: Some("Whether to maintain utmp records."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

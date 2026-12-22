@@ -1577,6 +1577,8 @@ bitflags::bitflags! {
         const PANE_CAPTUREALLKEYS = 0x100000;
         const PANE_FLOATOVERZOOM = 0x200000;
         const PANE_CLOSEONCANCEL = 0x400000;
+        /// The pane has a utmp record.
+        const PANE_UTMP = 0x800000;
     }
 }
 

@@ -2080,6 +2080,18 @@ pub fn options_changed(name: impl ByteName) {
         }
     }
 
+    #[cfg(feature = "utempter")]
+    if name == "utmp" {
+        let on = options_global_number("utmp") != 0;
+        for wp in all_pane_ids() {
+            if on {
+                window_pane_utmp_add(wp);
+            } else {
+                window_pane_utmp_remove(wp);
+            }
+        }
+    }
+
     if name == "status" || name == "status-interval" {
         status_timer_start_all();
     }

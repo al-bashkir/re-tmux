@@ -414,6 +414,7 @@ fn spawn_reset_control_clients(wp: PaneId) {
 /// its screen and its parser, and what the control clients had queued. The pane is live and has
 /// no process (or has one that `SPAWN_KILL` says to replace).
 fn spawn_reset_pane(wp: PaneId) {
+    window_pane_utmp_remove(wp);
     // The event goes first, then the descriptor.
     let old = with_state(|st| st.panes.with_mut_any(wp, |p| (p.event.take(), p.fd.take())));
     if let Some((event, fd)) = old {
@@ -903,27 +904,11 @@ fn spawn_process(
     }
 
     // complete:
-    #[cfg(feature = "utempter")]
-    {
-        let cp = CString::new(format!("tmux({}).%{}", std::process::id() as c_long, wp.0))
-            .unwrap_or_default();
-        let added = with_state(|st| {
-            st.panes.with_any(wp, |p| {
-                let pty = p
-                    .pty()
-                    .filter(|_| !p.flags.intersects(window_pane_flags::PANE_EMPTY));
-                pty.map(|fd| crate::utempter::add_record(fd, &cp)).is_some()
-            })
-        });
-        if added == Some(true) {
-            let _ = sys::kill(std::process::id() as i32, SIGCHLD);
-        }
-    }
-
     with_state(|st| {
         st.panes
             .with_mut_any(wp, |p| p.flags &= !window_pane_flags::PANE_EXITED)
     });
+    window_pane_utmp_add(wp);
 
     let _ = sys::sigprocmask_set(&oldset);
     window_pane_set_event_id(wp);
