@@ -384,6 +384,9 @@ pub fn tty_apply_features(feat: i32, term: &mut tty_term) -> AppliedFeatures {
             tty_term_apply(term, capability.as_bytes(), true, tf.flags);
         }
         term.flags |= tf.flags & !term_flags::TERM_NOREPLACE;
+        if std::ptr::eq(tf, &raw const TTY_FEATURE_RGB) {
+            term.flags |= term_flags::TERM_DIRECTRGB;
+        }
         if std::ptr::eq(tf, &raw const TTY_FEATURE_UTF8) {
             applied.utf8 = true;
         }

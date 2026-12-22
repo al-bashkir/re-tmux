@@ -436,6 +436,11 @@ pub fn tty_term_apply(term: &mut tty_term, capabilities: &[u8], quiet: bool, fla
             if flags.intersects(term_flags::TERM_NOREPLACE) && *code != TtyCode::None {
                 continue;
             }
+            match ent.name.to_bytes() {
+                b"cup" => term.flags &= !term_flags::TERM_DIRECTCUP,
+                b"setrgbf" | b"setrgbb" => term.flags &= !term_flags::TERM_DIRECTRGB,
+                _ => (),
+            }
 
             if remove {
                 *code = TtyCode::None;
@@ -483,6 +488,19 @@ pub fn tty_term_apply_overrides(term: &mut tty_term, overrides: &[Vec<u8>]) {
 
 /// Set the flags that depend on the capabilities, make the ACS table and check the capability Ms.
 fn tty_term_update(term: &mut tty_term) {
+    // If TERM has XT or clear starts with CSI then it is safe to assume the terminal is derived
+    // from the VT100. This controls whether device attributes requests are sent to get more
+    // information. This is a bit of a hack but there aren't that many alternatives. Worst case
+    // tmux will just fall back to using whatever terminfo(5) says without trying to correct
+    // anything that is missing.
+    if term.flag(tty_code_code::TTYC_XT) != 0
+        || term.string(tty_code_code::TTYC_CLEAR).starts_with(b"\x1b[")
+    {
+        term.flags |= term_flags::TERM_VT100LIKE;
+    } else {
+        term.flags &= !(term_flags::TERM_VT100LIKE | term_flags::TERM_DIRECTCUP);
+    }
+
     // Log the SIXEL flag.
     log_debug!(
         "SIXEL flag is {}",
@@ -493,7 +511,7 @@ fn tty_term_update(term: &mut tty_term) {
     if term.has(tty_code_code::TTYC_SETRGBF) && term.has(tty_code_code::TTYC_SETRGBB) {
         term.flags |= term_flags::TERM_RGBCOLOURS;
     } else {
-        term.flags &= !term_flags::TERM_RGBCOLOURS;
+        term.flags &= !(term_flags::TERM_RGBCOLOURS | term_flags::TERM_DIRECTRGB);
     }
     log_debug!(
         "RGBCOLOURS flag is {}",
@@ -637,6 +655,7 @@ pub fn tty_term_create(
     let mut term = Box::new(tty_term::blank());
     term.seq = next_term_seq();
     term.name = until_nul(name).to_vec();
+    term.flags = term_flags::TERM_DIRECTCUP;
 
     // Fill in codes.
     for cap in caps {
@@ -705,20 +724,8 @@ pub fn tty_term_create(
         return Err(NO_CUP.to_vec());
     }
 
-    // If TERM has XT or clear starts with CSI then it is safe to assume
-    // the terminal is derived from the VT100. This controls whether device
-    // attributes requests are sent to get more information.
-    //
-    // This is a bit of a hack but there aren't that many alternatives.
-    // Worst case tmux will just fall back to using whatever terminfo(5)
-    // says without trying to correct anything that is missing.
-    //
-    // Also add few features that VT100-like terminals should either
-    // support or safely ignore.
-    if term.flag(tty_code_code::TTYC_XT) != 0
-        || term.string(tty_code_code::TTYC_CLEAR).starts_with(b"\x1b[")
-    {
-        term.flags |= term_flags::TERM_VT100LIKE;
+    // Add few features that VT100-like terminals should either support or safely ignore.
+    if term.flags.intersects(term_flags::TERM_VT100LIKE) {
         client.parse_features(b"bpaste,focus,title", b",");
     }
 
@@ -901,10 +908,30 @@ impl tty_term {
     }
 
     pub fn string_ii(&self, code: tty_code_code, a: i32, b: i32) -> Vec<u8> {
+        if matches!(code, tty_code_code::TTYC_CUP)
+            && self.flags.intersects(term_flags::TERM_DIRECTCUP)
+            && a >= 0
+            && b >= 0
+        {
+            return format!("\x1b[{};{}H", i64::from(a) + 1, i64::from(b) + 1).into_bytes();
+        }
         self.expand(code, &[Parameter::from(a), Parameter::from(b)])
     }
 
     pub fn string_iii(&self, code: tty_code_code, a: i32, b: i32, c: i32) -> Vec<u8> {
+        let ground = match code {
+            tty_code_code::TTYC_SETRGBF => Some(38),
+            tty_code_code::TTYC_SETRGBB => Some(48),
+            _ => None,
+        };
+        if let Some(ground) = ground
+            && self.flags.intersects(term_flags::TERM_DIRECTRGB)
+            && a >= 0
+            && b >= 0
+            && c >= 0
+        {
+            return format!("\x1b[{ground};2;{a};{b};{c}m").into_bytes();
+        }
         self.expand(
             code,
             &[Parameter::from(a), Parameter::from(b), Parameter::from(c)],

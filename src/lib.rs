@@ -2170,6 +2170,10 @@ bitflags::bitflags! {
         const TERM_SIXEL = 0x40;
         const TERM_INVALIDMS = 0x80;
         const TERM_NOREPLACE = 0x100;
+        /// `cup` is the standard string of a VT100: it is written with no `tparm`.
+        const TERM_DIRECTCUP = 0x400;
+        /// `setrgbf` and `setrgbb` are the strings of the RGB feature.
+        const TERM_DIRECTRGB = 0x800;
         const TERM_PROGRAMSTATUS = 0x1000;
     }
 }
