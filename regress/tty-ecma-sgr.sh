@@ -37,12 +37,14 @@ cat >"$DIR/app" <<'EOF'
 while [ ! -e "$1" ]; do sleep 0.05; done
 printf '\033[1;4;32mA\033[22;24mB\033[0m\r\n'
 printf '\033[1;31mC\033[0mD\r\n'
+# The underscore colour goes away with the underscore.
+printf '\033[4;58;5;3mU\033[24;59mV\r\n'
 exec sleep 100
 EOF
 
 $INNER new-session -d -s inner -x20 -y4 "sh $DIR/app $DIR/go" || exit 1
 $INNER set-option -g status off || exit 1
-$INNER set-option -s terminal-features 'xterm*:ecmasgr' || exit 1
+$INNER set-option -s terminal-features 'xterm*:ecmasgr:usstyle' || exit 1
 
 $OUTER new-session -d -s outer -x20 -y4 \
 	"env TERM=xterm-256color $INNER attach-session -t inner" || exit 1
@@ -60,5 +62,9 @@ case $out in
 esac
 case $out in
 *'033[39m'*) fail "SGR 39 before D" ;;
+esac
+case $out in
+*'U'*'033[59m'*'V'*) ;;
+*) fail "the underscore colour stays" ;;
 esac
 exit 0

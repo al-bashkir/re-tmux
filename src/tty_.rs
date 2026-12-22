@@ -3669,7 +3669,7 @@ pub fn tty_colours_us(tty: &mut tty, gc: &grid_cell) {
                 tty_code_code::TTYC_SETULC1,
                 c as i32 & !COLOUR_FLAG_256,
             );
-            return;
+            break 'save;
         }
 
         // Setulc and setal follows the ncurses(3) one argument "direct colour"
