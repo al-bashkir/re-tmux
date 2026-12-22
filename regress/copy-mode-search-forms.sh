@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: a search that finds nothing is present, count 0.
+
 # copy-mode search commands that no other script runs: search-again and
 # search-reverse (also after a backward search), search-forward-text and
 # search-backward-text (the text is not a regular expression),
@@ -105,13 +107,13 @@ X s search-forward 'a.b'
 want "search-forward with a dot" "$(pos s)" "5,3 1:2:a.b"
 start s
 X s search-forward-text 'T[w]o'
-want "search-forward-text with a bracket" "$(pos s)" "0,0 0:0:"
+want "search-forward-text with a bracket" "$(pos s)" "0,0 1:0:"
 start s
 X s search-forward 'T[w]o'
 want "search-forward with a bracket" "$(pos s)" "0,1 1:1:Two"
 start s
 X s search-forward-text nomatch
-want "search-forward-text with no match" "$(pos s)" "0,0 0:0:"
+want "search-forward-text with no match" "$(pos s)" "0,0 1:0:"
 start s
 X s history-bottom
 X s search-backward-text two
@@ -144,7 +146,7 @@ want "search-backward-incremental + 3" "$(pos s)" "8,2 1:5:two"
 X s search-backward-incremental '='
 want "search-backward-incremental with no text" "$(pos s)" "0,9 0::"
 X s search-backward-incremental '=nomatch'
-want "search-backward-incremental with no match" "$(pos s)" "0,9 0::"
+want "search-backward-incremental with no match" "$(pos s)" "0,9 1:0:"
 X s search-backward-incremental '=thr'
 want "search-backward-incremental thr" "$(pos s)" "0,2 1:2:thr"
 X s search-again

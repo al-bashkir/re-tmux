@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: a search that finds nothing is still present.
+
 # A search string of copy mode that holds the four bytes \364\220\200\200 (a
 # sequence that tmux 3.8 takes as one character, although it is above U+10FFFF)
 # finds the same bytes in the pane, with each of the four search commands and
@@ -71,7 +73,7 @@ for cmd in search-forward-text search-backward-text search-forward search-backwa
 	check "$cmd all" 0:0:1 $cmd 'a\364\220\200\200b'
 	check "$cmd 200" 0:0:0 $cmd '\200'
 	check "$cmd 351" 0:0:0 $cmd '\351'
-	check "$cmd c 200 d" 0:0:0 $cmd 'c\200d'
+	check "$cmd c 200 d" 0:0:1 $cmd 'c\200d'
 done
 
 # A regular expression has the character in the cells of the string too.

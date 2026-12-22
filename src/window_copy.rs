@@ -448,6 +448,11 @@ pub struct window_copy_mode_data {
     /// One byte for each cell of the backing grid: 0, or the number of the match that has the cell.
     searchmark: Option<Vec<u8>>,
     searchcount: i32,
+    /// The number of the match that the last search went to (from 1), or -1.
+    searchindex: i32,
+    /// The position (line * width + column) of each match of the whole grid, in order. None
+    /// makes the next search read the whole grid again.
+    searchpos: Option<Vec<u32>>,
     searchmore: i32,
     searchall: i32,
     searchx: i32,
@@ -518,7 +523,9 @@ impl window_copy_mode_data {
             searchregex: 0,
             searchstr: None,
             searchmark: None,
-            searchcount: 0,
+            searchcount: -1,
+            searchindex: -1,
+            searchpos: None,
             searchmore: 0,
             searchall: 1,
             searchx: -1,
@@ -587,8 +594,12 @@ impl window_copy_mode_data {
         format_add!(ft, "search_present", "{}", self.searchmark.is_some() as i32,);
         format_add!(ft, "search_timed_out", "{}", self.timeout);
         if self.searchcount != -1 {
+            format_add!(ft, "search_count_present", "1");
             format_add!(ft, "search_count", "{}", self.searchcount,);
             format_add!(ft, "search_count_partial", "{}", self.searchmore,);
+            if self.searchindex != -1 {
+                format_add!(ft, "search_count_current", "{}", self.searchindex,);
+            }
         }
     }
 
@@ -2121,14 +2132,19 @@ fn window_copy_mode_formats(id: ModeId, tree: &mut format_tree) {
 }
 
 pub fn window_copy_size_changed(id: ModeId) {
-    let Some((search, sy)) =
-        window_copy_with_data(id, |data| (data.searchmark.is_some(), data.screen.size_y()))
-    else {
+    let Some((search, sy, searchindex)) = window_copy_with_data(id, |data| {
+        (
+            data.searchmark.is_some(),
+            data.screen.size_y(),
+            data.searchindex,
+        )
+    }) else {
         return;
     };
 
     window_copy_clear_selection(id);
     window_copy_clear_marks(id);
+    window_copy_with_data(id, |data| data.searchindex = searchindex);
 
     if let Some(mut ctx) = window_copy_start_ctx(id, ModeCtx::Screen) {
         window_copy_write_lines(id, &mut ctx, 0, sy);
@@ -3633,7 +3649,6 @@ fn window_copy_cmd_search_incremental(
         window_copy_search_down(id, 0)
     };
     if !found {
-        window_copy_clear_marks(id);
         return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
     }
     action
@@ -5395,9 +5410,19 @@ impl window_copy_mode_data {
     /// Forget the marks and the count of the search.
     fn clear_marks(&mut self) {
         self.searchcount = -1;
+        self.searchindex = -1;
         self.searchmore = 0;
+        self.searchpos = None;
 
         self.searchmark = None;
+    }
+
+    /// Set the number of the match that starts at (px, py) of a grid of width `sx`.
+    fn set_search_index(&mut self, sx: u32, px: u32, py: u32) {
+        let position = py.checked_mul(sx).and_then(|at| at.checked_add(px));
+        self.searchindex = position
+            .and_then(|at| self.searchpos.as_deref()?.binary_search(&at).ok())
+            .map_or(-1, |i| i as i32 + 1);
     }
 
     /// Mark the matches of the search (`what`) on the screen (`visible_only`) or in the whole
@@ -5428,12 +5453,16 @@ impl window_copy_mode_data {
 
         let (mut start, mut end);
         let mut stop = 0;
+        let mut oldindex = -1;
         if visible_only {
             (start, end) = self.visible_lines(gd);
         } else {
             start = 0;
             end = gd.hsize + gd.sy;
             stop = now() + WINDOW_COPY_SEARCH_ALL_TIMEOUT;
+            oldindex = self.searchindex;
+            self.searchindex = -1;
+            self.searchpos = Some(Vec::new());
         }
 
         loop {
@@ -5465,6 +5494,12 @@ impl window_copy_mode_data {
                         width = what.sgd.sx;
                     }
                     nfound += 1;
+                    if !visible_only && let Some(positions) = &mut self.searchpos {
+                        match py.checked_mul(gd.sx).and_then(|at| at.checked_add(px)) {
+                            Some(at) => positions.push(at),
+                            None => self.searchpos = None,
+                        }
+                    }
 
                     px += self.mark_match(gd, px, py, width, what.regex);
                 }
@@ -5493,6 +5528,11 @@ impl window_copy_mode_data {
 
             if !visible_only {
                 if stopped {
+                    self.searchindex = -1;
+                    // Keep it Some, so that the next search does not read the whole grid.
+                    if let Some(positions) = &mut self.searchpos {
+                        *positions = Vec::new();
+                    }
                     self.searchcount = match nfound {
                         1001.. => 1000,
                         101.. => 100,
@@ -5503,6 +5543,9 @@ impl window_copy_mode_data {
                 } else {
                     self.searchcount = nfound as i32;
                     self.searchmore = 0;
+                    if self.searchindex == -1 && oldindex > 0 && oldindex <= self.searchcount {
+                        self.searchindex = oldindex;
+                    }
                 }
             }
 
@@ -5726,26 +5769,30 @@ impl window_copy_mode_data {
         let mut fy = gd.hsize - self.oy + self.cy;
 
         if down {
+            self.set_search_index(gd.sx, fx, fy);
             // When in Emacs mode, position the cursor just after the mark.
             if emacs {
                 self.move_after_search_mark(gd, &mut fx, &mut fy, wrapflag);
                 self.cx = fx;
                 self.cy = fy + self.oy - gd.hsize;
             }
-        } else if let Some(start) = self.search_mark_at(gd, fx, fy) {
+        } else {
             // When searching backward, position the cursor at the beginning of the mark.
-            while let Some(at) = self.search_mark_at(gd, fx, fy)
-                && self.searchmark.is_some()
-                && self.mark_at(at as usize) == self.mark_at(start as usize)
-            {
-                self.cx = fx;
-                self.cy = fy + self.oy - gd.hsize;
-                if at == 0 {
-                    break;
-                }
+            if let Some(start) = self.search_mark_at(gd, fx, fy) {
+                while let Some(at) = self.search_mark_at(gd, fx, fy)
+                    && self.searchmark.is_some()
+                    && self.mark_at(at as usize) == self.mark_at(start as usize)
+                {
+                    self.cx = fx;
+                    self.cy = fy + self.oy - gd.hsize;
+                    if at == 0 {
+                        break;
+                    }
 
-                window_copy_move_left(gd, &mut fx, &mut fy, false);
+                    window_copy_move_left(gd, &mut fx, &mut fy, false);
+                }
             }
+            self.set_search_index(gd.sx, self.cx, gd.hsize - self.oy + self.cy);
         }
     }
 }
@@ -5787,7 +5834,11 @@ pub fn window_copy_search(id: ModeId, direction: i32, mut regex: i32) -> bool {
     })
     .unwrap_or_default();
     let Some(visible_only) = window_copy_with(id, |data, _| {
-        let visible_only = if data.searchall != 0 || pane_text.is_none() || pane_regex != regex {
+        let visible_only = if data.searchall != 0
+            || pane_text.is_none()
+            || data.searchpos.is_none()
+            || pane_regex != regex
+        {
             data.searchall = 0;
             false
         } else {
@@ -5845,6 +5896,8 @@ pub fn window_copy_search(id: ModeId, direction: i32, mut regex: i32) -> bool {
         window_copy_with(id, |data, gd| {
             data.search_place_cursor(gd, down, emacs, wrapflag);
         });
+    } else if !visible_only {
+        window_copy_search_marks_for(id, what, false);
     }
     window_copy_redraw_screen(id);
 

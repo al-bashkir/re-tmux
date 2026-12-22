@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: tmux 3.8 shows "(N results)" for a search.
+
 # copy-mode-position-format sets the text of the position indicator in copy
 # mode. The default is right aligned [scroll_position/history_size]; an empty
 # format hides it.
@@ -29,7 +31,7 @@ again
 
 $TMUX send-keys -X search-forward o
 sleep 1
-[ "$(row)" = 'hello world            [0/0] (2 results)' ] || fail "search: '$(row)'"
+[ "$(row)" = 'hello world       [0/0] (1 of 2 matches)' ] || fail "search: '$(row)'"
 
 $TMUX set -wg copy-mode-position-format '#[align=right]at #{scroll_position}' || exit 1
 again
