@@ -105,21 +105,14 @@ fn cmd_split_window_set_options(
 
 /// The error path of `cmd_split_window_exec`: tear down the pane if it was spawned (`new_wp` is
 /// none if `spawn_pane_spec` failed, as it has torn the pane down itself), give the zoom back.
-fn cmd_split_window_fail(
-    w: WindowId,
-    new_wp: Option<PaneId>,
-    restore_zoom: bool,
-    flags: spawn_flags,
-) -> cmd_retval {
+fn cmd_split_window_fail(w: WindowId, new_wp: Option<PaneId>) -> cmd_retval {
     if let Some(new_wp) = new_wp {
         server_client_remove_pane_id(new_wp);
         // A floating cell is in the root layout too.
         layout_close_pane(new_wp);
         window_remove_pane_id(w, new_wp);
     }
-    if restore_zoom || !flags.intersects(spawn_flags::SPAWN_FLOATING) {
-        window_pop_zoom_id(w);
-    }
+    window_pop_zoom_id(w);
     cmd_retval::CMD_RETURN_ERROR
 }
 
@@ -268,7 +261,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         Err(cause) => {
             cmdq_error_id!(item, "create pane failed: {}", cause);
             // spawn_pane_spec has already torn the half-built pane down.
-            return cmd_split_window_fail(w, None, restore_zoom, flags);
+            return cmd_split_window_fail(w, None);
         }
     };
     if args.has(b'K') && args.has(b'O') {
@@ -281,7 +274,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         window_pane_set_flags_id(new_wp, window_pane_flags::PANE_CLOSEONCANCEL);
     }
     if !cmd_split_window_set_options(item, args, new_wp, lines) {
-        return cmd_split_window_fail(w, Some(new_wp), restore_zoom, flags);
+        return cmd_split_window_fail(w, Some(new_wp));
     }
     if let Some(template) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
         let title = format_single_from_target_bytes(item, template);
@@ -292,7 +285,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         match window_pane_start_input_id(new_wp, item) {
             Err(cause) => {
                 cmdq_error_id!(item, "{}", cause);
-                return cmd_split_window_fail(w, Some(new_wp), restore_zoom, flags);
+                return cmd_split_window_fail(w, Some(new_wp));
             }
             Ok(false) => input = false,
             Ok(true) => (),
@@ -305,10 +298,8 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         );
     }
 
-    if restore_zoom || (!flags.intersects(spawn_flags::SPAWN_FLOATING) && !args.has(b'O')) {
-        window_pop_zoom_id(w);
-        server_redraw_window_id(w);
-    }
+    window_pop_zoom_id(w);
+    server_redraw_window_id(w);
     server_redraw_session_id(s);
 
     if let Some(tc) = mouse_client {
