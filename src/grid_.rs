@@ -385,7 +385,7 @@ fn grid_check_y(gd: &grid, from: &str, py: c_uint) -> bool {
 
 /// Check if two styles are (visibly) the same.
 pub fn grid_cells_look_equal(gc1: &grid_cell, gc2: &grid_cell) -> bool {
-    if gc1.fg != gc2.fg || gc1.bg != gc2.bg {
+    if gc1.fg != gc2.fg || gc1.bg != gc2.bg || gc1.us != gc2.us {
         return false;
     }
     if gc1.attr != gc2.attr {
