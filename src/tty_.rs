@@ -145,12 +145,13 @@ pub fn tty_resize(c: &mut client) {
         }
 
         if (xpixel == 0 || ypixel == 0)
-            && tty.out.is_some()
+            && tty.flags.intersects(tty_flags::TTY_STARTED)
             && !tty.flags.intersects(tty_flags::TTY_WINSIZEQUERY)
             && tty.term().flags.intersects(term_flags::TERM_VT100LIKE)
         {
             tty_puts_(tty, b"\x1b[18t\x1b[14t");
             tty.flags |= tty_flags::TTY_WINSIZEQUERY;
+            tty_start_start_timer(tty);
         }
     } else {
         sx = 80;
@@ -532,7 +533,8 @@ fn tty_start_timer_fired(c: &mut client) {
     }
     c.tty.flags |= TTY_ALL_REQUEST_FLAGS;
 
-    c.tty.flags &= !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG);
+    c.tty.flags &=
+        !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG | tty_flags::TTY_WINSIZEQUERY);
 }
 
 fn tty_start_start_timer(tty: &tty) {
@@ -715,6 +717,7 @@ pub fn tty_stop_tty(c: &mut client) {
 
     tty.start_timer.del();
     tty.clipboard_timer.del();
+    tty.flags &= !tty_flags::TTY_WINSIZEQUERY;
 
     tty.timer.del();
     tty.flags &= !tty_flags::TTY_BLOCK;
