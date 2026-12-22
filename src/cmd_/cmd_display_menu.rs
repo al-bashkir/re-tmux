@@ -14,9 +14,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::options_::{
-    OptionsOwner, options_find_choice, options_get_number___, options_read, options_search,
-};
+use crate::options_::{OptionsOwner, options_find_choice, options_read, options_search};
 use crate::*;
 
 pub static CMD_DISPLAY_MENU_ENTRY: cmd_entry = cmd_entry {
@@ -88,16 +86,18 @@ struct PlaceView {
     /// The offset and the size of the window on the screen (`tty_window_offset`).
     ox: u32,
     oy: u32,
+    osx: u32,
     osy: u32,
-    /// The columns of the sidebar: the window area starts after them (`sidebar_width`).
+    /// The columns of the sidebar: they are left of the window area (`sidebar_width`).
     sidebar: u32,
     /// The line of the screen where the status lines start (`status_at_line`): -1 if there is none.
     status_at: i32,
     /// The number of status lines.
     lines: u32,
-    /// The option `status-position` of the session of the client, or none if the client has no
-    /// session. tmux 3.8 reads a null pointer then: see `position_of`.
-    position: Option<i64>,
+    /// The first column, the width and the rows of the side status line (column -1: off).
+    side: (i32, u32, u32),
+    /// The row of the first range of the window of the target in the side status line.
+    side_window_row: Option<u32>,
     /// The line and the start of the first range of the window of the target in the status
     /// lines.
     window_range: Option<(u32, u32)>,
@@ -111,16 +111,6 @@ struct PlaceView {
     wp_yoff: i32,
     wp_sx: u32,
     wp_sy: u32,
-}
-
-impl PlaceView {
-    /// The option `status-position`. A client with no session has none: tmux 3.8 reads a null
-    /// pointer there and the server stops, and so does this (kept on purpose).
-    fn position_of(&self) -> i64 {
-        self.position.expect(
-            "display-menu or display-popup on a client with no session (tmux 3.8 reads a null pointer here)",
-        )
-    }
 }
 
 /// Read the view for a client and a target. It is none if the client or the target is gone.
@@ -143,7 +133,7 @@ fn place_view(
 
     // The scope of the client table reads plain values only (the session tables are read through
     // the forms for a client in a scope). The options are read after it.
-    let (client_view, session) = with_state(|st| {
+    with_state(|st| {
         st.clients.with_any(tc, |c| {
             let lines = status_line_size_in(st, c);
             let mut window_range = None;
@@ -165,15 +155,26 @@ fn place_view(
                     break;
                 }
             }
-            let view = PlaceView {
+            let side_window_row = c.side_status.rows.iter().position(|row| {
+                row.as_deref().unwrap_or_default().iter().any(|sr| {
+                    sr.type_ == style_range_type::STYLE_RANGE_WINDOW && sr.argument == wl_idx as u32
+                })
+            });
+            PlaceView {
                 // The offset and the size of the window on the screen.
                 ox: c.tty.oox,
                 oy: c.tty.ooy,
+                osx: c.tty.osx,
                 osy: c.tty.osy,
                 sidebar: sidebar_width(c),
                 status_at: status_at_line_in(st, c),
                 lines,
-                position: None,
+                side: (
+                    status_side_at_column(c),
+                    status_side_size(c),
+                    status_side_rows(c),
+                ),
+                side_window_row: side_window_row.map(|row| row as u32),
                 window_range,
                 win_sx: win.0,
                 win_sy: win.1,
@@ -183,20 +184,8 @@ fn place_view(
                 wp_yoff,
                 wp_sx,
                 wp_sy,
-            };
-            (view, client_session_id(c))
+            }
         })
-    })?;
-    let position = session.and_then(|s| {
-        options_read(&[OptionsOwner::Session(s)], |oo| {
-            oo.first()
-                .map(|oo| options_get_number___::<i64>(oo, "status-position"))
-        })
-        .flatten()
-    });
-    Some(PlaceView {
-        position,
-        ..client_view
     })
 }
 
@@ -257,6 +246,31 @@ fn place_y_template(args: &args) -> &[u8] {
     }
 }
 
+/// The row of the side status line that a menu for the window of the target is placed beside:
+/// the row of the click if it was on the window there, else (when the status lines do not show
+/// the window) its first row. None if there is no such row.
+fn side_window_row(
+    tc: ClientId,
+    view: &PlaceView,
+    m: &mouse_event,
+    wl: Option<WinlinkId>,
+) -> Option<u32> {
+    let (side, width, rows) = view.side;
+    let side = u32::try_from(side).ok()?;
+    let top = if view.status_at == 0 { view.lines } else { 0 };
+    let clicked = m.valid && m.x >= side && m.x < side + width && m.y >= top && m.y - top < rows;
+    if clicked {
+        let idx = with_state(|st| st.winlinks.with_any(wl?, |wl| wl.idx))?;
+        let y = m.y - top;
+        let sr = status_side_get_range(tc, m.x - side, y)?;
+        (sr.type_ == style_range_type::STYLE_RANGE_WINDOW && sr.argument == idx as u32).then_some(y)
+    } else if view.status_at != -1 && view.lines != 0 && view.window_range.is_some() {
+        None
+    } else {
+        view.side_window_row
+    }
+}
+
 /// The place of a menu or a popup of the size `w` by `h` in its window, from -x and -y, or none if the
 /// target is gone. The sums are done as in C: `long` is i64, and `u_int` wraps.
 fn cmd_display_menu_get_menu_pos(
@@ -287,8 +301,18 @@ fn cmd_display_menu_get_menu_pos(
 
     let mut ft = FormatTree::from_target(item);
     if m.valid {
-        // The menu is in the window: its columns start after the sidebar.
-        mouse_x = i64::from(m.x.saturating_sub(m.sidebar).wrapping_add(ox));
+        // The menu is in the window: its columns start after a side status line at the left
+        // edge and after the sidebar. A side status line at the right edge counts as the last
+        // column that shows.
+        mouse_x = match u32::try_from(m.sideat) {
+            Ok(at) if at > 0 && m.x >= at => i64::from(ox.wrapping_add(view.osx).wrapping_sub(1)),
+            Ok(0) => i64::from(
+                m.x.saturating_sub(m.sidewidth)
+                    .saturating_sub(m.sidebar)
+                    .wrapping_add(ox),
+            ),
+            _ => i64::from(m.x.saturating_sub(m.sidebar).wrapping_add(ox)),
+        };
         if m.statusat == 0 {
             if m.y >= m.statuslines {
                 mouse_y = i64::from(m.y.wrapping_sub(m.statuslines).wrapping_add(oy));
@@ -309,24 +333,29 @@ fn cmd_display_menu_get_menu_pos(
     ft.add("popup_last_y", view.menu_last_py.wrapping_add(h));
 
     // If there are any status lines, add this window position and the status line position.
-    let position = view.position_of();
     if view.status_at != -1 && view.lines != 0 {
+        let y = if view.status_at == 0 { h } else { view.win_sy };
         if let Some((_, start)) = view.window_range {
             ft.add(
                 "popup_window_status_line_x",
                 start.saturating_sub(view.sidebar).wrapping_add(ox),
             );
-            if position == 0 {
-                ft.add("popup_window_status_line_y", h);
-            } else {
-                ft.add("popup_window_status_line_y", view.win_sy);
-            }
+            ft.add("popup_window_status_line_y", y);
         }
-        if position == 0 {
-            ft.add("popup_status_line_y", h);
-        } else {
-            ft.add("popup_status_line_y", view.win_sy);
+        ft.add("popup_status_line_y", y);
+    }
+    if let Some(row) = side_window_row(tc, &view, &m, target.wl) {
+        let (side, ..) = view.side;
+        // Beside the side status line: at its edge of the window.
+        let mut x = ox;
+        if side != 0 && view.osx > w {
+            x += view.osx - w;
         }
+        ft.add("popup_window_status_line_x", x);
+        ft.add(
+            "popup_window_status_line_y",
+            oy.wrapping_add(row).wrapping_add(h),
+        );
     }
 
     ft.add("popup_width", w);

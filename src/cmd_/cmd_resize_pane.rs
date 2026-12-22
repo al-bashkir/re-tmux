@@ -235,8 +235,19 @@ fn cmd_resize_pane_mouse_update(item: CmdqItemId, w: WindowId) -> cmd_retval {
     cmd_retval::CMD_RETURN_NORMAL
 }
 
+/// The column `x` (with the offset of the window already added) less a side status line: after one
+/// at the left edge, and before one at the right edge.
+fn mouse_past_side(m: &mouse_event, x: i64) -> i64 {
+    let (at, width) = (i64::from(m.sideat), i64::from(m.sidewidth));
+    match at {
+        0 if x >= width => x - width,
+        1.. if x >= at => at - 1,
+        _ => x,
+    }
+}
+
 /// Move the position of the mouse in the client to a position in the window: `m.x + m.ox` and so
-/// on, less the status lines and the sidebar. The sums are made in 64 bits, a client can send any
+/// on, less the status lines, the side status line and the sidebar. The sums are made in 64 bits, a client can send any
 /// position.
 pub fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, i64) {
     let mut y = y as i64 + m.oy as i64;
@@ -247,7 +258,7 @@ pub fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, 
     } else if m.statusat > 0 && y >= m.statusat as i64 {
         y = m.statusat as i64 - 1;
     }
-    (x, y)
+    (mouse_past_side(m, x), y)
 }
 
 /// Resize or move a floating pane (the pane the drag started in) with the mouse. A corner or border
@@ -416,6 +427,7 @@ pub fn cmd_resize_pane_mouse_tiled(c: ClientId, m: &mouse_event) {
 
     let mut y: u32 = m.y.wrapping_add(m.oy);
     let x: u32 = m.x.saturating_sub(m.sidebar).wrapping_add(m.ox);
+    let x = mouse_past_side(m, i64::from(x)) as u32;
     if m.statusat == 0 && y >= m.statuslines {
         y = y.wrapping_sub(m.statuslines);
     } else if m.statusat > 0 && y >= m.statusat as u32 {
@@ -423,6 +435,7 @@ pub fn cmd_resize_pane_mouse_tiled(c: ClientId, m: &mouse_event) {
     }
     let mut ly: u32 = m.ly.wrapping_add(m.oy);
     let lx: u32 = m.lx.saturating_sub(m.sidebar).wrapping_add(m.ox);
+    let lx = mouse_past_side(m, i64::from(lx)) as u32;
     if m.statusat == 0 && ly >= m.statuslines {
         ly = ly.wrapping_sub(m.statuslines);
     } else if m.statusat > 0 && ly >= m.statusat as u32 {
