@@ -211,6 +211,8 @@ fn spawn_window_graph(g: &mut Spawn<'_>) -> Result<WinlinkId, String> {
             ));
         }
 
+        // The saved layout of a zoom must not stay: its panes go.
+        window_unzoom_id(w, true);
         let Some(wp0) = window_respawn_first_pane_id(w) else {
             return Err(String::new());
         };

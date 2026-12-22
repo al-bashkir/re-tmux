@@ -1925,21 +1925,7 @@ pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<P
     if window_links(w).is_none() {
         return;
     }
-    if marked_pane() == Some(wp) {
-        server_clear_marked();
-    }
-    with_state(|st| {
-        st.windows.with_mut_any(w, |w| {
-            if w.modal_last == Some(wp) {
-                w.modal_last = None;
-            }
-            if w.was_zoomed == Some(wp) {
-                w.was_zoomed = None;
-            }
-        })
-    });
-
-    window_pane_stack_remove_id(w, wp);
+    window_forget_pane_id(w, wp);
     let Some((active, modal)) = window_links(w) else {
         return;
     };
@@ -1979,6 +1965,25 @@ pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<P
         window_link_modal_id(w, None);
         with_state(|st| st.windows.with_mut_any(w, |w| w.modal_last = None));
     }
+}
+
+/// Forget the links of a window to a pane that goes: the mark, the modal and the zoom history and
+/// the stack of last panes.
+fn window_forget_pane_id(w: WindowId, wp: PaneId) {
+    if marked_pane() == Some(wp) {
+        server_clear_marked();
+    }
+    with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            if w.modal_last == Some(wp) {
+                w.modal_last = None;
+            }
+            if w.was_zoomed == Some(wp) {
+                w.was_zoomed = None;
+            }
+        })
+    });
+    window_pane_stack_remove_id(w, wp);
     redraw_invalidate_scene_id(w);
 }
 
@@ -2113,6 +2118,15 @@ pub fn window_destroy_panes_id(w: WindowId) {
     }
 
     while let Some(i) = pane_list_first(w, PaneList::Panes) {
+        window_forget_pane_id(w, i.id);
+        if let Some((active, modal)) = window_links(w) {
+            if active == Some(i.id) {
+                window_link_active_id(w, None);
+            }
+            if modal == Some(i.id) {
+                window_link_modal_id(w, None);
+            }
+        }
         pane_list_remove(w, PaneList::Panes, i.id);
         pane_list_remove(w, PaneList::ZIndex, i.id);
         window_pane_destroy_id(i.id);
