@@ -49,6 +49,8 @@ impl tty_term {
             applied_features: 0,
             acs: [[0; 2]; c_uchar::MAX as usize + 1],
             codes: vec![TtyCode::None; TTY_TERM_CODES.len()],
+            setaf: Vec::new(),
+            setab: Vec::new(),
             expand_context: std::cell::RefCell::new(ExpandContext::new()),
             flags: term_flags::empty(),
         }
@@ -556,7 +558,19 @@ fn tty_term_update(term: &mut tty_term) {
         term.acs[from as usize][0] = to;
     }
 
+    term.setaf = tty_term_colours(term, tty_code_code::TTYC_SETAF);
+    term.setab = tty_term_colours(term, tty_code_code::TTYC_SETAB);
     tty_term_validate(term);
+}
+
+/// Expand a colour capability for every colour of the palette, so that drawing does not.
+fn tty_term_colours(term: &tty_term, code: tty_code_code) -> Vec<Vec<u8>> {
+    if !term.has(code) {
+        return Vec::new();
+    }
+    (0..256)
+        .map(|a| term.expand(code, &[Parameter::from(a)]))
+        .collect()
 }
 
 /// Remove the Ms capability if it does not expand to a string (for example it has no %p1) and
@@ -875,7 +889,15 @@ impl tty_term {
     }
 
     pub fn string_i(&self, code: tty_code_code, a: i32) -> Vec<u8> {
-        self.expand(code, &[Parameter::from(a)])
+        let colours = match code {
+            tty_code_code::TTYC_SETAF => &self.setaf[..],
+            tty_code_code::TTYC_SETAB => &self.setab[..],
+            _ => &[],
+        };
+        match usize::try_from(a).ok().and_then(|a| colours.get(a)) {
+            Some(s) => s.clone(),
+            None => self.expand(code, &[Parameter::from(a)]),
+        }
     }
 
     pub fn string_ii(&self, code: tty_code_code, a: i32, b: i32) -> Vec<u8> {
@@ -1118,6 +1140,21 @@ mod tests {
             String::from_utf8(long.describe(clear)).unwrap(),
             format!("{head}{}", "a".repeat(127))
         );
+    }
+
+    #[test]
+    fn the_colour_strings_follow_the_overrides() {
+        let mut term = tty_term::blank();
+        for value in ["A", "B"] {
+            let list = format!("*:setaf={value}%p1%d:setab={value}b%p1%d").into_bytes();
+            super::tty_term_apply_overrides(&mut term, &[list]);
+            let af = term.string_i(tty_code_code::TTYC_SETAF, 255);
+            let ab = term.string_i(tty_code_code::TTYC_SETAB, 0);
+            assert_eq!(af, format!("{value}255").into_bytes());
+            assert_eq!(ab, format!("{value}b0").into_bytes());
+        }
+        // Above the table the capability is expanded as before.
+        assert_eq!(term.string_i(tty_code_code::TTYC_SETAF, 256), b"B256");
     }
 
     #[test]

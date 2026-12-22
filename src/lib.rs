@@ -2153,6 +2153,9 @@ struct tty_term {
     acs: [[u8; 2]; c_uchar::MAX as usize + 1],
 
     codes: Vec<TtyCode>,
+    /// The expansions of setaf and setab for the colours 0 to 255; empty without the capability.
+    setaf: Vec<Vec<u8>>,
+    setab: Vec<Vec<u8>>,
     /// The variables of the expansion of the capabilities. A `RefCell` so that the readers take
     /// `&tty_term`.
     expand_context: std::cell::RefCell<ExpandContext>,
