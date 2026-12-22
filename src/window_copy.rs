@@ -2964,76 +2964,98 @@ fn window_copy_cmd_selection_mode(cs: &mut window_copy_cmd_state) -> window_copy
             data.selflag = selflag::SEL_WORD;
         });
     } else if is("line") || is("l") {
-        // Line selection normally starts with select-line, which sets up the reset positions used
-        // when the cursor changes direction. Do the same when changing an existing selection to
-        // line mode.
-        let Some(Some((sx, sy, ey, before, dragging))) = window_copy_with(id, |data, gd| {
-            data.selflag = selflag::SEL_LINE;
-            data.screen.sel.as_ref()?;
+        window_copy_with(id, |data, _| data.selflag = selflag::SEL_LINE);
+    } else {
+        return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
+    }
 
-            let (fx, fy) = if data.cursordrag == cursordrag::CURSORDRAG_SEL {
-                (data.endselx, data.endsely)
-            } else {
-                (data.selx, data.sely)
-            };
+    // Set up the reset positions that select-word and select-line set up, also when the mode of
+    // an existing selection changes.
+    let vi = window_copy_vi(id);
+    let Some(Some((sx, sy, ex, ey, before, dragging, words))) = window_copy_with(id, |data, gd| {
+        if data.selflag == selflag::SEL_CHAR {
+            return None;
+        }
+        data.screen.sel.as_ref()?;
+        let words = data.selflag == selflag::SEL_WORD;
 
-            let (mut sx, mut sy, mut ex, mut ey) =
-                (data.selx, data.sely, data.endselx, data.endsely);
-            if ey < sy || (ey == sy && ex < sx) {
-                std::mem::swap(&mut sx, &mut ex);
-                std::mem::swap(&mut sy, &mut ey);
-            }
-            let mut gr = grid_reader::new(gd, sx, sy);
-            gr.cursor_start_of_line(1);
-            (sx, sy) = gr.get_cursor();
-            let mut gr = grid_reader::new(gd, ex, ey);
-            gr.cursor_end_of_line(1, 0);
-            (ex, ey) = gr.get_cursor();
-
-            data.rectflag = false;
-            data.selx = sx;
-            data.selrx = sx;
-            data.sely = sy;
-            data.selry = sy;
-            data.endselx = ex;
-            data.endselrx = ex;
-            data.endsely = ey;
-            data.endselry = ey;
-
-            let x = data.cx;
-            let y = gd.hsize + data.cy - data.oy;
-            data.dx = fx;
-            data.dy = fy;
-            let dragging = data.cursordrag != cursordrag::CURSORDRAG_NONE;
-            let before = dragging && (y < fy || (y == fy && x < fx));
-            if before {
-                data.lineflag = line_sel::LINE_SEL_RIGHT_LEFT;
-                data.cursordrag = cursordrag::CURSORDRAG_SEL;
-            } else {
-                data.lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
-                if dragging {
-                    data.cursordrag = cursordrag::CURSORDRAG_ENDSEL;
-                }
-            }
-            Some((sx, sy, ey, before, dragging))
-        }) else {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
+        let (fx, fy) = if data.cursordrag == cursordrag::CURSORDRAG_SEL {
+            (data.endselx, data.endsely)
+        } else {
+            (data.selx, data.sely)
         };
 
+        let (mut sx, mut sy, mut ex, mut ey) = (data.selx, data.sely, data.endselx, data.endsely);
+        if ey < sy || (ey == sy && ex < sx) {
+            std::mem::swap(&mut sx, &mut ex);
+            std::mem::swap(&mut sy, &mut ey);
+        }
+        let mut gr = grid_reader::new(gd, sx, sy);
+        if words {
+            gr.cursor_previous_word(data.separators_bytes(), 0, true);
+        } else {
+            gr.cursor_start_of_line(1);
+        }
+        (sx, sy) = gr.get_cursor();
+        let mut gr = grid_reader::new(gd, ex, ey);
+        if words {
+            gr.cursor_next_word_end(data.separators_bytes());
+            if vi {
+                gr.cursor_left(1);
+            }
+        } else {
+            gr.cursor_end_of_line(1, 0);
+        }
+        (ex, ey) = gr.get_cursor();
+
+        data.rectflag = false;
+        data.selx = sx;
+        data.selrx = sx;
+        data.sely = sy;
+        data.selry = sy;
+        data.endselx = ex;
+        data.endselrx = ex;
+        data.endsely = ey;
+        data.endselry = ey;
+
+        let x = data.cx;
+        let y = gd.hsize + data.cy - data.oy;
+        data.dx = fx;
+        data.dy = fy;
+        let dragging = data.cursordrag != cursordrag::CURSORDRAG_NONE;
+        let before = dragging && (y < fy || (y == fy && x < fx));
         if before {
-            window_copy_scroll_to(id, sx, sy, true);
-        } else if dragging {
-            let x = window_copy_cursor_limit(id, ey, false);
-            window_copy_scroll_to(id, x, ey, true);
+            data.lineflag = line_sel::LINE_SEL_RIGHT_LEFT;
+            data.cursordrag = cursordrag::CURSORDRAG_SEL;
+        } else {
+            data.lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
+            if dragging {
+                data.cursordrag = cursordrag::CURSORDRAG_ENDSEL;
+            }
         }
-        let not_dragging =
-            window_copy_with(id, |data, _| data.cursordrag == cursordrag::CURSORDRAG_NONE);
-        if not_dragging == Some(true) {
-            window_copy_set_selection(id, 0, 0);
-        }
-        return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
+        Some((sx, sy, ex, ey, before, dragging, words))
+    }) else {
+        return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
+    };
+
+    if before {
+        window_copy_scroll_to(id, sx, sy, true);
+    } else if dragging {
+        let x = if words {
+            ex
+        } else {
+            window_copy_cursor_limit(id, ey, false)
+        };
+        window_copy_scroll_to(id, x, ey, true);
     }
-    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    let not_dragging =
+        window_copy_with(id, |data, _| data.cursordrag == cursordrag::CURSORDRAG_NONE);
+    if words {
+        window_copy_set_selection(id, 0, 1);
+    } else if not_dragging == Some(true) {
+        window_copy_set_selection(id, 0, 0);
+    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_page_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -6378,34 +6400,12 @@ pub fn window_copy_write_lines(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u
 /// The first line and the number of lines to draw again when the cursor goes from the line `old_y`
 /// to the line `new_y` of the screen, with a selection of the kind `sel` on a screen of `sy` lines
 /// that the view moved by `oy` lines.
-fn window_copy_redraw_selection_lines(
-    old_y: u32,
-    new_y: u32,
-    sel: selflag,
-    sy: u32,
-    oy: u32,
-) -> (u32, u32) {
-    let (start, mut end) = if old_y <= new_y {
-        (old_y, new_y)
-    } else {
-        (new_y, old_y)
-    };
-
-    // In word selection mode the first word on the line below the cursor might be selected, so
-    // add this line to the redraw area.
-    if sel == selflag::SEL_WORD && end < sy + oy - 1 {
-        end += 1;
-    } // Last grid line in data coordinates.
-    (start, end - start + 1)
-}
-
 pub fn window_copy_redraw_selection(id: ModeId, old_y: u32) {
-    let Some((start, n)) = window_copy_with(id, |data, gd| {
-        window_copy_redraw_selection_lines(old_y, data.cy, data.selflag, gd.sy, data.oy)
-    }) else {
+    let Some(new_y) = window_copy_with(id, |data, _| data.cy) else {
         return;
     };
-    window_copy_redraw_lines(id, start, n);
+    let start = old_y.min(new_y);
+    window_copy_redraw_lines(id, start, old_y.max(new_y) - start + 1);
 }
 
 /// Write the lines `py` to `py + ny` of the screen of the mode to a context, and put the cursor of
@@ -6600,10 +6600,17 @@ pub fn window_copy_start_selection(id: ModeId) {
 }
 
 pub fn window_copy_update_selection(id: ModeId, may_redraw: i32, no_reset: i32) -> i32 {
-    if window_copy_with(id, |data, _| data.selection_active()) != Some(true) {
+    let Some((true, words)) = window_copy_with(id, |data, _| {
+        (data.selection_active(), data.selflag == selflag::SEL_WORD)
+    }) else {
         return 0;
+    };
+    let changed = window_copy_set_selection(id, may_redraw, no_reset);
+    // A word can end below or above the lines that the cursor moved over.
+    if words && may_redraw != 0 {
+        window_copy_redraw_screen(id);
     }
-    window_copy_set_selection(id, may_redraw, no_reset)
+    changed
 }
 
 /// Update the visible selection after the view has changed. If the mouse is not dragging, keep
@@ -7105,6 +7112,11 @@ fn window_copy_cursor_note(id: ModeId) -> CopyView {
     v
 }
 
+/// Is the mouse dragging an end of the selection?
+fn window_copy_dragging(id: ModeId) -> bool {
+    window_copy_with(id, |data, _| data.cursordrag != cursordrag::CURSORDRAG_NONE) == Some(true)
+}
+
 pub fn window_copy_cursor_up(id: ModeId, scroll_only: i32) {
     let v = window_copy_cursor_note(id);
     let norectsel = v.norectsel;
@@ -7113,8 +7125,8 @@ pub fn window_copy_cursor_up(id: ModeId, scroll_only: i32) {
         window_copy_other_end(id);
     }
 
-    // With vi keys the cursor stays on the same text when the view scrolls.
-    if scroll_only != 0 && window_copy_vi(id) {
+    // With vi keys the cursor stays on the same text when the view scrolls, unless dragging.
+    if scroll_only != 0 && !window_copy_dragging(id) && window_copy_vi(id) {
         let v = window_copy_view(id);
         if v.cy < v.sy - 1 {
             window_copy_update_cursor(id, v.cx, v.cy + 1);
@@ -7152,8 +7164,8 @@ pub fn window_copy_cursor_down(id: ModeId, scroll_only: i32) {
         window_copy_other_end(id);
     }
 
-    // With vi keys the cursor stays on the same text when the view scrolls.
-    if scroll_only != 0 && window_copy_vi(id) {
+    // With vi keys the cursor stays on the same text when the view scrolls, unless dragging.
+    if scroll_only != 0 && !window_copy_dragging(id) && window_copy_vi(id) {
         let v = window_copy_view(id);
         if v.cy > 0 {
             window_copy_update_cursor(id, v.cx, v.cy - 1);
@@ -7503,7 +7515,8 @@ pub fn window_copy_acquire_cursor_up(id: ModeId, hsize: u32, oy: u32, oldy: u32,
     if py < yy {
         ny = yy - py;
         cy = 0;
-        nd = 1;
+        // Every line that the old end of the selection has moved over.
+        nd = (oldy + ny + 1).min(window_copy_view(id).sy);
     } else {
         ny = 0;
         cy = py - yy;
@@ -7536,8 +7549,8 @@ fn window_copy_acquire_cursor_down(
     let nd;
     if cy > yy {
         ny = cy - yy;
-        oldy = yy;
-        nd = 1;
+        oldy = oldy.saturating_sub(ny);
+        nd = sy - oldy;
     } else {
         ny = 0;
         nd = cy - oldy + 1;
@@ -8576,19 +8589,6 @@ mod tests {
         d.mx = 1;
         assert_eq!(style_of(&d, 0, false), (7, 8, underscore));
         assert_eq!(style_of(&d, 1, false), (8, 7, underscore));
-    }
-
-    #[test]
-    fn the_lines_to_draw_again_for_a_selection_include_the_line_under_a_word() {
-        let (c, w) = (selflag::SEL_CHAR, selflag::SEL_WORD);
-        assert_eq!(window_copy_redraw_selection_lines(2, 5, c, 24, 0), (2, 4));
-        assert_eq!(window_copy_redraw_selection_lines(5, 2, c, 24, 0), (2, 4));
-        assert_eq!(window_copy_redraw_selection_lines(4, 4, c, 24, 0), (4, 1));
-        // A selection by words: the line below the cursor too, unless it is the last one.
-        assert_eq!(window_copy_redraw_selection_lines(2, 5, w, 24, 0), (2, 5));
-        assert_eq!(window_copy_redraw_selection_lines(2, 22, w, 24, 0), (2, 22));
-        assert_eq!(window_copy_redraw_selection_lines(2, 23, w, 24, 0), (2, 22));
-        assert_eq!(window_copy_redraw_selection_lines(2, 23, w, 24, 3), (2, 23));
     }
 
     #[test]

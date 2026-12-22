@@ -1,9 +1,8 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: with vi keys tmux 3.8 stops scrolling after one line.
 
 # copy-mode: a mouse drag that reaches the first or the last row of the pane
-# scrolls the text by one line (the drag timer then looks at the cursor row and
-# stops, as the cursor is not at the border any more), and the selection goes
-# on; the copy_cursor_hyperlink format is the hyperlink at the cursor.
+# scrolls the text while it stays there, and the selection goes on; the copy_cursor_hyperlink format is the hyperlink at the cursor.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -100,23 +99,23 @@ mid()
 	want "start" "$(pos)" "32,0,0"
 }
 
-# A press at the row 5 and a drag to the first row: the text scrolls by one
-# line, the cursor is on the second row, the selection is made. It stays so
-# after the button is up and some time.
+# A press at the row 5 and a drag to the first row: the cursor stays on that row
+# and the text scrolls until the top of the history. It stays so after the
+# button is up and some time.
 mid
 mouse '\033[<0;3;5M\033[<32;3;1M'
-waitpos "drag to the first row" "33,1,1"
+waitpos "drag to the first row" "52,0,1"
 mouse '\033[<0;3;1m'
 sleep 0.3
-want "after the release at the first row" "$(pos)" "33,1,1"
+want "after the release at the first row" "$(pos)" "52,0,1"
 
-# A drag to the last row: one line down.
+# A drag to the last row: down to the end.
 mid
 mouse '\033[<0;3;5M\033[<32;3;10M'
-waitpos "drag to the last row" "31,8,1"
+waitpos "drag to the last row" "0,9,1"
 mouse '\033[<0;3;10m'
 sleep 0.3
-want "after the release at the last row" "$(pos)" "31,8,1"
+want "after the release at the last row" "$(pos)" "0,9,1"
 
 # A drag that stays inside the pane does not scroll.
 mid

@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: tmux 3.8 does not take the word at the cursor when the mode changes.
 
 # The copy mode command selection-mode sets how the selection grows: by
 # character (the default), word or line, in full or by the first letter, in any
@@ -30,8 +31,9 @@ sel() {
 	$TMUX delete-buffer
 }
 
+# By word, the selection starts with the word at the cursor, so one step past it takes the next.
 for m in word w WORD; do
-	[ "$(sel "selection-mode $m")" = alpha ] || fail "$m: '$(sel "selection-mode $m")'"
+	[ "$(sel "selection-mode $m")" = "alpha beta" ] || fail "$m: '$(sel "selection-mode $m")'"
 done
 for m in line l LINE; do
 	case "$(sel "selection-mode $m")" in
