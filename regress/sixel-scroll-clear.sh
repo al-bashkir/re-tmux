@@ -28,6 +28,9 @@ fail() { echo "$1"; exit 1; }
 : >$D/stream
 $TMUX new -d -x40 -y10 "tail -f $D/stream" || exit 1
 $TMUX set -g status off || exit 1
+# The client writes the title of the pane after what the pane has drawn.
+$TMUX set -g set-titles on || exit 1
+$TMUX set -g set-titles-string '#{pane_title}' || exit 1
 $TMUX2 new -d -x40 -y10 "env TERM=xterm-256color $TMUX -T sixel attach" || exit 1
 n=0
 while [ -z "$($TMUX list-clients -F '#{client_name}' 2>/dev/null)" ]; do
@@ -50,8 +53,9 @@ c=0
 case_() {
 	c=$((c + 1))
 	printf "\033[2J\033[H$IMG$2\033]2;D$c\007" >>$D/stream
+	# All that the pane has drawn must be out before the file is emptied.
 	i=0
-	while [ "$($TMUX display -p '#{pane_title}')" != "D$c" ]; do
+	while ! tr '\007' '@' 2>/dev/null <$OUT | grep -aq ";D$c@"; do
 		i=$((i + 1))
 		[ $i -lt 300 ] || fail "$1: the pane did not finish"
 		sleep 0.1
