@@ -711,8 +711,6 @@ pub fn recalculate_sizes_now(now: bool) {
     // Increment attached count and check the status line size for each
     // client.
     for c in all_client_ids() {
-        // The check reads the other clients: it runs before the scope of this client.
-        let ignored = ignore_client_size(c);
         with_state(|st| {
             st.clients.with_mut(c, |cl| {
                 let s = client_session_id(cl);
@@ -722,14 +720,12 @@ pub fn recalculate_sizes_now(now: bool) {
                     st.sessions
                         .with_mut(s, |s| s.attached = s.attached.wrapping_add(1));
                 }
-                if ignored {
+                // Also a client whose size is ignored has a status line or none.
+                let Some(statuslines) = s.and_then(|s| st.sessions.with(s, |s| s.statuslines))
+                else {
                     return;
-                }
-                // A client that counts has a session.
-                let statuslines = s.and_then(|s| st.sessions.with(s, |s| s.statuslines));
-                if statuslines.is_some_and(|lines| cl.tty.sy <= lines)
-                    || cl.flags.intersects(client_flag::CONTROL)
-                {
+                };
+                if cl.tty.sy <= statuslines || cl.flags.intersects(client_flag::CONTROL) {
                     cl.flags |= client_flag::STATUSOFF;
                 } else {
                     cl.flags &= !client_flag::STATUSOFF;
