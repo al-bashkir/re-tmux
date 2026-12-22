@@ -662,7 +662,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 270] = [
         name: "light-theme-black",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},gray10,black}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray95,black}"),
         text: Some("Light theme colour for black."),
         ..options_table_entry::const_default()
     },
@@ -670,7 +670,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 270] = [
         name: "light-theme-white",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},gray95,white}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray10,white}"),
         text: Some("Light theme colour for white."),
         ..options_table_entry::const_default()
     },

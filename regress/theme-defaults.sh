@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the light theme black and white are flipped.
+
 # The default dark and light colours of the theme colours on a terminal with
 # 256 or more colours (and the ANSI colour on other terminals).
 
@@ -30,8 +32,8 @@ check dark-theme-red indianred red
 check dark-theme-blue skyblue3 blue
 check dark-theme-cyan cadetblue cyan
 check dark-theme-magenta mediumpurple magenta
-check light-theme-black gray10 black
-check light-theme-white gray95 white
+check light-theme-black gray95 black
+check light-theme-white gray10 white
 check light-theme-light-grey gray80 white
 check light-theme-dark-grey gray45 black
 check light-theme-green seagreen green
