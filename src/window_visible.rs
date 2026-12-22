@@ -207,6 +207,16 @@ pub fn window_visible_ranges_id(
             continue;
         };
 
+        // A pane that is not on the line, also not with a border, needs no border style.
+        let pyl = i64::from(py);
+        let (top, bottom) = (
+            i64::from(wp.yoff) - 1,
+            i64::from(wp.yoff) + i64::from(wp.sy),
+        );
+        if !wp.visible || pyl < top || pyl > bottom {
+            continue;
+        }
+
         // A floating pane with no border covers only its own cells.
         let no_border =
             wp.floating && window_pane_get_pane_lines_id(wp.id) == pane_lines::PANE_LINES_NONE;
@@ -217,13 +227,9 @@ pub fn window_visible_ranges_id(
                 i64::from(wp.yoff) + i64::from(wp.sy) - 1,
             )
         } else {
-            (
-                i64::from(wp.yoff) - 1,
-                i64::from(wp.yoff) + i64::from(wp.sy),
-            )
+            (top, bottom)
         };
-        let pyl = i64::from(py);
-        if !wp.visible || pyl < tb || pyl > bb {
+        if pyl < tb || pyl > bb {
             continue;
         }
         // The borders of a tiled pane are shared with the panes next to it.
