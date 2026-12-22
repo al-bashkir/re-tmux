@@ -3950,11 +3950,13 @@ impl screen_write_ctx<'_> {
         }
 
         // Check this will fit on the current line and wrap if not.
+        let mut wrapped = false;
         if mode.intersects(mode_flag::MODE_WRAP) && cx > sx - width {
             // log_debug("%s: wrapped at %u,%u", __func__, cx, cy);
             self.linefeed(true, 8);
             self.set_cursor(0, -1);
             self.collect_flush(0, "screen_write_cell");
+            wrapped = true;
         }
 
         // Sanity check cursor position.
@@ -3976,6 +3978,10 @@ impl screen_write_ctx<'_> {
         // Clear tabs and wide characters cut by either end of the write. The line is read once:
         // if nothing changes it below (skip stays true), these are still what the line holds at
         // the cursor.
+        // A UTF-8 cell that the pane writes again is compared too, unless it is a part of a
+        // combined character or wraps.
+        let check_utf8 =
+            old_width == 0 && !wrapped && self.has_pane() && self.flags & SCREEN_WRITE_INPUT != 0;
         let gd = self.screen_mut().grid_mut();
         let y = gd.hsize + cy;
         let (extended, cellsize, entry) = {
@@ -4008,8 +4014,20 @@ impl screen_write_ctx<'_> {
             if cx >= cellsize {
                 skip = grid_cells_equal(gc, &GRID_DEFAULT_CELL);
             } else if let Some(gce) = entry
-                && (gce.flags.intersects(grid_flag::EXTENDED)
-                    || gc.flags != gce.flags
+                && gce.flags.intersects(grid_flag::EXTENDED)
+            {
+                skip = check_utf8
+                    && !gc
+                        .flags
+                        .intersects(grid_flag::TAB | grid_flag::PADDING | grid_flag::SELECTED)
+                    && gc.data.width == 1
+                    && (2..=3).contains(&gc.data.size)
+                    && {
+                        let gl = grid_get_line(self.screen_mut().grid_mut(), y);
+                        cx < gl.cellused as u32 && gl.extd_matches(gce.offset(), gc)
+                    };
+            } else if let Some(gce) = entry
+                && (gc.flags != gce.flags
                     || gc.attr.bits() != gce.attr() as u16
                     || gc.fg != gce.fg() as i32
                     || gc.bg != gce.bg() as i32

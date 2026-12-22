@@ -152,6 +152,21 @@ impl grid_line {
         self.extd.get(offset as usize).map(|gee| gee.data)
     }
 
+    /// Is the extended entry with this offset the one that a write of `gc` makes? Only for a
+    /// character that is not a tab.
+    pub(crate) fn extd_matches(&self, offset: u32, gc: &grid_cell) -> bool {
+        offset < self.extdsize
+            && self.extd.get(offset as usize).is_some_and(|gee| {
+                gee.data == utf8_from_data(&gc.data).1
+                    && gee.attr == gc.attr.bits()
+                    && gee.flags == gc.flags.bits()
+                    && gee.fg == gc.fg
+                    && gee.bg == gc.bg
+                    && gee.us == gc.us
+                    && gee.link == gc.link
+            })
+    }
+
     /// Add an extended entry for the cell at `px`.
     fn get_extended_cell(&mut self, px: usize, flags: grid_flag) {
         // As C: the room starts at 8 entries and doubles, so most new entries take no
