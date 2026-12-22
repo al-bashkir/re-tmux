@@ -340,6 +340,9 @@ pub fn server_start(
         tv_usec: 0,
     }));
 
+    #[cfg(all(feature = "keyring", target_os = "linux"))]
+    crate::compat::keyring::fork_session_keyring();
+
     // The text of the error for the client, if the socket could not be made. A C string ends at
     // its first NUL byte.
     let mut cause: Option<Vec<u8>> = None;

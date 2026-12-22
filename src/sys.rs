@@ -501,6 +501,42 @@ pub(crate) fn pidfd_inode_id_self() -> Result<u64, Errno> {
     Ok(meta.ino())
 }
 
+/// What `keyctl` does. A key or a keyring is its serial number or a `KEY_SPEC_` constant.
+#[cfg(all(feature = "keyring", target_os = "linux"))]
+pub(crate) enum Keyctl<'a> {
+    /// Read the serial numbers of the keys of a keyring into the buffer, as many as fit. The
+    /// result is the size in bytes of the whole list, also when the buffer is too small.
+    Read(i32, &'a mut [i32]),
+    /// Link a key (the first) into a keyring (the second).
+    Link(i32, i32),
+    /// Join a new session keyring with no name.
+    JoinNewSession,
+    /// Remove all the keys of a keyring.
+    Clear(i32),
+}
+
+/// Work on the kernel keyrings of this thread (`keyctl`).
+#[cfg(all(feature = "keyring", target_os = "linux"))]
+pub(crate) fn keyctl(op: Keyctl<'_>) -> Result<usize, Errno> {
+    use libc::{KEYCTL_CLEAR, KEYCTL_JOIN_SESSION_KEYRING, KEYCTL_LINK, KEYCTL_READ, c_long};
+    let (op, a, b, c) = match op {
+        Keyctl::Read(ring, keys) => (
+            KEYCTL_READ,
+            c_long::from(ring),
+            keys.as_mut_ptr().expose_provenance() as c_long,
+            size_of_val(keys) as c_long,
+        ),
+        Keyctl::Link(key, ring) => (KEYCTL_LINK, c_long::from(key), c_long::from(ring), 0),
+        Keyctl::JoinNewSession => (KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0),
+        Keyctl::Clear(ring) => (KEYCTL_CLEAR, c_long::from(ring), 0, 0),
+    };
+    // SAFETY: the arguments are integers (as `long`, as the variadic call needs), except two: the
+    // buffer of a read, which the borrow in `op` keeps valid for writes of its whole size during
+    // the call (any bytes are a valid i32), and the name of a join, which is null (no name).
+    let n = unsafe { libc::syscall(libc::SYS_keyctl, c_long::from(op), a, b, c) };
+    usize::try_from(n).map_err(|_| Errno::last())
+}
+
 /// The proof that the code runs in the child of a `fork`, where one thread exists (a fork copies
 /// only the calling thread): the child can change its environment, and it runs normal code until
 /// it runs a program. Only `fork`, `forkpty` and `daemon` make one.
@@ -1953,6 +1989,17 @@ mod tests {
         let release = std::fs::read("/proc/sys/kernel/osrelease").unwrap();
         assert_eq!(name.release, release.trim_ascii_end());
         assert!(!name.version.is_empty());
+    }
+
+    // Only a read: a join in a test would change the keyring of its thread.
+    #[cfg(all(feature = "keyring", target_os = "linux"))]
+    #[test]
+    fn keyctl_of_a_key_that_does_not_exist_gives_the_errno() {
+        let mut keys = [0; 4];
+        let e = keyctl(Keyctl::Read(0, &mut keys)).unwrap_err();
+        // A container can refuse the call.
+        assert!([libc::ENOKEY, libc::EPERM, libc::ENOSYS].contains(&e.0));
+        assert_eq!(keys, [0; 4]);
     }
 
     #[test]

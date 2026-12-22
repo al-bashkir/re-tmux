@@ -15,10 +15,11 @@ description  = "A Rust port of tmux"
 # they just exist to make matching upstream's
 # configuration options easier. However, sixel support is implemented
 [features]
-default     = ["sixel", "systemd", "cgroups"] # systemd and cgroups act only on Linux (build.rs)
+default     = ["sixel", "systemd", "cgroups", "keyring"] # the last three act only on Linux
 cgroups     = ["systemd"] # as tmux 3.8: cgroups needs systemd
 hyperlinks  = []
 iutf8       = []
+keyring     = []
 ncurses     = []
 nokerninfo  = []
 sixel       = []

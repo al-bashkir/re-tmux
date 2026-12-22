@@ -2,6 +2,8 @@ pub mod b64;
 pub mod getopt;
 pub mod imsg;
 pub mod imsg_buffer;
+#[cfg(all(feature = "keyring", target_os = "linux"))]
+pub(crate) mod keyring;
 #[cfg(systemd)]
 pub mod systemd;
 #[cfg(cgroups)]
