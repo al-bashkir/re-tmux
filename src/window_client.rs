@@ -119,24 +119,26 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
         " ",
         window_client_feature!("overline"),
         " ",
+        window_client_feature!("programstatus"),
+        " ",
         window_client_feature!("progressbar"),
         " ",
-        window_client_feature!("rectfill")
+        window_client_feature!("rectfill"),
+        " ",
+        window_client_feature!("sixel")
     ),
     concat!(
         "              #[#{E:tree-mode-border-style},acs]x#[default] ",
-        window_client_feature!("sixel"),
-        " ",
         window_client_feature!("strikethrough"),
         " ",
         window_client_feature!("sync"),
         " ",
-        window_client_feature!("title")
+        window_client_feature!("title"),
+        " ",
+        window_client_feature!("usstyle")
     ),
     concat!(
         "              #[#{E:tree-mode-border-style},acs]x#[default] ",
-        window_client_feature!("usstyle"),
-        " ",
         window_client_feature!("utf8")
     ),
     "#[#{E:tree-mode-border-style},acs]qqqqqqqqqqqqqqn#{R:q,#{window_width}}#[default]",

@@ -689,6 +689,12 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
     if !flags.intersects(window_pane_flags::PANE_STATUSREADY) {
         return;
     }
+    if window_pane_clear_program_status(wp, false)
+        && let Some(w) = pane_window_id(wp)
+    {
+        server_status_window_id(w);
+        server_redraw_window_borders_id(w);
+    }
     'out: {
         match remain_on_exit {
             0 => (),

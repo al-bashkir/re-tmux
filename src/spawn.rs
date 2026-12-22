@@ -423,6 +423,7 @@ fn spawn_reset_pane(wp: PaneId) {
         }
     }
     window_pane_reset_mode_all_id(wp);
+    window_pane_clear_program_status(wp, true);
     let ictx = with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
             screen_reinit(&mut p.base);

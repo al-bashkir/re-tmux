@@ -1196,6 +1196,33 @@ fn tty_keys_sync_parse(buf: &[u8]) -> Reply<(usize, u8)> {
     Ok((PREFIX.len() + 3, status - b'0'))
 }
 
+/// An OSC 7501 program status reply, \x1b]7501;? with keys or without, ended by BEL or ST: its
+/// size. It is at most 4096 bytes.
+fn tty_keys_program_status_parse(buf: &[u8]) -> Reply<usize> {
+    const LIMIT: usize = 4096;
+    let rest = tty_keys_prefix(buf, b"\x1b]7501;?")?;
+    match rest.first() {
+        None => return Err(Stop::Partial),
+        Some(b':' | b'\x07') => (),
+        Some(b'\x1b') if rest.get(1).is_none_or(|&b| b == b'\\') => (),
+        Some(_) => return Err(Stop::No),
+    }
+    let text = &buf[..buf.len().min(LIMIT)];
+    for end in text.len() - rest.len()..text.len() {
+        if text[end] == b'\x07' {
+            return Ok(end + 1);
+        }
+        if text[end] == b'\x1b' && text.get(end + 1) == Some(&b'\\') {
+            return Ok(end + 2);
+        }
+    }
+    Err(if buf.len() >= LIMIT {
+        Stop::No
+    } else {
+        Stop::Partial
+    })
+}
+
 /// An extended device attributes reply, \x1bP>|text\x1b\: the size and the text, up to its first
 /// NUL as C reads it.
 fn tty_keys_xda_parse(buf: &[u8]) -> Reply<(usize, &[u8])> {
@@ -1688,6 +1715,7 @@ fn tty_keys_winsz(tty: &mut tty, buf: &[u8], effects: &mut Vec<Effect>) -> Reply
 #[derive(Clone, Copy)]
 enum ReplyKind {
     Clipboard,
+    ProgramStatus,
     Sync,
     DeviceAttributes,
     DeviceAttributes2,
@@ -1699,8 +1727,9 @@ enum ReplyKind {
 
 impl ReplyKind {
     /// The replies in the order they are looked for.
-    const ALL: [ReplyKind; 8] = [
+    const ALL: [ReplyKind; 9] = [
         ReplyKind::Clipboard,
+        ReplyKind::ProgramStatus,
         ReplyKind::Sync,
         ReplyKind::DeviceAttributes,
         ReplyKind::DeviceAttributes2,
@@ -1722,6 +1751,7 @@ impl ReplyKind {
         };
         match self {
             ReplyKind::Clipboard => tty_keys_clipboard_parse(buf).map(|r| r.size),
+            ReplyKind::ProgramStatus => tty_keys_program_status_parse(buf),
             ReplyKind::Sync => {
                 have(tty_flags::TTY_HAVESYNC)?;
                 tty_keys_sync_parse(buf).map(|(size, _)| size)
@@ -1774,6 +1804,7 @@ impl ReplyKind {
         // `check` found the reply, so the handlers cannot fail.
         let _ = match self {
             ReplyKind::Clipboard => tty_keys_clipboard(c, buf, effects),
+            ReplyKind::ProgramStatus => tty_keys_program_status(c, buf, effects),
             ReplyKind::Sync => tty_keys_sync(c, buf),
             ReplyKind::DeviceAttributes => tty_keys_device_attributes(c, buf),
             ReplyKind::DeviceAttributes2 => tty_keys_device_attributes2(c, buf),
@@ -2033,6 +2064,8 @@ enum Effect {
     Redraw,
     /// The pixel size arrived: work out the window sizes again.
     Sizes,
+    /// The terminal takes a program status: give it the one of the active pane.
+    ProgramStatus,
 }
 
 /// A key of the input of a terminal: the key, its mouse event and the bytes it came from.
@@ -2184,6 +2217,7 @@ pub fn tty_keys_next(id: ClientId) -> i32 {
             Effect::Size { sx, sy } => server_client_size_changed(id, sx, sy),
             Effect::Redraw => server_redraw_client_id(id),
             Effect::Sizes => recalculate_sizes(),
+            Effect::ProgramStatus => server_client_set_program_status(id),
             Effect::Theme { session, colours } => {
                 if colours {
                     server_client_update_theme_colours(id);
@@ -2307,6 +2341,26 @@ fn tty_keys_mouse(tty: &tty, buf: &[u8], m: &mut mouse_event) -> Reply<Mouse> {
     m.sgr_b = e.sgr_b;
 
     Ok(Mouse::Event(seq.size))
+}
+
+/// Handle the OSC 7501 reply: the terminal takes a program status.
+fn tty_keys_program_status(c: &mut client, buf: &[u8], effects: &mut Vec<Effect>) -> Reply<usize> {
+    let size = tty_keys_program_status_parse(buf)?;
+
+    let features = c.term_features;
+    tty_parse_features(
+        b"programstatus",
+        b",",
+        &mut c.term_features,
+        Some(&mut c.term_nofeatures),
+    );
+    if c.term_features != features {
+        tty_update_features(c);
+        effects.push(Effect::ProgramStatus);
+    }
+    c.tty.flags |= tty_flags::TTY_HAVEPROGRAMSTATUS;
+
+    Ok(size)
 }
 
 /// Handle OSC 52 clipboard input. The reply for the request of a pane, and the paste buffer, go to

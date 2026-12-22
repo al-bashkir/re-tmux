@@ -2157,6 +2157,7 @@ impl window_pane {
             cmd_end_time: 0,
             cmd_status: -1,
             cmd_line: None,
+            program: None,
             event: None,
             fd: None,
             offset: window_pane_offset { used: 0 },
@@ -2949,6 +2950,33 @@ pub fn window_pane_pending_id(id: PaneId) -> Option<Vec<u8>> {
         })
     })
     .flatten()
+}
+
+/// Replace the program status of a pane and tell the clients that show the pane as active.
+pub fn window_pane_set_program_status(wp: PaneId, status: Option<program_status>) {
+    let changed = with_state(|st| {
+        st.panes
+            .with_mut_any(wp, |p| p.program = status.map(Box::new))
+    });
+    if changed.is_some() && window_pane_exists_any(wp) {
+        server_client_program_status_changed(wp);
+    }
+}
+
+/// Clear the program status of a pane. Without `all`, done and error stay. Gives true if the pane
+/// had a status.
+pub fn window_pane_clear_program_status(wp: PaneId, all: bool) -> bool {
+    let Some(state) = with_state(|st| {
+        st.panes
+            .with_any(wp, |p| p.program.as_ref().map(|s| s.state))
+    })
+    .flatten() else {
+        return false;
+    };
+    if all || !matches!(state, "done" | "error") {
+        window_pane_set_program_status(wp, None);
+    }
+    true
 }
 
 /// Open a prompt owned by a pane, drawn over the pane instead of the status line. `c` is the

@@ -24,11 +24,15 @@ const WINDOW_TREE_DEFAULT_FORMAT: &str = concat!(
     "#{pane_current_command}#[fg=themelightgrey]#{pane_flags}",
     "#{?#{&&:#{pane_title},#{!=:#{pane_title},#{host_short}}},: ",
     "\"#{pane_title}\",}",
+    "#{?pane_program_state, [#{q/e:pane_program_name} #{pane_program_state}",
+    "#{?pane_program_kind, (#{q/e:pane_program_kind}),}],}",
     ",window_format,",
     "#{?window_marked_flag,#[fg=thememagenta],}",
     "#{window_name}#[fg=themelightgrey]#{window_flags}",
     "#{?#{&&:#{==:#{window_panes},1},#{&&:#{pane_title},#{!=:#{pane_title},#{",
     "host_short}}}},: \"#{pane_title}\",}",
+    "#{?pane_program_state, [#{q/e:pane_program_name} #{pane_program_state}",
+    "#{?pane_program_kind, (#{q/e:pane_program_kind}),}],}",
     ",",
     "#[fg=themelightgrey]#{session_windows} windows",
     "#{?session_grouped, ",
@@ -781,6 +785,14 @@ static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
     window_tree_info_row!(
         "Command      ",
         "#{pane_current_command} #[fg=themelightgrey](PID #{pane_pid})#[default]"
+    ),
+    window_tree_info_row!(
+        "Program      ",
+        "#{?pane_program_state,",
+        "#{?pane_program_name,#{q/e:pane_program_name} ,}",
+        "[#{pane_program_state}#{?pane_program_kind, (#{q/e:pane_program_kind}),}]",
+        "#{?pane_program_message,: #{q/e:pane_program_message},}",
+        ",not set}"
     ),
     window_tree_info_row!("Path         ", "#{pane_current_path}"),
     window_tree_info_row!("TTY          ", "#{pane_tty}"),

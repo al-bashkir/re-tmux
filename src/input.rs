@@ -1684,6 +1684,11 @@ fn input_esc_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
 
     match input_esc_type::try_from((INPUT_ESC_TABLE[entry]).type_) {
         Ok(input_esc_type::INPUT_ESC_RIS) => {
+            if let Some(pane) = ictx.pane()
+                && window_pane_clear_program_status(pane, true)
+            {
+                input_redraw_pane_window(pane);
+            }
             input_with_palette(ictx, colour_palette_clear);
             input_reset_cell(ictx);
             sctx.reset();
@@ -3491,6 +3496,9 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
                 gl.flags |= grid_line_flag::START_PROMPT;
             });
             if let Some(pane) = pane {
+                if p[0] == b'A' && window_pane_clear_program_status(pane, false) {
+                    input_redraw_pane_window(pane);
+                }
                 let now = input_time();
                 with_state(|st| st.panes.with_mut_any(pane, |wp| wp.last_prompt_time = now));
                 events_fire_pane("pane-shell-prompt", pane);
@@ -3565,6 +3573,91 @@ fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
         input_reply_(ictx, true, format_args!("\x1b]7501;?{}", _b(end)));
     } else if let Some(pane) = ictx.pane() {
         agents_program_status(pane, payload);
+        input_program_status(pane, payload);
+    }
+}
+
+/// The message of a program status: base64 of at most 2048 bytes without a NUL, cleaned as a name.
+fn input_program_message(value: &[u8]) -> Option<String> {
+    if value.len() > 2732 {
+        return None;
+    }
+    let mut encoded = value.to_vec();
+    if !value.contains(&b'=') {
+        encoded.resize(value.len().next_multiple_of(4), b'=');
+    }
+    let decoded = b64_pton(&encoded)?;
+    if decoded.len() > 2048 || decoded.contains(&0) {
+        return None;
+    }
+    clean_name_bytes(&decoded, true)
+}
+
+/// The status of a report `key=value:...`. `Err` is a report that changes nothing, `Ok(None)` is
+/// `state=clear`.
+fn input_program_status_parse(payload: &[u8]) -> Result<Option<program_status>, ()> {
+    let (mut state, mut kind, mut name, mut message) = (None, None, None, None);
+    for pair in payload.split(|&b| b == b':') {
+        let mut pair = pair.splitn(2, |&b| b == b'=');
+        let key = pair.next().unwrap_or_default().trim_ascii();
+        if key == b"id" {
+            return Err(());
+        }
+        let Some(value) = pair.next() else {
+            continue;
+        };
+        let value = value.trim_ascii();
+        match key {
+            b"state" => state = Some(value),
+            b"kind" => {
+                kind = if value.is_empty() || value.len() > 32 {
+                    None
+                } else {
+                    clean_name_bytes(value, true)
+                };
+            }
+            b"app" => {
+                if value.len() > 32 {
+                    return Err(());
+                }
+                name = clean_name_bytes(value, true);
+            }
+            b"msg" => message = Some(input_program_message(value).ok_or(())?),
+            _ => (),
+        }
+    }
+    let state = match state.ok_or(())? {
+        b"idle" => "idle",
+        b"working" => "working",
+        b"done" => "done",
+        b"blocked" => "blocked",
+        b"error" => "error",
+        b"clear" => return Ok(None),
+        _ => return Err(()),
+    };
+    if state != "blocked" {
+        kind = None;
+    }
+    Ok(Some(program_status {
+        state,
+        kind,
+        name,
+        message,
+    }))
+}
+
+/// Keep the program status of a pane (OSC 7501), for the formats and the terminal of a client.
+fn input_program_status(pane: PaneId, payload: &[u8]) {
+    let Ok(status) = input_program_status_parse(payload) else {
+        return;
+    };
+    let same = with_state(|st| {
+        st.panes
+            .with_any(pane, |p| p.program.as_deref() == status.as_ref())
+    });
+    if same == Some(false) {
+        window_pane_set_program_status(pane, status);
+        input_redraw_pane_window(pane);
     }
 }
 

@@ -1126,6 +1126,17 @@ enum progress_bar_state {
     PROGRESS_BAR_PAUSED = 4,
 }
 
+/// The status that the program in a pane reports with OSC 7501.
+#[derive(Clone, Eq, PartialEq)]
+struct program_status {
+    /// idle, working, done, blocked or error.
+    state: &'static str,
+    /// What a blocked program waits for.
+    kind: Option<String>,
+    name: Option<String>,
+    message: Option<String>,
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct progress_bar {
@@ -1630,6 +1641,7 @@ struct window_pane {
     cmd_status: i32,
     /// The command line that OSC 133 C reported, escaped as a name.
     cmd_line: Option<String>,
+    program: Option<Box<program_status>>,
 
     /// The event of the pty, set with `fd` and cleared with it: none if the pty is closed. It is
     /// before `fd`, so that a drop of the pane frees the event before the descriptor closes.
@@ -2143,6 +2155,7 @@ bitflags::bitflags! {
         const TERM_SIXEL = 0x40;
         const TERM_INVALIDMS = 0x80;
         const TERM_NOREPLACE = 0x100;
+        const TERM_PROGRAMSTATUS = 0x1000;
     }
 }
 
@@ -2190,12 +2203,14 @@ bitflags::bitflags! {
         const TTY_HAVESYNC = 0x10000;
         const TTY_WINSZPIXELS = 0x40000;
         const TTY_WINSZAPPLY = 0x80000;
+        const TTY_HAVEPROGRAMSTATUS = 0x400000;
     }
 }
 const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVEDA2)
     .union(tty_flags::TTY_HAVEXDA)
-    .union(tty_flags::TTY_HAVESYNC);
+    .union(tty_flags::TTY_HAVESYNC)
+    .union(tty_flags::TTY_HAVEPROGRAMSTATUS);
 
 /// Terminal style context: the default cell, the palette and the hyperlinks that apply to what is
 /// drawn. No palette or no hyperlinks means none. The context holds a copy of the default cell and
@@ -2229,6 +2244,8 @@ struct tty {
     start_timer: Timer,
     clipboard_timer: Timer,
     last_requests: time_t,
+    /// The OSC 7501 frame that the terminal has, or none.
+    program_status_last: Option<Vec<u8>>,
 
     sx: u32,
     sy: u32,

@@ -231,11 +231,15 @@ static TTY_FEATURE_PROGRESSBAR: tty_feature = tty_feature::new(
     term_flags::empty(),
 );
 
+/// Terminal supports OSC 7501 program status.
+static TTY_FEATURE_PROGRAMSTATUS: tty_feature =
+    tty_feature::new("programstatus", &[], term_flags::TERM_PROGRAMSTATUS);
+
 /// Terminal supports UTF-8.
 static TTY_FEATURE_UTF8: tty_feature = tty_feature::new("utf8", &[], term_flags::empty());
 
 /// Available terminal features.
-static TTY_FEATURES: [&tty_feature; 23] = [
+static TTY_FEATURES: [&tty_feature; 24] = [
     &TTY_FEATURE_256,
     &TTY_FEATURE_APPESC,
     &TTY_FEATURE_BPASTE,
@@ -259,6 +263,7 @@ static TTY_FEATURES: [&tty_feature; 23] = [
     &TTY_FEATURE_TITLE,
     &TTY_FEATURE_USSTYLE,
     &TTY_FEATURE_UTF8,
+    &TTY_FEATURE_PROGRAMSTATUS,
 ];
 
 /// Parse a features list, in which the bytes of `sep` split the names (and, as with `strsep`, an

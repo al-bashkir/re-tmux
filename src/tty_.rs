@@ -217,6 +217,7 @@ impl tty {
             start_timer: Timer::new(),
             clipboard_timer: Timer::new(),
             last_requests: 0,
+            program_status_last: None,
             sx: 0,
             sy: 0,
             xpixel: 0,
@@ -444,6 +445,7 @@ pub fn tty_block_maybe(tty: &mut tty) -> i32 {
     if let Some(out) = tty.out.as_mut() {
         out.drain(size);
     }
+    tty.program_status_last = None;
     tty.client_add_discarded(size);
 
     tty.discarded = 0;
@@ -697,6 +699,9 @@ pub fn tty_send_requests(tty: &mut tty) {
         if !tty.flags.intersects(tty_flags::TTY_HAVESYNC) {
             tty_puts_(tty, b"\x1b[?2026$p");
         }
+        if !tty.flags.intersects(tty_flags::TTY_HAVEPROGRAMSTATUS) {
+            tty_puts_(tty, b"\x1b]7501;?\x1b\\");
+        }
         tty_puts_(tty, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
         tty.flags |= tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG;
     } else {
@@ -748,6 +753,7 @@ pub fn tty_stop_tty(c: &mut client) {
     tty.start_timer.del();
     tty.clipboard_timer.del();
     tty.flags &= !(TTY_WINSIZE_FLAGS | tty_flags::TTY_WINSZAPPLY);
+    tty.program_status_last = None;
 
     tty.timer.del();
     tty.flags &= !tty_flags::TTY_BLOCK;
@@ -770,6 +776,9 @@ pub fn tty_stop_tty(c: &mut client) {
     };
     if sys::tcsetattr(fd, libc::TCSANOW, &tty.tio).is_err() {
         return;
+    }
+    if tty.term().flags.intersects(term_flags::TERM_PROGRAMSTATUS) {
+        tty_raw(fd, b"\x1b]7501;state=clear\x1b\\");
     }
 
     // A sync can be open while a redraw is deferred: without its end the terminal stays frozen.
@@ -838,6 +847,7 @@ pub fn tty_close(c: &mut client) {
     tty_stop_tty(c);
 
     let tty = &mut c.tty;
+    tty.flags &= !tty_flags::TTY_HAVEPROGRAMSTATUS;
     if tty.flags.intersects(tty_flags::TTY_OPENED) {
         tty.in_ = None;
         tty.event_in = None;
@@ -1086,6 +1096,40 @@ pub fn tty_set_title(tty: &mut tty, title: &[u8]) {
 pub fn tty_set_progress_bar(tty: &mut tty, pb: progress_bar) {
     if tty.has(tty_code_code::TTYC_SPB) {
         tty_putcode_ii(tty, tty_code_code::TTYC_SPB, pb.state as i32, pb.progress);
+    }
+}
+
+/// Give the terminal the program status (OSC 7501), if it takes one and does not have it yet.
+pub fn tty_set_program_status(tty: &mut tty, status: Option<&program_status>) {
+    if !tty.flags.intersects(tty_flags::TTY_STARTED)
+        || tty.flags.intersects(tty_flags::TTY_BLOCK)
+        || !tty.term().flags.intersects(term_flags::TERM_PROGRAMSTATUS)
+    {
+        return;
+    }
+
+    let mut frame = b"\x1b]7501;state=".to_vec();
+    match status {
+        None => frame.extend_from_slice(b"clear"),
+        Some(status) => {
+            frame.extend_from_slice(status.state.as_bytes());
+            for (key, value) in [(":kind=", &status.kind), (":app=", &status.name)] {
+                if let Some(value) = value {
+                    frame.extend_from_slice(key.as_bytes());
+                    frame.extend_from_slice(value.as_bytes());
+                }
+            }
+            if let Some(message) = &status.message {
+                frame.extend_from_slice(b":msg=");
+                frame.extend_from_slice(&b64_ntop(message.as_bytes()));
+            }
+        }
+    }
+    frame.extend_from_slice(b"\x1b\\");
+
+    if tty.program_status_last.as_ref() != Some(&frame) {
+        tty_puts_(tty, &frame);
+        tty.program_status_last = Some(frame);
     }
 }
 

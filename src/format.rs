@@ -2351,6 +2351,36 @@ pub fn format_cb_pane_pb_state(ft: &format_tree) -> format_table_type {
     .unwrap_or_default()
 }
 
+/// A field of the program status of the pane, or none without one.
+fn format_pane_program(
+    ft: &format_tree,
+    field: impl FnOnce(&program_status) -> Option<String>,
+) -> format_table_type {
+    ft.with_pane(|wp| wp.program.as_deref().and_then(field))
+        .flatten()
+        .map_or(format_table_type::None, Into::into)
+}
+
+/// Callback for `pane_program_kind`.
+pub fn format_cb_pane_program_kind(ft: &format_tree) -> format_table_type {
+    format_pane_program(ft, |p| p.kind.clone())
+}
+
+/// Callback for `pane_program_message`.
+pub fn format_cb_pane_program_message(ft: &format_tree) -> format_table_type {
+    format_pane_program(ft, |p| p.message.clone())
+}
+
+/// Callback for `pane_program_name`.
+pub fn format_cb_pane_program_name(ft: &format_tree) -> format_table_type {
+    format_pane_program(ft, |p| p.name.clone())
+}
+
+/// Callback for `pane_program_state`.
+pub fn format_cb_pane_program_state(ft: &format_tree) -> format_table_type {
+    format_pane_program(ft, |p| Some(p.state.to_string()))
+}
+
 /// Callback for `pane_pid`.
 pub fn format_cb_pane_pid(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
@@ -3212,6 +3242,10 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_pipe", format_cb_pane_pipe),
     format_table_entry::safe("pane_pipe_pid", format_cb_pane_pipe_pid),
     format_table_entry::safe("pane_private_modes", format_cb_pane_private_modes),
+    format_table_entry::safe("pane_program_kind", format_cb_pane_program_kind),
+    format_table_entry::safe("pane_program_message", format_cb_pane_program_message),
+    format_table_entry::safe("pane_program_name", format_cb_pane_program_name),
+    format_table_entry::safe("pane_program_state", format_cb_pane_program_state),
     format_table_entry::safe("pane_right", format_cb_pane_right),
     format_table_entry::safe("pane_search_string", format_cb_pane_search_string),
     format_table_entry::safe("pane_start_command", format_cb_start_command),

@@ -3278,6 +3278,7 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
             server_client_set_path(id);
         }
         server_client_set_progress_bar(id);
+        server_client_set_program_status(id);
         redraw_screen_id(id);
     }
 
@@ -3346,6 +3347,36 @@ pub fn server_client_set_path(id: ClientId) {
             tty_set_path(&mut c.tty, &path);
         }
     });
+}
+
+/// Give the terminal of a client the program status of the pane, or no status without a pane.
+fn server_client_send_program_status(id: ClientId, wp: Option<PaneId>) {
+    let Some((flags, session)) = client_flags_and_session(id) else {
+        return;
+    };
+    if session.is_none() || flags.intersects(client_flag::CONTROL | CLIENT_UNATTACHEDFLAGS) {
+        return;
+    }
+    let status = wp
+        .and_then(|wp| with_state(|st| st.panes.with_any(wp, |p| p.program.clone())))
+        .flatten();
+    client_update(id, |c| {
+        tty_set_program_status(&mut c.tty, status.as_deref());
+    });
+}
+
+/// Set the program status of the terminal of a client from its active pane.
+pub fn server_client_set_program_status(id: ClientId) {
+    server_client_send_program_status(id, client_window(id).and_then(window_active_id));
+}
+
+/// Give a status change to the clients that show the pane as the active pane.
+pub fn server_client_program_status_changed(wp: PaneId) {
+    for c in all_client_ids() {
+        if client_window(c).and_then(window_active_id) == Some(wp) {
+            server_client_send_program_status(c, Some(wp));
+        }
+    }
 }
 
 /// Set client progress bar: the one of the active pane of the current window.

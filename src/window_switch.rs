@@ -25,6 +25,8 @@ const WINDOW_SWITCH_DEFAULT_FORMAT: &str = concat!(
     "#[dim]#{session_name}:#{window_index}#{window_flags}#[default] ",
     "#[dim]#{pane_current_command}#[default] ",
     "#[dim]#{?#{!=:#{pane_title},#{host_short}},#{pane_title},}#[default]",
+    "#{?pane_program_state, #[dim]#{q/e:pane_program_name} #{pane_program_state}",
+    "#{?pane_program_kind, (#{q/e:pane_program_kind}),}#[default],}",
     ",",
     "#{session_name} ",
     "#[dim]#{session_windows} windows#[default] ",
