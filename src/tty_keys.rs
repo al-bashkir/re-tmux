@@ -969,21 +969,27 @@ fn tty_keys_partial_paste_end(buf: &[u8]) -> bool {
     !buf.is_empty() && buf.len() < PASTE_END.len() && PASTE_END.starts_with(buf)
 }
 
-/// Look up the key at the start of `buf`: the key and its size. `expired` is true when the timer
-/// of an incomplete key has run out, so that the start of a longer key is a key as it is.
-fn tty_keys_next1(tty: &mut tty, buf: &[u8], expired: bool) -> Reply<(key_code, usize)> {
+/// Look up the reply or key at the start of `buf`. `expired` is true when the timer of an
+/// incomplete key has run out, so that the start of a longer key is a key as it is.
+fn tty_keys_next1(c: &mut client, buf: &[u8], expired: bool) -> Reply<KeyParse> {
     let Some(&first) = buf.first() else {
         return Err(Stop::No);
     };
 
-    // log_debug!("{}: next key is {} (%.*s) (expired=%d)", _b(client_name_of(&(*c).name)), len, len as i32, buf, expired);
+    // Is this a terminal reply, mouse event or extended key?
+    match tty_keys_reply(c, buf) {
+        Ok(parsed) => return Ok(parsed),
+        Err(Stop::Partial) if !expired => return Err(Stop::Partial),
+        Err(_) => (),
+    }
 
     // Is this a known key?
+    let tty = &mut c.tty;
     let (matched, tk) = tty_keys_find(&mut tty.key_tree, buf);
-    if let Some(tk) = tk
+    if let Some(tk) = &tk
         && tk.key != KEYC_UNKNOWN
     {
-        let mut tk1 = Some(&*tk);
+        let mut tk1 = Some(&**tk);
         while let Some(k) = tk1 {
             log_debug!(
                 "{}: keys in list: %#{}",
@@ -995,13 +1001,27 @@ fn tty_keys_next1(tty: &mut tty, buf: &[u8], expired: bool) -> Reply<(key_code, 
         if tk.next.is_some() && !expired {
             return Err(Stop::Partial);
         }
+        // A key with an implied Meta already includes its Escape, and focus and theme reports
+        // never have a Meta modifier.
         let key = tk.key;
-        if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
-            tty.flags |= tty_flags::TTY_BRACKETPASTE;
-        } else if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
-            tty.flags &= !tty_flags::TTY_BRACKETPASTE;
-        }
-        return Ok((key, matched));
+        let no_meta = key & KEYC_IMPLIED_META != 0
+            || [
+                keyc::KEYC_FOCUS_IN,
+                keyc::KEYC_FOCUS_OUT,
+                keyc::KEYC_REPORT_DARK_THEME,
+                keyc::KEYC_REPORT_LIGHT_THEME,
+            ]
+            .into_iter()
+            .any(|k| key == k as u64);
+        return Ok(KeyParse {
+            no_meta,
+            ..KeyParse::key(key, matched)
+        });
+    }
+
+    // Is this the start of a known key?
+    if tk.is_some() && !expired {
+        return Err(Stop::Partial);
     }
 
     // Is this valid UTF-8?
@@ -1027,8 +1047,7 @@ fn tty_keys_next1(tty: &mut tty, buf: &[u8], expired: bool) -> Reply<(key_code, 
             return Err(Stop::No);
         }
 
-        // log_debug!("{}: UTF-8 key %.*s %#llx".as_ptr(), (*c).name, ud.size as i32, ud.data, *key);
-        return Ok((uc as u64, size));
+        return Ok(KeyParse::key(uc as u64, size));
     }
 
     Err(Stop::No)
@@ -1637,293 +1656,274 @@ fn tty_keys_winsz(tty: &mut tty, buf: &[u8]) -> Reply<usize> {
     }
 }
 
-/// What the start of the input of a terminal is.
-enum Step {
-    /// The start of a key or of a reply: more input is needed.
-    Partial,
-    /// A key of `size` bytes (`KEYC_UNKNOWN` for a reply of the terminal that was handled), with
-    /// its mouse event if it is a mouse key.
-    Key {
-        key: key_code,
-        size: usize,
-        m: mouse_event,
-    },
-    /// `size` bytes that are used and make no key.
-    Discard { size: usize },
+/// A reply of the terminal. It is found without side effects (`check`) and applied when it is
+/// complete and not part of a longer key (`apply`).
+#[derive(Clone, Copy)]
+enum ReplyKind {
+    Clipboard,
+    Sync,
+    DeviceAttributes,
+    DeviceAttributes2,
+    ExtendedDeviceAttributes,
+    Colours,
+    Palette,
+    WindowSize,
 }
 
-/// Look at the start of `input`: a reply of the terminal (when `replies` is true), a mouse event,
-/// a key or the start of one. `expired` is true when the timer of an incomplete key has run out,
-/// so that the start of a longer key is a key as it is. The effects of a reply on the terminal
-/// are done here, except for what looks a client up by its ID: that goes to `effects`, which the
-/// caller runs when the client is not borrowed any more. The key is not given to the client.
-///
-/// The client is borrowed: the code that this runs reads no client by its ID. It is the parsers
-/// below, `tty_update_features`, `tty_set_size`, `tty_invalidate`, the options, and the table of
-/// requests of a pane (`input_client_has_requests`, which reads that table only).
-fn tty_keys_parse(
+impl ReplyKind {
+    /// The replies in the order they are looked for.
+    const ALL: [ReplyKind; 8] = [
+        ReplyKind::Clipboard,
+        ReplyKind::Sync,
+        ReplyKind::DeviceAttributes,
+        ReplyKind::DeviceAttributes2,
+        ReplyKind::ExtendedDeviceAttributes,
+        ReplyKind::Colours,
+        ReplyKind::Palette,
+        ReplyKind::WindowSize,
+    ];
+
+    /// The size of this reply at the start of `buf`. A reply that the terminal has given already,
+    /// or that was not asked for, is not one.
+    fn check(self, tty: &tty, buf: &[u8]) -> Reply<usize> {
+        let have = |flag| {
+            if tty.flags.intersects(flag) {
+                Err(Stop::No)
+            } else {
+                Ok(())
+            }
+        };
+        match self {
+            ReplyKind::Clipboard => tty_keys_clipboard_parse(buf).map(|r| r.size),
+            ReplyKind::Sync => {
+                have(tty_flags::TTY_HAVESYNC)?;
+                tty_keys_sync_parse(buf).map(|(size, _)| size)
+            }
+            ReplyKind::DeviceAttributes => {
+                have(tty_flags::TTY_HAVEDA)?;
+                tty_keys_da_parse(buf, b'?').map(|(size, _)| size)
+            }
+            ReplyKind::DeviceAttributes2 => {
+                have(tty_flags::TTY_HAVEDA2)?;
+                tty_keys_da_parse(buf, b'>').map(|(size, _)| size)
+            }
+            ReplyKind::ExtendedDeviceAttributes => {
+                have(tty_flags::TTY_HAVEXDA)?;
+                tty_keys_xda_parse(buf).map(|(size, _)| size)
+            }
+            ReplyKind::Colours => tty_keys_colours_parse(buf).map(|r| r.size),
+            ReplyKind::Palette => match tty_keys_palette_parse(buf) {
+                palette_parse::No => Err(Stop::No),
+                palette_parse::Partial => Err(Stop::Partial),
+                palette_parse::Yes { size, .. } => Ok(size),
+            },
+            ReplyKind::WindowSize => {
+                if !tty.flags.intersects(tty_flags::TTY_WINSIZEQUERY) {
+                    return Err(Stop::No);
+                }
+                match tty_keys_winsz_parse(buf)? {
+                    WinszReply::Chars { size, .. } | WinszReply::Pixels { size, .. } => Ok(size),
+                    WinszReply::Unknown(text) => {
+                        log_debug!(
+                            "{}: unrecognized window size sequence: {}",
+                            _b(client_name_of(&tty.name)),
+                            _b(&text)
+                        );
+                        Err(Stop::No)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Do what this complete reply at the start of `buf` says, except for what looks a client up
+    /// by its ID: that goes to `effects`, which the caller runs when the client is not borrowed
+    /// any more.
+    fn apply(self, c: &mut client, buf: &[u8], effects: &mut Vec<Effect>) {
+        // `check` found the reply, so the handlers cannot fail.
+        let _ = match self {
+            ReplyKind::Clipboard => tty_keys_clipboard(c, buf, effects),
+            ReplyKind::Sync => tty_keys_sync(c, buf),
+            ReplyKind::DeviceAttributes => tty_keys_device_attributes(c, buf),
+            ReplyKind::DeviceAttributes2 => tty_keys_device_attributes2(c, buf),
+            ReplyKind::ExtendedDeviceAttributes => tty_keys_extended_device_attributes(c, buf),
+            ReplyKind::Colours => {
+                let bg = c.tty.bg;
+                let reply = tty_keys_colours_reply(&mut c.tty, buf);
+                effects.push(Effect::Theme {
+                    session: c.session,
+                    colours: c.tty.bg != bg,
+                });
+                reply
+            }
+            ReplyKind::Palette => tty_keys_palette(buf, effects),
+            ReplyKind::WindowSize => tty_keys_winsz(&mut c.tty, buf),
+        };
+    }
+}
+
+/// What a `KeyParse` has besides the key.
+enum Parsed {
+    Key,
+    Mouse(mouse_event),
+    Reply(ReplyKind),
+}
+
+/// A key or a reply of the terminal at the start of the input.
+struct KeyParse {
+    /// The key: `KEYC_UNKNOWN` for a reply and for a mouse sequence that is dropped.
+    key: key_code,
+    /// The number of bytes of the input that it uses.
+    size: usize,
+    what: Parsed,
+    /// An Escape before it is a key of its own, not the Meta modifier.
+    no_meta: bool,
+}
+
+impl KeyParse {
+    fn key(key: key_code, size: usize) -> Self {
+        KeyParse {
+            key,
+            size,
+            what: Parsed::Key,
+            no_meta: false,
+        }
+    }
+}
+
+/// Look for a terminal reply, mouse event or extended key. These sequences carry their own
+/// modifiers, so none can follow an Escape as a Meta prefix.
+fn tty_keys_reply(c: &client, buf: &[u8]) -> Reply<KeyParse> {
+    let no_meta = |key, size, what| KeyParse {
+        key,
+        size,
+        what,
+        no_meta: true,
+    };
+
+    for kind in ReplyKind::ALL {
+        match kind.check(&c.tty, buf) {
+            Ok(size) => return Ok(no_meta(KEYC_UNKNOWN, size, Parsed::Reply(kind))),
+            Err(Stop::No) => (),
+            Err(Stop::Partial) => return Err(Stop::Partial),
+        }
+    }
+
+    let mut m = mouse_event::default();
+    match tty_keys_mouse(&c.tty, buf, &mut m) {
+        Ok(Mouse::Event(size)) => {
+            return Ok(no_meta(keyc::KEYC_MOUSE as u64, size, Parsed::Mouse(m)));
+        }
+        Ok(Mouse::Dropped(size)) => return Ok(no_meta(KEYC_UNKNOWN, size, Parsed::Key)),
+        Err(Stop::No) => (),
+        Err(Stop::Partial) => return Err(Stop::Partial),
+    }
+
+    tty_keys_extended_key(&c.tty, buf).map(|(size, key)| no_meta(key, size, Parsed::Key))
+}
+
+/// Look at the start of `input`: a reply of the terminal, a mouse event, a key, or none if it is
+/// the start of one and more input is needed. `expired` is true when the timer of an incomplete
+/// key has run out, so that the start of a longer key is a key as it is. Nothing is changed: see
+/// `tty_keys_apply`.
+fn tty_keys_parse(c: &mut client, input: &[u8], expired: bool) -> Option<KeyParse> {
+    match tty_keys_next1(c, input, expired) {
+        Ok(parsed) => return Some(parsed),
+        Err(Stop::Partial) => return None,
+        Err(Stop::No) => (),
+    }
+
+    // If not a complete key, look for key with an escape prefix (meta modifier).
+    if input.first() == Some(&b'\x1b')
+        && let Some(rest) = input.get(1..).filter(|rest| !rest.is_empty())
+    {
+        // Look for a key without the escape.
+        match tty_keys_next1(c, rest, expired) {
+            Ok(mut parsed) => {
+                if parsed.no_meta {
+                    // We want the escape key as well as the xterm key, because the xterm
+                    // sequence implicitly includes the escape (so if we see \x1b\x1b[1;3D we
+                    // know it is an Escape followed by M-Left, not just M-Left). The same
+                    // applies to terminal replies, mouse events and extended keys.
+                    return Some(KeyParse::key(b'\x1b' as u64, 1));
+                }
+                parsed.key |= KEYC_META;
+                parsed.size += 1;
+                return Some(parsed);
+            }
+            Err(Stop::Partial) => return None,
+            Err(Stop::No) => (),
+        }
+    }
+
+    // At this point, we know the key is not partial (with or without escape). So pass it through
+    // even if the timer has not expired.
+    let (mut key, size) = match *input {
+        [b'\x1b', second, ..] => (second as u64 | KEYC_META, 2),
+        [first, ..] => (first as u64, 1),
+        [] => return None,
+    };
+
+    // C-Space is special.
+    if (key & KEYC_MASK_KEY) == c0::C0_NUL as u64 {
+        key = b' ' as u64 | KEYC_CTRL | (key & KEYC_META);
+    }
+
+    // Check for backspace key using termios VERASE - the terminfo kbs entry is extremely
+    // unreliable, so cannot be safely used. termios should have a better idea.
+    let bspace: libc::cc_t = c.tty.tio.c_cc[libc::VERASE];
+    if bspace != libc::_POSIX_VDISABLE {
+        if key == bspace as u64 {
+            log_debug!("{}: key {:#x} is BSpace", _b(client_name_of(&c.name)), key);
+            key = keyc::KEYC_BSPACE as u64;
+        }
+        if key == (bspace as u64 | KEYC_META) {
+            log_debug!(
+                "{}: key {:#x} is M-BSpace",
+                _b(client_name_of(&c.name)),
+                key
+            );
+            key = keyc::KEYC_BSPACE as u64 | KEYC_META;
+        }
+    }
+
+    // Fix up all C0 control codes that don't have a dedicated key into corresponding Ctrl keys.
+    // Convert characters in the A-Z range into lowercase, so ^A becomes a|CTRL.
+    let mut onlykey = key & KEYC_MASK_KEY;
+    if onlykey < 0x20
+        && onlykey != c0::C0_HT as u64
+        && onlykey != c0::C0_CR as u64
+        && onlykey != c0::C0_ESC as u64
+    {
+        onlykey |= 0x40;
+        if onlykey >= b'A' as u64 && onlykey <= b'Z' as u64 {
+            onlykey |= 0x20;
+        }
+        key = onlykey | KEYC_CTRL | (key & KEYC_META);
+    }
+
+    Some(KeyParse::key(key, size))
+}
+
+/// Apply a complete key or reply at the start of `input`: the terminal reply, or the last mouse
+/// state. It gives the mouse event of the key.
+fn tty_keys_apply(
     c: &mut client,
     input: &[u8],
-    replies: bool,
-    expired: bool,
+    what: Parsed,
     effects: &mut Vec<Effect>,
-) -> Step {
-    let mut size: usize;
-    let mut key: key_code;
-    let mut onlykey: key_code;
-    let mut m = mouse_event::default();
-    let bg = c.tty.bg;
-
-    'discard_key: {
-        'complete_key: {
-            'partial_key: {
-                if replies {
-                    // Is this a clipboard response?
-                    match tty_keys_clipboard(c, input, effects) {
-                        Ok(n) => {
-                            // yes
-                            size = n;
-                            key = KEYC_UNKNOWN;
-                            break 'complete_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => break 'partial_key,
-                    }
-
-                    // Is this a synchronized update mode response?
-                    match tty_keys_sync(c, input) {
-                        Ok(n) => {
-                            // yes
-                            size = n;
-                            key = KEYC_UNKNOWN;
-                            break 'complete_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => break 'partial_key,
-                    }
-
-                    // Is this a primary device attributes response?
-                    match tty_keys_device_attributes(c, input) {
-                        Ok(n) => {
-                            // yes
-                            size = n;
-                            key = KEYC_UNKNOWN;
-                            break 'complete_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => break 'partial_key,
-                    }
-
-                    // Is this a secondary device attributes response?
-                    match tty_keys_device_attributes2(c, input) {
-                        Ok(n) => {
-                            // yes
-                            size = n;
-                            key = KEYC_UNKNOWN;
-                            break 'complete_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => break 'partial_key,
-                    }
-
-                    // Is this an extended device attributes response?
-                    match tty_keys_extended_device_attributes(c, input) {
-                        Ok(n) => {
-                            // yes
-                            size = n;
-                            key = KEYC_UNKNOWN;
-                            break 'complete_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => break 'partial_key,
-                    }
-
-                    // Is this a colours response?
-                    match tty_keys_colours_reply(&mut c.tty, input) {
-                        Ok(n) => {
-                            // yes
-                            size = n;
-                            key = KEYC_UNKNOWN;
-                            effects.push(Effect::Theme {
-                                session: c.session,
-                                colours: c.tty.bg != bg,
-                            });
-                            break 'complete_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => {
-                            effects.push(Effect::Theme {
-                                session: c.session,
-                                colours: c.tty.bg != bg,
-                            });
-                            break 'partial_key;
-                        }
-                    }
-
-                    // Is this a palette response?
-                    match tty_keys_palette(input, effects) {
-                        Ok(n) => {
-                            // yes
-                            size = n;
-                            key = KEYC_UNKNOWN;
-                            break 'complete_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => break 'partial_key,
-                    }
-
-                    // Is this a mouse key press?
-                    match tty_keys_mouse(&mut c.tty, input, &mut m) {
-                        Ok(Mouse::Event(n)) => {
-                            // yes
-                            size = n;
-                            key = keyc::KEYC_MOUSE as u64;
-                            break 'complete_key;
-                        }
-                        Ok(Mouse::Dropped(n)) => {
-                            // yes, but we don't care.
-                            size = n;
-                            break 'discard_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => break 'partial_key,
-                    }
-
-                    // Is this an extended key press?
-                    match tty_keys_extended_key(&c.tty, input) {
-                        Ok((n, nkey)) => {
-                            // yes
-                            size = n;
-                            key = nkey;
-                            break 'complete_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => break 'partial_key,
-                    }
-
-                    // Check for window size query.
-                    match tty_keys_winsz(&mut c.tty, input) {
-                        Ok(n) => {
-                            // yes
-                            size = n;
-                            key = KEYC_UNKNOWN;
-                            break 'complete_key;
-                        }
-                        Err(Stop::No) => (), // no, or not valid
-                        Err(Stop::Partial) => break 'partial_key,
-                    }
-                } // if start
-
-                // Try to lookup complete key.
-                match tty_keys_next1(&mut c.tty, input, expired) {
-                    Ok((nkey, n)) => {
-                        // found
-                        key = nkey;
-                        size = n;
-                        break 'complete_key;
-                    }
-                    Err(Stop::Partial) => break 'partial_key,
-                    Err(Stop::No) => (),
-                }
-
-                // If not a complete key, look for key with an escape prefix (meta
-                // modifier).
-                if input.first() == Some(&b'\x1b')
-                    && let Some(rest) = input.get(1..).filter(|rest| !rest.is_empty())
-                {
-                    // Look for a key without the escape.
-                    match tty_keys_next1(&mut c.tty, rest, expired) {
-                        Ok((nkey, n)) => {
-                            // found
-                            key = nkey;
-                            size = n;
-                            if key & KEYC_IMPLIED_META != 0 {
-                                // We want the escape key as well as the xterm
-                                // key, because the xterm sequence implicitly
-                                // includes the escape (so if we see
-                                // \x1b\x1b[1;3D we know it is an Escape
-                                // followed by M-Left, not just M-Left).
-                                key = b'\x1b' as u64;
-                                size = 1;
-                                break 'complete_key;
-                            }
-                            key |= KEYC_META;
-                            size += 1;
-                            break 'complete_key;
-                        }
-                        // partial
-                        Err(Stop::Partial) => break 'partial_key,
-                        Err(Stop::No) => (),
-                    }
-                }
-
-                // At this point, we know the key is not partial (with or without
-                // escape). So pass it through even if the timer has not expired.
-                match *input {
-                    [b'\x1b', second, ..] => {
-                        key = second as u64 | KEYC_META;
-                        size = 2;
-                    }
-                    [first, ..] => {
-                        key = first as u64;
-                        size = 1;
-                    }
-                    [] => break 'partial_key,
-                }
-
-                // C-Space is special.
-                if (key & KEYC_MASK_KEY) == c0::C0_NUL as u64 {
-                    key = b' ' as u64 | KEYC_CTRL | (key & KEYC_META);
-                }
-
-                // Check for backspace key using termios VERASE - the terminfo
-                // kbs entry is extremely unreliable, so cannot be safely
-                // used. termios should have a better idea.
-                let bspace: libc::cc_t = c.tty.tio.c_cc[libc::VERASE];
-                if bspace != libc::_POSIX_VDISABLE {
-                    if key == bspace as u64 {
-                        log_debug!("{}: key {:#x} is BSpace", _b(client_name_of(&c.name)), key);
-                        key = keyc::KEYC_BSPACE as u64;
-                    }
-                    if key == (bspace as u64 | KEYC_META) {
-                        log_debug!(
-                            "{}: key {:#x} is M-BSpace",
-                            _b(client_name_of(&c.name)),
-                            key
-                        );
-                        key = keyc::KEYC_BSPACE as u64 | KEYC_META;
-                    }
-                }
-
-                // Fix up all C0 control codes that don't have a dedicated key into
-                // corresponding Ctrl keys. Convert characters in the A-Z range into
-                // lowercase, so ^A becomes a|CTRL.
-                onlykey = key & KEYC_MASK_KEY;
-                if onlykey < 0x20
-                    && onlykey != c0::C0_HT as u64
-                    && onlykey != c0::C0_CR as u64
-                    && onlykey != c0::C0_ESC as u64
-                {
-                    onlykey |= 0x40;
-                    if onlykey >= b'A' as u64 && onlykey <= b'Z' as u64 {
-                        onlykey |= 0x20;
-                    }
-                    key = onlykey | KEYC_CTRL | (key & KEYC_META);
-                }
-
-                break 'complete_key;
-            } // partial_key:
-            // log_debug("%s: partial key %.*s", (*c).name, len as i32, buf);
-            return Step::Partial;
+) -> mouse_event {
+    match what {
+        Parsed::Key => (),
+        Parsed::Mouse(m) => {
+            c.tty.mouse_last_x = m.x;
+            c.tty.mouse_last_y = m.y;
+            c.tty.mouse_last_b = m.b;
+            return m;
         }
-        // complete_key:
-        // log_debug("%s: complete key %.*s %#llx", (*c).name, (int)size, buf, key);
-        return Step::Key { key, size, m };
+        Parsed::Reply(kind) => kind.apply(c, input, effects),
     }
-    // discard_key:
-
-    // log_debug("%s: discard key %.*s %#llx", c->name, (int)size, buf, key);
-    Step::Discard { size }
+    mouse_event::default()
 }
 
 /// Start the timer of a key that is not complete. When it runs out, the start of the input is
@@ -2059,38 +2059,43 @@ fn tty_keys_scan_buffer(
         return 1;
     }
 
-    let (mut replies, mut expired) = (true, false);
-    let (key, size, m, copy) = loop {
-        match tty_keys_parse(c, input, replies, expired, effects) {
-            Step::Partial => {
-                // If timer is going, check for expiration.
-                if c.tty.flags.intersects(tty_flags::TTY_TIMER) {
-                    if c.tty.key_timer.initialized() && !c.tty.key_timer.pending() {
-                        (replies, expired) = (false, true);
-                        continue;
-                    }
-                    return 0;
-                }
-                tty_keys_start_timer(c, input);
-                return 0;
-            }
-            Step::Discard { size } => {
-                // Remove data from buffer.
-                in_.drain(size);
-                return 1;
-            }
-            Step::Key { key, size, m } => {
-                // Keep the bytes the key came from, so a paste can be written as received.
-                let copy: Option<std::rc::Rc<[u8]>> = (key != KEYC_UNKNOWN)
-                    .then(|| std::rc::Rc::from(input.get(..size).unwrap_or_default()));
-                break (key, size, m, copy);
-            }
+    let mut expired = false;
+    let parsed = loop {
+        if let Some(parsed) = tty_keys_parse(c, input, expired) {
+            break parsed;
         }
+        // If timer is going, check for expiration.
+        if c.tty.flags.intersects(tty_flags::TTY_TIMER) {
+            if c.tty.key_timer.initialized() && !c.tty.key_timer.pending() {
+                expired = true;
+                continue;
+            }
+            return 0;
+        }
+        tty_keys_start_timer(c, input);
+        return 0;
     };
+    let KeyParse {
+        key, size, what, ..
+    } = parsed;
 
     // Remove key timer.
     c.tty.key_timer.del();
     c.tty.flags &= !tty_flags::TTY_TIMER;
+
+    // Apply the terminal reply or the mouse state.
+    let m = tty_keys_apply(c, input, what, effects);
+
+    // Check for bracketed paste.
+    if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
+        c.tty.flags |= tty_flags::TTY_BRACKETPASTE;
+    } else if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
+        c.tty.flags &= !tty_flags::TTY_BRACKETPASTE;
+    }
+
+    // Keep the bytes the key came from, so a paste can be written as received.
+    let copy: Option<std::rc::Rc<[u8]>> =
+        (key != KEYC_UNKNOWN).then(|| std::rc::Rc::from(input.get(..size).unwrap_or_default()));
 
     // Remove data from buffer, as C does before the key goes to the client: the handler can
     // lose the client and its terminal.
@@ -2227,7 +2232,7 @@ enum Mouse {
 
 /// Handle mouse key input. The reply is the size of a mouse sequence, with its event in `m`, or
 /// that it is a mouse sequence that is dropped.
-fn tty_keys_mouse(tty: &mut tty, buf: &[u8], m: &mut mouse_event) -> Reply<Mouse> {
+fn tty_keys_mouse(tty: &tty, buf: &[u8], m: &mut mouse_event) -> Reply<Mouse> {
     let seq = tty_keys_mouse_parse(buf)?;
     log_debug!(
         "{}: {}: {}",
@@ -2243,7 +2248,7 @@ fn tty_keys_mouse(tty: &mut tty, buf: &[u8], m: &mut mouse_event) -> Reply<Mouse
         return Ok(Mouse::Dropped(seq.size));
     };
 
-    // Fill mouse event.
+    // Fill mouse event. The last mouse state is updated when the event is applied.
     m.lx = tty.mouse_last_x;
     m.x = e.x;
     m.ly = tty.mouse_last_y;
@@ -2252,11 +2257,6 @@ fn tty_keys_mouse(tty: &mut tty, buf: &[u8], m: &mut mouse_event) -> Reply<Mouse
     m.b = e.b;
     m.sgr_type = e.sgr_type as u32;
     m.sgr_b = e.sgr_b;
-
-    // Update last mouse state.
-    tty.mouse_last_x = e.x;
-    tty.mouse_last_y = e.y;
-    tty.mouse_last_b = e.b;
 
     Ok(Mouse::Event(seq.size))
 }
