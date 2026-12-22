@@ -1880,6 +1880,7 @@ pub fn window_copy_scroll(wp: PaneId, c: ClientId, my: u32, scroll_exit: bool) {
         return;
     };
     if let Some(w) = pane_window_id(wp) {
+        window_redraw_active_switch_id(w, wp);
         window_set_active_pane_id(w, wp, false);
     }
 

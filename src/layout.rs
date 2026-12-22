@@ -437,7 +437,6 @@ pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) {
                     } else {
                         sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
                     }
-                    p.flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
                 })
             });
         }
@@ -450,6 +449,9 @@ pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) {
             })
         });
         if moved == Some(true) {
+            if window_pane_scrollbar_reserve_id(wp) {
+                window_pane_set_flags_id(wp, window_pane_flags::PANE_REDRAWSCROLLBAR);
+            }
             changed = true;
         }
     }

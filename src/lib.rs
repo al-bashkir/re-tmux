@@ -1687,6 +1687,8 @@ struct window_pane {
     status_screen: screen,
     /// The dim of the border style that the status screen was built with.
     status_dim: u32,
+    /// The draw of damage that made the status screen last: it is made once per draw.
+    status_generation: u32,
 
     /// The modes of the pane, newest first (the first is the one that shows). The entries are in
     /// the table `modes` of the server state.
@@ -1754,6 +1756,15 @@ const WINDOW_ALERTFLAGS: window_flag = window_flag::BELL
     .union(window_flag::ACTIVITY)
     .union(window_flag::SILENCE);
 
+/// A damaged rectangle of a window, in cells of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct redraw_damage {
+    x: u32,
+    y: u32,
+    sx: u32,
+    sy: u32,
+}
+
 /// Window structure.
 #[repr(C)]
 struct window {
@@ -1816,6 +1827,9 @@ struct window {
 
     /// Increased when the layout changes, so the redraw scenes cached by clients are rebuilt.
     redraw_scene_generation: u64,
+
+    /// The rectangles of the window to draw again, not yet drawn (`redraw_damage_window`).
+    damage: Vec<redraw_damage>,
 
     /// The menu shown on the window.
     menu: Option<MenuId>,
@@ -2287,6 +2301,8 @@ struct tty {
     discarded: usize,
     /// The number of bytes that were added to the output (`client_written`).
     written: usize,
+    /// The length of the output when the synchronized update that is open began.
+    sync_offset: usize,
 
     tio: termios,
     cell: grid_cell,

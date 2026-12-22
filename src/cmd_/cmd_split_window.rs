@@ -414,8 +414,11 @@ pub fn cmd_split_window_mouse_move(c: ClientId, m: &mouse_event) {
     let xoff = xoff.clamp(0, i64::from(wsx)) as i32;
     let yoff = yoff.clamp(0, i64::from(wsy)) as i32;
 
+    let old = window_pane_place_id(wp);
     layout_set_pane_geometry(wp, layout_geometry { sx, sy, xoff, yoff });
     layout_fix_panes(w, None);
-    server_redraw_window_id(w);
+    if let Some(old) = old {
+        window_redraw_floating_pane(wp, old);
+    }
     server_redraw_window_borders_id(w);
 }

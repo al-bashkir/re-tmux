@@ -520,6 +520,7 @@ impl window {
             new_xpixel: 0,
             new_ypixel: 0,
             redraw_scene_generation: 0,
+            damage: Vec::new(),
             menu: None,
             menu_last_px: 0,
             menu_last_py: 0,
@@ -1220,7 +1221,8 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
     if modal.is_some() && modal != Some(wp) {
         return false;
     }
-    if window_is_zoomed_id(w) && !window_pane_is_visible_id(wp) {
+    let unzoomed = window_is_zoomed_id(w) && !window_pane_is_visible_id(wp);
+    if unzoomed {
         window_unzoom_id(w, true);
     }
     // The unzoom can change the active pane.
@@ -1252,7 +1254,15 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
     }
 
     tty_update_window_offset(w);
-    server_redraw_window_id(w);
+
+    // An unzoom moves every pane and needs a full redraw. Else only the borders and status of the
+    // old and new active pane look different.
+    if unzoomed {
+        server_redraw_window_id(w);
+    } else {
+        server_redraw_window_borders_id(w);
+        server_status_window_id(w);
+    }
     if notify {
         window_fire_pane_changed(w, wp, lastwp);
     }
@@ -1319,6 +1329,66 @@ pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
             None => break,
         }
     }
+}
+
+/// Record the damage of a floating pane at the given place, with its border and scrollbar.
+fn window_damage_floating_pane(
+    w: WindowId,
+    id: PaneId,
+    (xoff, yoff, sx, sy): (i32, i32, u32, u32),
+) {
+    let (mut sb_left, mut sb_right) = (0, 0);
+    if window_pane_scrollbar_reserve_id(id)
+        && let Some((left, width)) = with_state(|st| {
+            let left = st
+                .windows
+                .with_any(w, |win| win.sb_pos == PANE_SCROLLBARS_LEFT)?;
+            let width = st.panes.with_any(id, |p| {
+                p.scrollbar_style
+                    .width
+                    .saturating_add(p.scrollbar_style.pad)
+            })?;
+            Some((left, i64::from(width)))
+        })
+    {
+        if left {
+            sb_left = width;
+        } else {
+            sb_right = width;
+        }
+    }
+    let x0 = (i64::from(xoff) - 1 - sb_left).max(0);
+    let x1 = i64::from(xoff) + i64::from(sx) + sb_right;
+    let y0 = (i64::from(yoff) - 1).max(0);
+    let y1 = i64::from(yoff) + i64::from(sy);
+    if x1 >= x0 && y1 >= y0 {
+        let cells = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
+        redraw_damage_window(
+            w,
+            cells(x0),
+            cells(y0),
+            cells(x1 - x0 + 1),
+            cells(y1 - y0 + 1),
+        );
+    }
+}
+
+/// Draw the old area of a floating pane that moved or changed size, and its new one. `old` is the
+/// offset and size before: (xoff, yoff, sx, sy).
+pub fn window_redraw_floating_pane(id: PaneId, old: (i32, i32, u32, u32)) {
+    let Some(w) = pane_window_id(id) else {
+        return;
+    };
+    window_damage_floating_pane(w, id, old);
+    if let Some(new) = window_pane_place_id(id) {
+        window_damage_floating_pane(w, id, new);
+    }
+    server_status_window_id(w);
+}
+
+/// The offset and size of a pane: (xoff, yoff, sx, sy).
+pub fn window_pane_place_id(id: PaneId) -> Option<(i32, i32, u32, u32)> {
+    with_state(|st| st.panes.with_any(id, |p| (p.xoff, p.yoff, p.sx, p.sy)))
 }
 
 /// Does a floating pane, including its borders and scrollbar, overlap any cell of another pane,
@@ -2238,6 +2308,7 @@ impl window_pane {
             screen: ShownScreen::Base,
             base: screen::default(),
             status_screen: screen::default(),
+            status_generation: 0,
             status_dim: 0,
             modes: Vec::new(),
             searchstr: None,

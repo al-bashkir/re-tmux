@@ -332,9 +332,12 @@ pub fn cmd_join_pane_mouse_move(c: ClientId, m: &mouse_event) {
     if x != lx || y != ly {
         let xoff = (i64::from(lcg.xoff) + (x - lx)).clamp(0, i64::from(wsx)) as i32;
         let yoff = (i64::from(lcg.yoff) + (y - ly)).clamp(0, i64::from(wsy)) as i32;
+        let old = window_pane_place_id(wp);
         layout_set_pane_offsets(wp, xoff, yoff);
         layout_fix_panes(w, None);
-        server_redraw_window_id(w);
+        if let Some(old) = old {
+            window_redraw_floating_pane(wp, old);
+        }
         server_redraw_window_borders_id(w);
     }
 }

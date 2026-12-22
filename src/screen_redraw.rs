@@ -47,6 +47,7 @@
 
 use std::cmp::{max, min};
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::*;
 
@@ -1259,6 +1260,68 @@ pub fn redraw_invalidate_scene_id(w: WindowId) {
     });
 }
 
+/// With more damaged rectangles than this, they become one.
+const REDRAW_DAMAGE_MAX: usize = 16;
+
+/// Add a rectangle to the damage of a window of the size `(wsx, wsy)`: cut to the window, joined
+/// with one that it touches if the result is not much larger, and all joined if there are too many.
+fn redraw_add_damage(damage: &mut Vec<redraw_damage>, (wsx, wsy): (u32, u32), r: redraw_damage) {
+    let redraw_damage { x, y, sx, sy } = r;
+    if x >= wsx || y >= wsy {
+        return;
+    }
+    let (sx, sy) = (min(sx, wsx - x), min(sy, wsy - y));
+    if sx == 0 || sy == 0 {
+        return;
+    }
+    let join = |a: redraw_damage, b: redraw_damage| {
+        let (x, y) = (min(a.x, b.x), min(a.y, b.y));
+        redraw_damage {
+            x,
+            y,
+            sx: max(a.x + a.sx, b.x + b.sx) - x,
+            sy: max(a.y + a.sy, b.y + b.sy) - y,
+        }
+    };
+    let r = redraw_damage { x, y, sx, sy };
+    let area = |r: redraw_damage| u64::from(r.sx) * u64::from(r.sy);
+
+    for rd in damage.iter_mut() {
+        if x > rd.x + rd.sx || rd.x > x + sx || y > rd.y + rd.sy || rd.y > y + sy {
+            continue;
+        }
+        let both = join(r, *rd);
+        if area(both) > 2 * (area(r) + area(*rd)) {
+            continue;
+        }
+        *rd = both;
+        return;
+    }
+
+    damage.push(r);
+    if damage.len() > REDRAW_DAMAGE_MAX
+        && let Some(all) = damage.iter().copied().reduce(join)
+    {
+        damage.clear();
+        damage.push(all);
+    }
+}
+
+/// Record that a rectangle of a window must be drawn again (nothing happens if it is gone).
+pub fn redraw_damage_window(w: WindowId, x: u32, y: u32, sx: u32, sy: u32) {
+    with_state(|st| {
+        st.windows.with_mut_any(w, |win| {
+            let size = (win.sx, win.sy);
+            redraw_add_damage(&mut win.damage, size, redraw_damage { x, y, sx, sy });
+        })
+    });
+}
+
+/// Does the cached scene of a client show this window?
+pub fn redraw_client_has_window(cid: ClientId, w: WindowId) -> bool {
+    with_client(cid, |c| c.redraw_scene.as_ref().is_some_and(|s| s.w == w)) == Some(true)
+}
+
 /// Mark all cached redraw scenes as out of date.
 pub fn redraw_invalidate_all_scenes() {
     for w in all_window_ids().collect::<Vec<_>>() {
@@ -1852,25 +1915,38 @@ fn redraw_draw(cid: ClientId, wp: Option<PaneId>, mut flags: i32) {
     });
 }
 
+/// The size and place of a pane that has a prompt and is not empty.
+fn redraw_pane_prompt_place(id: PaneId) -> Option<(u32, u32, i32, i32)> {
+    with_state(|st| {
+        st.panes.with_any(id, |p| {
+            (p.prompt_id.is_some() && p.sx != 0 && p.sy != 0)
+                .then_some((p.sx, p.sy, p.xoff, p.yoff))
+        })
+    })
+    .flatten()
+}
+
+/// Build the screen of the prompt of a pane, one line of the width of the pane.
+fn redraw_make_pane_prompt(id: PaneId) -> Option<screen> {
+    let (prompt, psx, mut cursor) =
+        with_state(|st| st.panes.with_any(id, |p| (p.prompt_id, p.sx, p.prompt_cx)))?;
+    let prompt = prompt?;
+    let mut screen = screen_new(psx, 1, 0);
+    // The writer is stopped before the screen is drawn. The prompt code expands formats, so the
+    // pane is not held while it draws; the column of the cursor is stored after.
+    ScreenWriter::start(&mut screen).prompt(prompt, &mut cursor, 0, psx, 0);
+    with_state(|st| st.panes.with_mut_any(id, |p| p.prompt_cx = cursor));
+    Some(screen)
+}
+
 /// Draw the prompt of a pane over its content: on the last row of the pane, or the first one when
 /// the status line is at the top. The positions are signed, as a pane can be partly outside the
 /// part of the window that the client shows.
 fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
     let scene = dctx.scene;
-    let Some((prompt, psx, psy, pxoff, pyoff, mut cursor)) = with_state(|st| {
-        st.panes.with_any(id, |p| {
-            (p.prompt_id, p.sx, p.sy, p.xoff, p.yoff, p.prompt_cx)
-        })
-    }) else {
+    let Some((psx, psy, pxoff, pyoff)) = redraw_pane_prompt_place(id) else {
         return;
     };
-
-    let Some(prompt) = prompt else {
-        return;
-    };
-    if psx == 0 || psy == 0 {
-        return;
-    }
     let (ox, oy) = (scene.ox as i64, scene.oy as i64);
     let (sx, sy) = (scene.sx as i64, scene.sy as i64);
     let (xoff, wsx) = (pxoff as i64, psx as i64);
@@ -1903,11 +1979,9 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
         width = sx - px;
     }
 
-    let mut screen = screen_new(psx, 1, 0);
-    // The writer is stopped before the screen is drawn. The prompt code expands formats, so the
-    // pane is not held while it draws; the column of the cursor is stored after.
-    ScreenWriter::start(&mut screen).prompt(prompt, &mut cursor, 0, psx, 0);
-    with_state(|st| st.panes.with_mut_any(id, |p| p.prompt_cx = cursor));
+    let Some(mut screen) = redraw_make_pane_prompt(id) else {
+        return;
+    };
 
     // The first cell of the screen to draw, the line, the width, then where on the tty.
     dctx.draw_line(
@@ -1917,6 +1991,175 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
         None,
     );
     screen_free(&mut screen);
+}
+
+/// Make the status screen of a pane again for a draw of damage, once for the draw `generation`.
+fn redraw_damage_refresh_status(dctx: &redraw_draw_ctx, wp: PaneId, generation: u32) {
+    let done = with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            p.flags.intersects(window_pane_flags::PANE_NEWSTATUS)
+                && p.status_generation == generation
+        })
+    });
+    if done != Some(false) {
+        return;
+    }
+    let (width, spans) = redraw_pane_status_width(dctx.scene, wp);
+    if width != 0 {
+        window_make_pane_status(wp, dctx.cid, width, spans);
+        with_state(|st| {
+            st.panes.with_mut_any(wp, |p| {
+                p.flags |= window_pane_flags::PANE_NEWSTATUS;
+                p.status_generation = generation;
+            })
+        });
+    }
+}
+
+/// Draw the prompt of a pane over a damaged span of the pane.
+fn redraw_damage_draw_pane_prompt(dctx: &redraw_draw_ctx, span: &redraw_span, y: u32) {
+    let redraw_span_data::Pane { wp, px, py } = span.data else {
+        return;
+    };
+    let Some((psx, psy, ..)) = redraw_pane_prompt_place(wp) else {
+        return;
+    };
+    let prompt_y = if dctx.status_top { 0 } else { psy - 1 };
+    if py != prompt_y {
+        return;
+    }
+    let Some(mut screen) = redraw_make_pane_prompt(wp) else {
+        return;
+    };
+    if px < psx {
+        dctx.draw_line(
+            &screen,
+            (px, 0, min(span.width, psx - px)),
+            (span.x + dctx.sidebar, y),
+            None,
+        );
+    }
+    screen_free(&mut screen);
+}
+
+/// Draw the spans that a damaged rectangle of the scene (x, y, sx, sy) touches, each in full.
+fn redraw_draw_damage_rectangle(
+    dctx: &mut redraw_draw_ctx,
+    (x, y, sx, sy): (u32, u32, u32, u32),
+    generation: u32,
+) {
+    let scene = dctx.scene;
+    let hit = |span: &&redraw_span| span.x < x + sx && span.x + span.width > x;
+    let lines = || {
+        scene
+            .lines
+            .iter()
+            .enumerate()
+            .skip(y as usize)
+            .take(sy as usize)
+    };
+
+    for (yy, line) in lines() {
+        let cy = redraw_client_line(dctx, yy);
+        for (type_, spans) in line.spans.iter().enumerate() {
+            if type_ == REDRAW_SPAN_STATUS {
+                continue;
+            }
+            for span in spans.iter().filter(hit) {
+                redraw_draw_span(dctx, span, cy);
+            }
+        }
+    }
+
+    // Prompts and pane status lines last.
+    for (yy, line) in lines() {
+        let cy = redraw_client_line(dctx, yy);
+        for span in line.spans[REDRAW_SPAN_PANE].iter().filter(hit) {
+            redraw_damage_draw_pane_prompt(dctx, span, cy);
+        }
+        for span in line.spans[REDRAW_SPAN_STATUS].iter().filter(hit) {
+            if let redraw_span_data::Status { wp, .. } = span.data {
+                redraw_damage_refresh_status(dctx, wp, generation);
+                redraw_draw_span(dctx, span, cy);
+            }
+        }
+    }
+}
+
+/// Draw the images of the panes that a damaged rectangle of the window touches: the text that was
+/// drawn there covers them.
+#[cfg(feature = "sixel")]
+fn redraw_damage_images(cid: ClientId, w: WindowId, damage: &[redraw_damage]) {
+    for wp in window_pane_ids_of(w, PaneList::Panes) {
+        let Some((x, y, sx, sy)) = with_state(|st| {
+            st.panes.with_any(wp, |p| {
+                let (x, y) = (i64::from(p.xoff), i64::from(p.yoff));
+                (x, y, i64::from(p.sx), i64::from(p.sy))
+            })
+        }) else {
+            continue;
+        };
+        let touched = damage.iter().any(|rd| {
+            i64::from(rd.x) < x + sx
+                && i64::from(rd.x + rd.sx) > x
+                && i64::from(rd.y) < y + sy
+                && i64::from(rd.y + rd.sy) > y
+        });
+        if touched && window_pane_is_visible_id(wp) {
+            tty_draw_images(cid, wp);
+        }
+    }
+}
+
+/// Draw the damage of the window of a client (nothing happens if there is none).
+pub fn redraw_client_damage(cid: ClientId) {
+    static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+    let Some(w) = redraw_client_window(cid) else {
+        return;
+    };
+    // The draw runs server code, so it works on a copy.
+    let Some(damage) = with_state(|st| {
+        st.windows.with_any(w, |win| {
+            (!win.damage.is_empty()).then(|| win.damage.clone())
+        })
+    })
+    .flatten() else {
+        return;
+    };
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+
+    let Some(scene) = redraw_get_scene(cid) else {
+        return;
+    };
+    if let Some(mut dctx) = redraw_set_draw_context(cid, &scene)
+        && let Some((ox, oy, sx, sy)) = redraw_get_window_offset(cid)
+    {
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            with_state(|st| {
+                st.panes.with_mut_any(wp, |p| {
+                    p.border_gc_set = 0;
+                    p.active_border_gc_set = 0;
+                })
+            });
+        }
+        dctx.start();
+        for rd in &damage {
+            let (x0, y0) = (max(rd.x, ox), max(rd.y, oy));
+            let x1 = min(rd.x + rd.sx, ox.saturating_add(sx));
+            let y1 = min(rd.y + rd.sy, oy.saturating_add(sy));
+            if x0 < x1 && y0 < y1 {
+                let r = (x0 - ox, y0 - oy, x1 - x0, y1 - y0);
+                redraw_draw_damage_rectangle(&mut dctx, r, generation);
+            }
+        }
+        #[cfg(feature = "sixel")]
+        redraw_damage_images(cid, w, &damage);
+    }
+    with_state(|st| {
+        st.clients
+            .with_mut_any(cid, |c| c.redraw_scene = Some(scene))
+    });
 }
 
 /// End the synchronized update of a pane and clear what is dirty in it.
@@ -2487,6 +2730,37 @@ mod tests {
             scene.invalid_reason(scene.w, 3, (5, 6, 80, 24)),
             Some("size changed")
         );
+    }
+
+    fn rect(x: u32, y: u32, sx: u32, sy: u32) -> redraw_damage {
+        redraw_damage { x, y, sx, sy }
+    }
+
+    #[test]
+    fn damage_is_cut_joined_and_limited() {
+        let size = (80, 24);
+        let mut d = Vec::new();
+
+        redraw_add_damage(&mut d, size, rect(80, 0, 1, 1));
+        redraw_add_damage(&mut d, size, rect(0, 0, 0, 1));
+        assert!(d.is_empty());
+        redraw_add_damage(&mut d, size, rect(70, 20, 20, 10));
+        assert_eq!(d, [rect(70, 20, 10, 4)]);
+
+        // Rectangles that touch become one, unless it is more than twice their size.
+        d.clear();
+        redraw_add_damage(&mut d, size, rect(0, 0, 10, 2));
+        redraw_add_damage(&mut d, size, rect(10, 0, 10, 2));
+        assert_eq!(d, [rect(0, 0, 20, 2)]);
+        redraw_add_damage(&mut d, size, rect(0, 2, 1, 20));
+        assert_eq!(d, [rect(0, 0, 20, 2), rect(0, 2, 1, 20)]);
+
+        // The 17th separate rectangle makes one of all.
+        d.clear();
+        for i in 0..17 {
+            redraw_add_damage(&mut d, size, rect(i * 3, i, 1, 1));
+        }
+        assert_eq!(d, [rect(0, 0, 49, 17)]);
     }
 
     #[test]

@@ -401,6 +401,7 @@ mod tests {
             new_xpixel: 0,
             new_ypixel: 0,
             redraw_scene_generation: 0,
+            damage: Vec::new(),
             menu: None,
             menu_last_px: 0,
             menu_last_py: 0,

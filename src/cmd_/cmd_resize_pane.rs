@@ -381,6 +381,7 @@ pub fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
         return;
     }
 
+    let old = window_pane_place_id(wp);
     layout_set_pane_geometry(
         wp,
         layout_geometry {
@@ -391,7 +392,9 @@ pub fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
         },
     );
     layout_fix_panes(w, None);
-    server_redraw_window_id(w);
+    if let Some(old) = old {
+        window_redraw_floating_pane(wp, old);
+    }
     server_redraw_window_borders_id(w);
 }
 

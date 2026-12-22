@@ -245,6 +245,7 @@ impl tty {
             timer: Timer::new(),
             discarded: 0,
             written: 0,
+            sync_offset: 0,
             tio: sys::termios_zeroed(),
             cell: grid_cell::ZERO,
             last_cell: grid_cell::ZERO,
@@ -1599,7 +1600,8 @@ pub fn tty_redraw_region(c: &mut client, ctx: &tty_ctx, s: &screen) {
             "tty_redraw_region: {} large region redraw",
             c.tty.client_name()
         );
-        ctx.target.redraw();
+        ctx.target
+            .redraw(ctx.orupper, (ctx.orlower + 1).saturating_sub(ctx.orupper));
         return;
     }
 
@@ -2106,6 +2108,7 @@ pub fn tty_sync_start(tty: &mut tty) {
         return;
     }
     tty.flags |= tty_flags::TTY_SYNCING;
+    tty.sync_offset = tty.out_len();
 
     if tty.has(tty_code_code::TTYC_SYNC) {
         // log_debug("%s sync start", (*tty.client).name);
@@ -2152,19 +2155,14 @@ pub fn tty_client_ready(ctx: &tty_ctx, c: &client) -> bool {
 }
 
 impl TtyTarget {
-    /// Mark the object for a full redraw (what a command does when it cannot draw only a part).
-    /// An object that is gone is not marked. The pane is marked in the table of panes, so no pane
-    /// may be in a scope of its table when this runs.
-    pub fn redraw(self) {
+    /// Draw the lines `py` to `py + ny` of the object again (what a command does when it cannot
+    /// draw only a part). Nothing happens if the object is gone. The pane and its window are read
+    /// in their tables, so neither may be in a scope of its table when this runs.
+    pub fn redraw(self, py: u32, ny: u32) {
         match self {
             TtyTarget::None => {}
-            TtyTarget::Pane(id) => {
-                with_state(|st| {
-                    st.panes
-                        .with_mut_any(id, |wp| wp.flags |= window_pane_flags::PANE_REDRAW)
-                });
-            }
-            TtyTarget::PaneSync(id) => screen_write_sync_redraw(id),
+            TtyTarget::Pane(id) => screen_write_damage_lines(id, py, ny),
+            TtyTarget::PaneSync(id) => screen_write_sync_redraw(id, py, ny),
             #[cfg(feature = "sixel")]
             TtyTarget::PaneImage(_) => {}
         }
@@ -2505,7 +2503,7 @@ pub fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) 
     let tty = &mut c.tty;
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
-        ctx.target.redraw();
+        ctx.target.redraw(0, ctx.sy);
         return;
     }
 
@@ -2573,7 +2571,7 @@ pub fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         {
             tty_draw_pane(tty, ctx, src.screen(), ctx.ocy);
         } else {
-            ctx.target.redraw();
+            ctx.target.redraw(ctx.ocy, 1);
         }
         return;
     }
@@ -4418,29 +4416,27 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_is_marked_by_id_and_in_the_walk() {
+    fn a_redraw_of_lines_is_damage_of_the_window_in_the_walk() {
         let pane = zero_pane();
         let a = ready_client(1);
-        let marked = || {
-            with_state(|st| st.panes.with_any(pane, |p| p.flags))
-                .is_some_and(|f| f.intersects(window_pane_flags::PANE_REDRAW))
-        };
-        assert!(!marked());
+        let w = pane_window_id(pane).expect("the pane is in a window");
+        let damage = || with_state(|st| st.windows.with_any(w, |win| win.damage.clone()));
+        assert_eq!(damage(), Some(Vec::new()));
         // In the walk the client is borrowed and the pane is in another table.
         for_each_client_mut(|_| {
-            TtyTarget::Pane(pane).redraw();
+            TtyTarget::Pane(pane).redraw(3, 2);
             ControlFlow::Continue(())
         });
-        assert!(marked());
-        with_state(|st| {
-            st.panes
-                .with_mut(pane, |p| p.flags &= !window_pane_flags::PANE_REDRAW)
-        });
-        assert!(!marked());
-        TtyTarget::Pane(pane).redraw();
-        assert!(marked());
-        // A pane that is gone is not marked, and there is no panic.
-        TtyTarget::Pane(PaneId(99)).redraw();
+        let lines = redraw_damage {
+            x: 0,
+            y: 3,
+            sx: 80,
+            sy: 2,
+        };
+        assert_eq!(damage(), Some(vec![lines]));
+        // A pane that is gone damages nothing, and there is no panic.
+        TtyTarget::Pane(PaneId(99)).redraw(0, 24);
+        assert_eq!(damage(), Some(vec![lines]));
         drop_all(&[a]);
         drop(with_state(|st| st.panes.remove(pane)));
     }

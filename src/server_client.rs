@@ -501,7 +501,16 @@ pub fn server_client_set_session(c: ClientId, s: Option<SessionId>) {
         tty_update_client_offset(c);
         status_timer_start(c);
         server_client_fire_session_changed(c, old);
-        server_redraw_client_id(c);
+
+        // Redraw if the session or the window shown changed. The session has its current window
+        // already, so the scene of the client says what it shows.
+        if old != Some(s)
+            || !session_curw(s)
+                .and_then(winlink_window)
+                .is_some_and(|w| redraw_client_has_window(c, w))
+        {
+            server_redraw_client_id(c);
+        }
     }
 
     server_check_unattached();
@@ -1785,8 +1794,10 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                     event.m.key = key;
 
                     // Mouse drag is in progress, so fire the callback (now that
-                    // the mouse event is valid).
+                    // the mouse event is valid). What it draws directly and the damage that it
+                    // records are one synchronized update.
                     if (key & KEYC_MASK_KEY) == keyc::KEYC_DRAGGING as u64 {
+                        client_update(cid, |cl| tty_sync_start(&mut cl.tty));
                         // The key is KEYC_DRAGGING only when an update is set. The event is
                         // copied: the update keeps no reference to it.
                         let ev = event.m;
@@ -2322,6 +2333,8 @@ pub fn server_client_loop() {
                 })
             });
         }
+        // All clients have drawn the damage, or have kept it as a redraw of the window.
+        with_state(|st| st.windows.with_mut_any(w, |win| win.damage.clear()));
         check_window_name(w);
     }
 
@@ -3097,6 +3110,11 @@ fn server_client_check_modes(c: ClientId) {
     }
 }
 
+/// Does a window have damage that is not drawn?
+fn window_has_damage(w: WindowId) -> bool {
+    with_state(|st| st.windows.with_any(w, |win| !win.damage.is_empty())) == Some(true)
+}
+
 /// Check if any panes need to be redrawn.
 fn server_client_any_pane_redraw(c: ClientId) -> bool {
     if with_client(c, |c| c.flags.intersects(client_flag::REDRAWWINDOW)) == Some(true) {
@@ -3105,11 +3123,12 @@ fn server_client_any_pane_redraw(c: ClientId) -> bool {
     let Some(w) = client_window(c) else {
         return false;
     };
-    !window_pane_ids_with_flags(
-        w,
-        window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
-    )
-    .is_empty()
+    window_has_damage(w)
+        || !window_pane_ids_with_flags(
+            w,
+            window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
+        )
+        .is_empty()
 }
 
 /// Check for client redraws. A client with no current window (or that is gone) has none.
@@ -3197,12 +3216,21 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
         return;
     }
 
+    // Output that is queued within the open synchronized update does not count.
+    let damaged = window_has_damage(w);
+    let Some((n, tty_flags_now)) = with_client(id, |c| {
+        let mut n = c.tty.out_len();
+        if c.tty.flags.intersects(tty_flags::TTY_SYNCING) {
+            n = n.min(c.tty.sync_offset);
+        }
+        (n, c.tty.flags)
+    }) else {
+        return;
+    };
+
     // If there is outstanding data, defer the redraw until it has been
     // consumed. We can just add a timer to get out of the event loop and
     // end up back here.
-    let Some((n, tty_flags_now)) = with_client(id, |c| (c.tty.out_len(), c.tty.flags)) else {
-        return;
-    };
     if n != 0 || tty_flags_now.intersects(tty_flags::TTY_BLOCK) {
         if n != 0 {
             log_client_redraw(id, format_args!("redraw deferred ({n} left)"));
@@ -3218,6 +3246,11 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
                 timer.add(Some(&tv));
             }
         });
+        // The damage is freed at the end of the loop: the client keeps it as a full redraw.
+        if damaged {
+            client_update(id, |c| c.flags |= client_flag::REDRAWWINDOW);
+            return;
+        }
         // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
         // are cleared at the end of the loop, the client flag stays. A pane that wants only
         // its scrollbar redrawn does not redraw the whole window.
@@ -3271,6 +3304,11 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
                 redraw_pane_scrollbar_id(id, wp);
             }
         }
+
+        // Draw the damage here if no client redraw flag will.
+        if damaged && !client_flags_now(id).intersects(CLIENT_ALLREDRAWFLAGS) {
+            redraw_client_damage(id);
+        }
     }
 
     // Set titles etc and do the redraw if there are redraw flags (and we
@@ -3285,6 +3323,7 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
         server_client_set_progress_bar(id);
         server_client_set_program_status(id);
         redraw_screen_id(id);
+        redraw_client_damage(id);
     }
 
     // Put the tty back how it was, then all the redraw flags can be cleared. Also record how many

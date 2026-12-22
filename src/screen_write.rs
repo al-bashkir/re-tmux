@@ -510,13 +510,48 @@ impl SyncPending {
 
 /// Redraw the lines that a scroll held back in sync mode moved, for a client that cannot scroll
 /// them itself: they are marked dirty, and the flush draws them for all clients.
-pub fn screen_write_sync_redraw(id: PaneId) {
+pub fn screen_write_sync_redraw(id: PaneId, py: u32, ny: u32) {
     with_state(|st| {
-        st.panes.with_mut_any(id, |wp| {
-            let (rupper, rlower) = (wp.sync.rupper, wp.sync.rlower);
-            wp.sync.mark(rupper, rlower.saturating_add(1));
-        })
+        st.panes
+            .with_mut_any(id, |wp| wp.sync.mark(py, py.saturating_add(ny)))
     });
+}
+
+/// Record the lines `py` to `py + ny` of a pane as damage of its window (nothing happens if the
+/// pane is gone).
+pub fn screen_write_damage_lines(id: PaneId, py: u32, ny: u32) {
+    // A pane with images is drawn in full: its images are sent with the redraw of the pane, and
+    // not also by the writes that follow.
+    #[cfg(feature = "sixel")]
+    if with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            let has = |l: &crate::image_::ImageList| l.as_deref().is_some_and(|l| !l.is_empty());
+            let images = has(&p.base.images) || has(&p.base.saved_images);
+            if images {
+                p.flags |= window_pane_flags::PANE_REDRAW;
+            }
+            images
+        })
+    }) == Some(true)
+    {
+        return;
+    }
+    let Some((w, xoff, yoff, sx)) = with_state(|st| {
+        st.panes
+            .with_any(id, |p| (p.window_id, p.xoff, p.yoff, p.sx))
+    }) else {
+        return;
+    };
+    let Some(w) = w else {
+        return;
+    };
+    // A pane can start left of or above the window.
+    let (x, y) = (i64::from(xoff), i64::from(yoff) + i64::from(py));
+    let (x1, y1) = (x + i64::from(sx), y + i64::from(ny));
+    let (x0, y0) = (x.max(0), y.max(0));
+    if x1 > x0 && y1 > y0 {
+        redraw_damage_window(w, x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+    }
 }
 
 /// The tty context of a write, and the redraw of lines.
@@ -1410,7 +1445,7 @@ impl screen_write_ctx<'_> {
 
     /// Redraw the terminals that the write context `ttyctx` is for, in full.
     fn tty_redraw(&self, ttyctx: &tty_ctx) {
-        ttyctx.target.redraw();
+        ttyctx.target.redraw(0, ttyctx.sy);
     }
 
     /// Should we draw the lines `y` to `y + ny` to the TTY? Not when the pane is going to be
