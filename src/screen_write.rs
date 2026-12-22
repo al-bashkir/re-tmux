@@ -1935,7 +1935,6 @@ impl screen_write_ctx<'_> {
     /// Delete ny lines.
     pub fn deleteline(&mut self, mut ny: u32, bg: u32) {
         let mut ttyctx = tty_ctx::default();
-        let (_, sy) = self.size();
 
         if ny == 0 {
             ny = 1;
@@ -1943,6 +1942,7 @@ impl screen_write_ctx<'_> {
 
         #[cfg(feature = "sixel")]
         {
+            let (_, sy) = self.size();
             let s = self.screen_mut();
             let cy = s.cy;
             if crate::image_::image_check_line(&mut s.images, cy, sy - cy) {
