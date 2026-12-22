@@ -2046,7 +2046,8 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
         Ok(input_csi_type::INPUT_CSI_REP) => {
             let mut n = input_get(ictx, 0, 1, 1);
             if n != -1 {
-                let m = sctx.screen().grid().sx - sctx.screen().cx;
+                // After a resize in the alternate screen the cursor can be past the last column.
+                let m = sctx.screen().grid().sx.saturating_sub(sctx.screen().cx);
                 if n as u32 > m {
                     n = m as i32;
                 }
