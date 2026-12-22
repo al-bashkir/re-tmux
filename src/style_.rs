@@ -46,6 +46,7 @@ pub const STYLE_DEFAULT: style = style {
     width: STYLE_WIDTH_DEFAULT,
     width_percentage: 0,
     pad: STYLE_PAD_DEFAULT,
+    nl: false,
 
     default_type: style_default_type::STYLE_DEFAULT_BASE,
 
@@ -156,6 +157,8 @@ fn style_parse_words(sy: &mut style, base: &grid_cell, mut input: &[u8]) -> Resu
             sy.default_type = style_default_type::STYLE_DEFAULT_POP;
         } else if is("set-default") {
             sy.default_type = style_default_type::STYLE_DEFAULT_SET;
+        } else if is("nl") {
+            sy.nl = true;
         } else if is("nolist") {
             sy.list = style_list::STYLE_LIST_OFF;
         } else if style_prefix(&tmp, 0, c"list=") {

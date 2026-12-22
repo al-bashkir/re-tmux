@@ -1237,12 +1237,13 @@ fn format_apply_style(sy: &mut style, text: &[u8]) -> bool {
         return false;
     }
     let mut nsy = *sy;
+    nsy.nl = false;
     if style_parse(&mut nsy, &GRID_DEFAULT_CELL, text).is_err() {
         return false;
     }
 
     // Outside the list, ignore focus and markers.
-    if sy.list == style_list::STYLE_LIST_OFF && nsy.list != style_list::STYLE_LIST_ON {
+    if !nsy.nl && sy.list == style_list::STYLE_LIST_OFF && nsy.list != style_list::STYLE_LIST_ON {
         nsy.list = style_list::STYLE_LIST_OFF;
     }
 
@@ -1263,7 +1264,8 @@ fn format_apply_style(sy: &mut style, text: &[u8]) -> bool {
         }
     };
     let (before, after) = (part(sy.list), part(nsy.list));
-    let changed = before != after
+    let changed = nsy.nl
+        || before != after
         || (after == style_list::STYLE_LIST_OFF && align(sy.align) != align(nsy.align));
     *sy = nsy;
     changed
@@ -1630,6 +1632,20 @@ mod tests {
             format_glyph_at(b"x~", 1, true),
             (FormatGlyph::Ascii, 2)
         ));
+    }
+
+    /// `nl` ends a row, so it ends a cluster; it counts only in the style that has it.
+    #[test]
+    fn a_style_with_nl_is_a_change() {
+        utf8_update_width_cache(&[], false, unicode_cluster_width::UNICODE_CLUSTER_WIDE);
+        let mut sy = style::ZERO;
+        style_set(&mut sy, &GRID_DEFAULT_CELL);
+        assert!(format_apply_style(&mut sy, b"nl"));
+        assert!(!format_apply_style(&mut sy, b"fg=red"));
+        // Outside the list a focus or a marker is no change, but with nl it stays in the style.
+        assert!(!format_apply_style(&mut sy, b"list=focus"));
+        assert!(format_apply_style(&mut sy, b"nl,list=focus"));
+        assert!(sy.list == style_list::STYLE_LIST_FOCUS);
     }
 
     #[test]

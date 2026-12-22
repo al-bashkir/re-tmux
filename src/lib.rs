@@ -1089,6 +1089,8 @@ struct style {
     width: i32,
     width_percentage: i32,
     pad: i32,
+    /// `nl`: the row ends here when the format is drawn over several rows.
+    nl: bool,
 
     default_type: style_default_type,
 
@@ -1111,6 +1113,7 @@ impl style {
         width: 0,
         width_percentage: 0,
         pad: 0,
+        nl: false,
         default_type: style_default_type::STYLE_DEFAULT_BASE,
         link: 0,
     };
