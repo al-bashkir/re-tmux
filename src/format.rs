@@ -1517,17 +1517,34 @@ pub fn format_cb_mouse_line(ft: &format_tree) -> format_table_type {
     .unwrap_or_default()
 }
 
+/// The place of the mouse event of a tree on the status line or on the side status line of its
+/// client: on the side one or not, and the column and the row in it. None if it is on neither.
+fn format_mouse_status_at(ft: &format_tree) -> Option<(bool, u32, u32)> {
+    let m = &ft.m;
+    if !m.valid || ft.with_started_tty(|_| ()).is_none() {
+        return None;
+    }
+    if m.statusat == 0 && m.y < m.statuslines {
+        return Some((false, m.x, m.y));
+    }
+    if m.statusat > 0 && m.y >= m.statusat as u32 {
+        return Some((false, m.x, m.y - m.statusat as u32));
+    }
+    let at = u32::try_from(m.sideat).ok()?;
+    if m.x < at || m.x >= at + m.sidewidth {
+        return None;
+    }
+    let y = if m.statusat == 0 {
+        m.y.wrapping_sub(m.statuslines)
+    } else {
+        m.y
+    };
+    Some((true, m.x - at, y))
+}
+
 /// Callback for `mouse_status_line`.
 pub fn format_cb_mouse_status_line(ft: &format_tree) -> format_table_type {
-    if !ft.m.valid || ft.with_started_tty(|_| ()).is_none() {
-        return format_table_type::None;
-    }
-
-    let y = if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
-        ft.m.y
-    } else if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
-        ft.m.y - ft.m.statusat as u32
-    } else {
+    let Some((_, _, y)) = format_mouse_status_at(ft) else {
         return format_table_type::None;
     };
 
@@ -1536,21 +1553,16 @@ pub fn format_cb_mouse_status_line(ft: &format_tree) -> format_table_type {
 
 /// Callback for `mouse_status_range`.
 pub fn format_cb_mouse_status_range(ft: &format_tree) -> format_table_type {
-    if !ft.m.valid || ft.with_started_tty(|_| ()).is_none() {
-        return format_table_type::None;
-    }
-
-    let (x, y) = if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
-        (ft.m.x, ft.m.y)
-    } else if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
-        (ft.m.x, ft.m.y - ft.m.statusat as u32)
-    } else {
+    let Some((side, x, y)) = format_mouse_status_at(ft) else {
         return format_table_type::None;
     };
 
-    let sr = ft
-        .with_client(|c| style_ranges_get_range(&c.status.entries.get(y as usize)?.ranges, x))
-        .flatten();
+    let sr = if side {
+        ft.c.and_then(|c| status_side_get_range(c, x, y))
+    } else {
+        ft.with_client(|c| style_ranges_get_range(&c.status.entries.get(y as usize)?.ranges, x))
+            .flatten()
+    };
     let Some(sr) = sr else {
         return format_table_type::None;
     };
@@ -1935,21 +1947,32 @@ pub fn format_cb_mouse_utf8_flag(ft: &format_tree) -> format_table_type {
     format_base_mode_flag(ft, mode_flag::MODE_MOUSE_UTF8)
 }
 
+/// Callback for `mouse_absolute_x`.
+pub fn format_cb_mouse_absolute_x(ft: &format_tree) -> format_table_type {
+    if !ft.m.valid {
+        return format_table_type::None;
+    }
+    format!("{}", ft.m.x).into()
+}
+
+/// Callback for `mouse_absolute_y`.
+pub fn format_cb_mouse_absolute_y(ft: &format_tree) -> format_table_type {
+    if !ft.m.valid {
+        return format_table_type::None;
+    }
+    format!("{}", ft.m.y).into()
+}
+
 /// Callback for `mouse_x`.
 pub fn format_cb_mouse_x(ft: &format_tree) -> format_table_type {
     if !ft.m.valid {
         return format_table_type::None;
     }
-    if let Some((x, _)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+    if let Some((_, x, _)) = format_mouse_status_at(ft) {
         return format!("{x}").into();
     }
-    if ft.with_started_tty(|_| ()).is_some() {
-        if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
-            return format!("{}", ft.m.x).into();
-        }
-        if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
-            return format!("{}", ft.m.x).into();
-        }
+    if let Some((x, _)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+        return format!("{x}").into();
     }
     format_table_type::None
 }
@@ -1959,16 +1982,11 @@ pub fn format_cb_mouse_y(ft: &format_tree) -> format_table_type {
     if !ft.m.valid {
         return format_table_type::None;
     }
-    if let Some((_, y)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+    if let Some((_, _, y)) = format_mouse_status_at(ft) {
         return format!("{y}").into();
     }
-    if ft.with_started_tty(|_| ()).is_some() {
-        if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
-            return format!("{}", ft.m.y).into();
-        }
-        if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
-            return format!("{}", ft.m.y - ft.m.statusat as u32).into();
-        }
+    if let Some((_, y)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+        return format!("{y}").into();
     }
     format_table_type::None
 }
@@ -3197,6 +3215,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("keypad_cursor_flag", format_cb_keypad_cursor_flag),
     format_table_entry::safe("keypad_flag", format_cb_keypad_flag),
     format_table_entry::safe("last_window_index", format_cb_last_window_index),
+    format_table_entry::safe("mouse_absolute_x", format_cb_mouse_absolute_x),
+    format_table_entry::safe("mouse_absolute_y", format_cb_mouse_absolute_y),
     format_table_entry::safe("mouse_all_flag", format_cb_mouse_all_flag),
     format_table_entry::safe("mouse_any_flag", format_cb_mouse_any_flag),
     format_table_entry::safe("mouse_button_flag", format_cb_mouse_button_flag),

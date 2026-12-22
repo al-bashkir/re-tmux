@@ -260,6 +260,19 @@ fn status_side_line_at(side: i32, width: u32) -> i32 {
     }
 }
 
+/// Get the range at a position of the side status line of a client.
+pub fn status_side_get_range(c: ClientId, mut x: u32, y: u32) -> Option<style_range> {
+    with_client(c, |cl| {
+        let (side, width) = status_side(cl);
+        // On a right side status line, the content starts after the line.
+        if status_side_line_at(side, width) == 0 {
+            x = x.checked_sub(1)?;
+        }
+        style_ranges_get_range(cl.side_status.rows.get(y as usize)?, x)
+    })
+    .flatten()
+}
+
 /// Draw the side status line of a client on its screen. True if it changed.
 pub fn status_side_redraw(c: ClientId) -> bool {
     let Some((cflags, session, (side, width), rows)) = with_client(c, |cl| {

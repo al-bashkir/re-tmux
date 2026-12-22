@@ -259,6 +259,7 @@ impl tty {
             mouse_last_b: 0,
             mouse_drag_flag: 0,
             mouse_drag_status: 0,
+            mouse_drag_location: key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE,
             mouse_drag_x: 0,
             mouse_drag_y: 0,
             mouse_scrolling_flag: 0,

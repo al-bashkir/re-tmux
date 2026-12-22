@@ -65,6 +65,12 @@ macro_rules! KEYC_MOUSE_STRING {
                 KEYC_MOUSE_LOCATION_STATUS_DEFAULT
             ),
             KEYC_MOUSE_ENTRY!(
+                concat!($s, "StatusBorder"),
+                $t,
+                0,
+                KEYC_MOUSE_LOCATION_STATUS_BORDER
+            ),
+            KEYC_MOUSE_ENTRY!(
                 concat!($s, "ScrollbarUp"),
                 $t,
                 0,
@@ -138,6 +144,12 @@ macro_rules! KEYC_MOUSE_STRING_I {
                 $t,
                 $i,
                 KEYC_MOUSE_LOCATION_STATUS_DEFAULT
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "StatusBorder"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_STATUS_BORDER
             ),
             KEYC_MOUSE_ENTRY!(
                 concat!($s, $i, "ScrollbarUp"),
@@ -243,10 +255,10 @@ macro_rules! KEYC_MOUSE_STRING11 {
     };
 }
 
-static KEY_STRING_TABLE: [key_string_table_entry; 1379] = const {
+static KEY_STRING_TABLE: [key_string_table_entry; 1444] = const {
     let mut out_i: usize = 0;
-    let mut out: [key_string_table_entry; 1379] =
-        [key_string_table_entry { string: "", key: 0 }; 1379];
+    let mut out: [key_string_table_entry; 1444] =
+        [key_string_table_entry { string: "", key: 0 }; 1444];
 
     let function_keys = [
         key_string_table_entry::new("F1", keyc::KEYC_F1 as u64 | KEYC_IMPLIED_META),
@@ -635,27 +647,28 @@ mod tests {
     ];
     const WHEEL_TYPES: [(&str, u64); 2] = [("WheelDown", 8), ("WheelUp", 9)];
     const BUTTONS: [u64; 9] = [1, 2, 3, 6, 7, 8, 9, 10, 11];
-    const LOCATIONS: [(&str, u64); 20] = [
+    const LOCATIONS: [(&str, u64); 21] = [
         ("Pane", 0),
         ("Status", 1),
         ("StatusLeft", 2),
         ("StatusRight", 3),
         ("StatusDefault", 4),
-        ("Border", 5),
-        ("ScrollbarUp", 6),
-        ("ScrollbarSlider", 7),
-        ("ScrollbarDown", 8),
-        ("Empty", 9),
-        ("Control0", 10),
-        ("Control1", 11),
-        ("Control2", 12),
-        ("Control3", 13),
-        ("Control4", 14),
-        ("Control5", 15),
-        ("Control6", 16),
-        ("Control7", 17),
-        ("Control8", 18),
-        ("Control9", 19),
+        ("StatusBorder", 5),
+        ("Border", 6),
+        ("ScrollbarUp", 7),
+        ("ScrollbarSlider", 8),
+        ("ScrollbarDown", 9),
+        ("Empty", 10),
+        ("Control0", 11),
+        ("Control1", 12),
+        ("Control2", 13),
+        ("Control3", 14),
+        ("Control4", 15),
+        ("Control5", 16),
+        ("Control6", 17),
+        ("Control7", 18),
+        ("Control8", 19),
+        ("Control9", 20),
     ];
 
     fn parse(s: &str) -> key_code {
@@ -703,7 +716,7 @@ mod tests {
             }
         }
         // All of them are in the table and nothing else is a mouse key there.
-        assert_eq!(n, 20 * (7 * 9 + 2));
+        assert_eq!(n, 21 * (7 * 9 + 2));
         assert_eq!(
             KEY_STRING_TABLE
                 .iter()
@@ -732,7 +745,7 @@ mod tests {
             ("MouseMoveStatus", 1),
             ("MouseMoveStatusLeft", 2),
             ("MouseMoveStatusRight", 3),
-            ("MouseMoveBorder", 5),
+            ("MouseMoveBorder", 6),
         ] {
             assert_eq!(name((3u64 << 32) | loc, 0), s);
         }

@@ -2140,6 +2140,32 @@ fn MOUSE_RELEASE(b: u32) -> bool {
     b & MOUSE_MASK_BUTTONS == 3
 }
 
+impl mouse_event {
+    /// The columns of a side status line at the left edge.
+    fn side_left(&self) -> u32 {
+        if self.sideat == 0 { self.sidewidth } else { 0 }
+    }
+
+    /// Is the column `x` of the terminal in the sidebar, which is right of a side status line at
+    /// the left edge?
+    fn in_sidebar(&self, x: u32) -> bool {
+        x.checked_sub(self.side_left())
+            .is_some_and(|x| x < self.sidebar)
+    }
+
+    /// The column of the terminal where the window area is, for the column `x`: a side status line
+    /// at the left edge and the sidebar are not part of it (a column in them stays at the edge),
+    /// and a column in a side status line at the right edge is the last one before it.
+    fn window_x(&self, x: u32) -> u32 {
+        let x = match u32::try_from(self.sideat) {
+            Ok(0) if x >= self.sidewidth => x - self.sidewidth,
+            Ok(at) if at > 0 && x >= at => at - 1,
+            _ => x,
+        };
+        x.saturating_sub(self.sidebar)
+    }
+}
+
 /// Mouse input.
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -2151,8 +2177,11 @@ struct mouse_event {
 
     statusat: i32,
     statuslines: u32,
-    /// The columns of the agents sidebar: the window area starts at this terminal column.
+    /// The columns of the agents sidebar: they are left of the window area.
     sidebar: u32,
+    /// The first column of the side status line (-1: off) and its width.
+    sideat: i32,
+    sidewidth: u32,
 
     x: u32,
     y: u32,
@@ -2357,6 +2386,8 @@ struct tty {
     mouse_last_b: u32,
     mouse_drag_flag: i32,
     mouse_drag_status: i32,
+    /// Where the drag started.
+    mouse_drag_location: key_code_mouse_location,
     mouse_drag_x: u32,
     mouse_drag_y: u32,
     mouse_scrolling_flag: i32,

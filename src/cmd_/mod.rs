@@ -594,15 +594,15 @@ pub fn cmd_list_copy(cmdlist: &cmd_list, argv: &[&[u8]]) -> cmd_list {
 
 /// The place of a mouse event in a pane that has the offsets `xoff` and `yoff` and the size `sx`
 /// and `sy`: the column and the line in the pane, or none if the event is not in the pane. The
-/// last event is the one before it (`last`). The window area starts after the sidebar; a drag that
-/// goes into it stays at the left edge.
+/// last event is the one before it (`last`). The window area starts after a side status line at
+/// the left edge and after the sidebar; a drag that goes into the sidebar stays at the left edge.
 fn mouse_at_in(
     (xoff, yoff, sx, sy): (i32, i32, u32, u32),
     m: &mouse_event,
     last: bool,
 ) -> Option<(u32, u32)> {
     // C `u_int` sums, which wrap.
-    let x = if last { m.lx } else { m.x }
+    let mut x = if last { m.lx } else { m.x }
         .saturating_sub(m.sidebar)
         .wrapping_add(m.ox);
     let mut y = if last { m.ly } else { m.y }.wrapping_add(m.oy);
@@ -616,6 +616,9 @@ fn mouse_at_in(
 
     if m.statusat == 0 && y >= m.statuslines {
         y -= m.statuslines;
+    }
+    if m.sideat == 0 && x >= m.sidewidth {
+        x -= m.sidewidth;
     }
 
     // The offsets are signed and may be negative; the positions are not.
@@ -1045,6 +1048,8 @@ mod test {
             statusat,
             statuslines: 1,
             sidebar: 0,
+            sideat: -1,
+            sidewidth: 0,
             x,
             y,
             b: 0,

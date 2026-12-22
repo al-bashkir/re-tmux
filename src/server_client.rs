@@ -1128,6 +1128,108 @@ fn mouse_key_modifiers(b: u32) -> key_code {
     key
 }
 
+/// Where a mouse event at (`x`, `y`) of the terminal is on the status line, on the side status
+/// line or on its border (`NOWHERE` if it is on none of them), and set the status fields of `m`.
+/// `s` is the session of the client. None if what the range points at is gone.
+fn server_client_check_mouse_status(
+    c: ClientId,
+    s: SessionId,
+    m: &mut mouse_event,
+    type_: key_code_type,
+    x: u32,
+    y: u32,
+) -> Option<key_code_mouse_location> {
+    use key_code_mouse_location::*;
+
+    m.statusat = status_at_line_id(c);
+    m.statuslines = status_line_size_id(c);
+    let Some((mflag, mloc, sideat, sidewidth, side_rows)) = with_client(c, |cl| {
+        (
+            cl.tty.mouse_drag_flag,
+            cl.tty.mouse_drag_location,
+            status_side_at_column(cl),
+            status_side_size(cl),
+            status_side_rows(cl),
+        )
+    }) else {
+        return Some(KEYC_MOUSE_LOCATION_NOWHERE);
+    };
+    (m.sideat, m.sidewidth) = (sideat, sidewidth);
+
+    // A drag of the border goes on wherever the mouse is.
+    if mflag != 0 && mloc == KEYC_MOUSE_LOCATION_STATUS_BORDER {
+        return Some(mloc);
+    }
+    let start_drag = || {
+        if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && mflag == 0 {
+            client_update(c, |cl| cl.tty.mouse_drag_status = 1);
+        }
+    };
+
+    let sr = if m.statusat != -1 && y >= m.statusat as u32 && y < m.statusat as u32 + m.statuslines
+    {
+        start_drag();
+        status_get_range(c, x, y - m.statusat as u32)
+    } else {
+        let Ok(at) = u32::try_from(m.sideat) else {
+            return Some(KEYC_MOUSE_LOCATION_NOWHERE);
+        };
+        let top = if m.statusat == 0 { m.statuslines } else { 0 };
+        if x < at || x >= at + m.sidewidth || y < top || y - top >= side_rows {
+            return Some(KEYC_MOUSE_LOCATION_NOWHERE);
+        }
+        // The column of the line next to the window area.
+        let separator = if at == 0 { m.sidewidth - 1 } else { at };
+        start_drag();
+        if m.sidewidth > 1 && x == separator {
+            return Some(KEYC_MOUSE_LOCATION_STATUS_BORDER);
+        }
+        status_side_get_range(c, x - at, y - top)
+    };
+    let Some(sr) = sr else {
+        return Some(KEYC_MOUSE_LOCATION_STATUS_DEFAULT);
+    };
+
+    Some(match sr.type_ {
+        style_range_type::STYLE_RANGE_NONE => return None,
+        style_range_type::STYLE_RANGE_LEFT => {
+            log_debug!("mouse range: left");
+            KEYC_MOUSE_LOCATION_STATUS_LEFT
+        }
+        style_range_type::STYLE_RANGE_RIGHT => {
+            log_debug!("mouse range: right");
+            KEYC_MOUSE_LOCATION_STATUS_RIGHT
+        }
+        style_range_type::STYLE_RANGE_PANE => {
+            window_pane_find_id(sr.argument)?;
+            m.wp = sr.argument as i32;
+            log_debug!("mouse range: pane %%{}", m.wp);
+            KEYC_MOUSE_LOCATION_STATUS
+        }
+        style_range_type::STYLE_RANGE_WINDOW => {
+            let fw = session_winlink_at(s, sr.argument as i32).and_then(winlink_window)?;
+            m.w = fw.0 as i32;
+            log_debug!("mouse range: window @{}", m.w);
+            KEYC_MOUSE_LOCATION_STATUS
+        }
+        style_range_type::STYLE_RANGE_SESSION => {
+            session_find_id(sr.argument)?;
+            m.s = sr.argument as i32;
+            log_debug!("mouse range: session ${}", m.s);
+            KEYC_MOUSE_LOCATION_STATUS
+        }
+        style_range_type::STYLE_RANGE_USER => {
+            log_debug!("mouse range: user");
+            KEYC_MOUSE_LOCATION_STATUS
+        }
+        style_range_type::STYLE_RANGE_CONTROL => {
+            let n = sr.argument; // parsing keeps this < 10
+            log_debug!("mouse range: control {}", n);
+            keyc_mouse_location_control(n)
+        }
+    })
+}
+
 /// Check for mouse keys.
 pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code {
     // The client has a session with a current window here (C reads them without a check).
@@ -1152,8 +1254,6 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
     let mut lwp: Option<PaneId> = None;
 
     let mut key: key_code;
-
-    let mut loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE;
 
     let Some((last_pane, state)) = with_client(c, |cl| {
         (
@@ -1215,67 +1315,10 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
     m.ignore = ignore;
 
     // Is this on the status line?
-    m.statusat = status_at_line_id(c);
-    m.statuslines = status_line_size_id(c);
     m.sidebar = with_client(c, sidebar_width).unwrap_or(0);
-    if m.statusat != -1 && y >= m.statusat as u32 && y < m.statusat as u32 + m.statuslines {
-        if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && drag_flag() == 0 {
-            client_update(c, |cl| cl.tty.mouse_drag_status = 1);
-        }
-        if let Some(sr) = status_get_range(c, x, y - m.statusat as u32) {
-            match sr.type_ {
-                style_range_type::STYLE_RANGE_NONE => return KEYC_UNKNOWN,
-                style_range_type::STYLE_RANGE_LEFT => {
-                    log_debug!("mouse range: left");
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_LEFT;
-                }
-                style_range_type::STYLE_RANGE_RIGHT => {
-                    log_debug!("mouse range: right");
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_RIGHT;
-                }
-                style_range_type::STYLE_RANGE_PANE => {
-                    if window_pane_find_id(sr.argument).is_none() {
-                        return KEYC_UNKNOWN;
-                    }
-                    m.wp = sr.argument as i32;
-
-                    log_debug!("mouse range: pane %%{}", m.wp);
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                }
-                style_range_type::STYLE_RANGE_WINDOW => {
-                    let Some(fw) =
-                        session_winlink_at(s, sr.argument as i32).and_then(winlink_window)
-                    else {
-                        return KEYC_UNKNOWN;
-                    };
-                    m.w = fw.0 as i32;
-
-                    log_debug!("mouse range: window @{}", m.w);
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                }
-                style_range_type::STYLE_RANGE_SESSION => {
-                    if session_find_id(sr.argument).is_none() {
-                        return KEYC_UNKNOWN;
-                    }
-                    m.s = sr.argument as i32;
-
-                    log_debug!("mouse range: session ${}", m.s);
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                }
-                style_range_type::STYLE_RANGE_USER => {
-                    log_debug!("mouse range: user");
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                }
-                style_range_type::STYLE_RANGE_CONTROL => {
-                    let n = sr.argument; // parsing keeps this < 10
-                    log_debug!("mouse range: control {}", n);
-                    loc = keyc_mouse_location_control(n);
-                }
-            }
-        } else {
-            loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_DEFAULT;
-        }
-    }
+    let Some(mut loc) = server_client_check_mouse_status(c, s, m, type_, x, y) else {
+        return KEYC_UNKNOWN;
+    };
 
     // Not on status line. Adjust position and check for border, pane, or
     // scrollbar.
@@ -1298,7 +1341,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
             // The window area starts after the sidebar. An event in the sidebar columns
             // belongs to the sidebar and is not a key: it can click an entry or scroll.
             // (A drag that is going on goes on in the window, at its left edge.)
-            if x < m.sidebar && drag_flag() == 0 && !(m.statusat > 0 && y >= m.statusat as u32) {
+            if m.in_sidebar(x) && drag_flag() == 0 && !(m.statusat > 0 && y >= m.statusat as u32) {
                 // No click sequence starts in the sidebar.
                 client_update(c, |cl| {
                     cl.flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
@@ -1307,7 +1350,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
                 agent_sidebar_mouse(c, type_, b, py);
                 return KEYC_UNKNOWN;
             }
-            px = x.saturating_sub(m.sidebar);
+            px = m.window_x(x);
 
             let (_, ox, oy, sx, sy) =
                 with_client(c, |cl| tty_window_offset(&cl.tty)).unwrap_or_default();
@@ -1492,6 +1535,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
         let (update, drag_status) = client_update(c, |cl| {
             let update = cl.tty.mouse_drag_update;
             if cl.tty.mouse_drag_flag == 0 {
+                cl.tty.mouse_drag_location = loc;
                 if cl.tty.mouse_drag_status != 0 {
                     cl.tty.mouse_drag_x = x;
                     cl.tty.mouse_drag_y = y;
@@ -2081,12 +2125,13 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
 }
 
 /// Move a mouse event of the terminal to the window: the cells of the window area, scrolled by
-/// (`ox`, `oy`). A position on a status line or in the sidebar goes to (`u32::MAX`, `u32::MAX`).
-/// `m.statusat`, `m.statuslines` and `m.sidebar` tell where they are.
+/// (`ox`, `oy`). A position on a status line, on the side status line or in the sidebar goes to
+/// (`u32::MAX`, `u32::MAX`). The status, side and sidebar fields of `m` tell where they are.
 fn mouse_to_window(m: &mut mouse_event, ox: u32, oy: u32) {
-    let in_sidebar = m.x < m.sidebar;
-    m.x = m.x.wrapping_sub(m.sidebar).wrapping_add(ox);
-    if in_sidebar {
+    let left = m.side_left() + m.sidebar;
+    let outside = m.x < left || u32::try_from(m.sideat).is_ok_and(|at| at > 0 && m.x >= at);
+    m.x = m.x.wrapping_sub(left).wrapping_add(ox);
+    if outside {
         m.x = u32::MAX;
         m.y = u32::MAX;
     } else if m.statusat == 0 {
@@ -2116,8 +2161,12 @@ fn server_client_handle_menu_key(c: ClientId, event: &key_event) -> bool {
     // A shallow copy, as in C: it is never freed, the event keeps its buffer and client.
     let mut new_event: key_event = event.clone();
     if KEYC_IS_MOUSE(event.key) {
-        let (oox, ooy, sidebar) =
-            with_client(c, |cl| (cl.tty.oox, cl.tty.ooy, sidebar_width(cl))).unwrap_or_default();
+        let (oox, ooy, sidebar, sideat, sidewidth) = with_client(c, |cl| {
+            let side = (status_side_at_column(cl), status_side_size(cl));
+            (cl.tty.oox, cl.tty.ooy, sidebar_width(cl), side.0, side.1)
+        })
+        .unwrap_or_default();
+        (new_event.m.sideat, new_event.m.sidewidth) = (sideat, sidewidth);
         let m = &mut new_event.m;
         m.statusat = status_at_line_id(c);
         m.statuslines = status_line_size_id(c);

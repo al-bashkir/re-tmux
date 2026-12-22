@@ -668,7 +668,7 @@ fn key_bindings_init_done() {
 
 pub fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 313] = [
+    static DEFAULTS: [&str; 315] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -808,6 +808,9 @@ pub fn key_bindings_init() {
         /* Mouse button 1 down on status line. */
         "bind -n MouseDown1Status { switch-client -t= }",
         "bind -n C-MouseDown1Status { swap-window -t@ }",
+        /* Mouse button 1 drag on side status border. */
+        "bind -n MouseDrag1StatusBorder { if -F '#{e|>=:#{client_width},3}' { run -C \"set -t '#{session_id}' side-status-width #{?#{==:#{side-status},left},#{e|+:#{?#{e|<:#{mouse_absolute_x},1},1,#{?#{e|>:#{mouse_absolute_x},#{e|-:#{client_width},2}},#{e|-:#{client_width},2},#{mouse_absolute_x}}},1},#{e|-:#{client_width},#{?#{e|<:#{mouse_absolute_x},1},1,#{?#{e|>:#{mouse_absolute_x},#{e|-:#{client_width},2}},#{e|-:#{client_width},2},#{mouse_absolute_x}}}}}\" } }",
+        "bind -n DoubleClick1StatusBorder { set -u side-status-width }",
         /* Mouse button 1 down on default pane-border-format */
         "bind -n MouseDown1Control9 { display-menu -t= -xM -yM -O -T 'Kill pane #{pane_index}?' 'Yes' 'y' { kill-pane -t= } 'No' 'n' {}}",
         "bind -n MouseDown1Control8 { resize-pane -Z }",
