@@ -3060,6 +3060,10 @@ pub fn tty_attributes(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_styl
         if changed != -1 {
             gc2.bg = changed;
         }
+        changed = colour_palette_get(palette, gc2.us);
+        if changed != -1 {
+            gc2.us = changed;
+        }
     }
     gc2.fg = tty_map_theme_colour(tty, gc2.fg);
     gc2.bg = tty_map_theme_colour(tty, gc2.bg);
