@@ -43,6 +43,19 @@ struct Spawn<'a> {
     flags: spawn_flags,
 }
 
+/// A string option of a window (empty if the window or its options are gone).
+fn window_string_option(w: WindowId, name: &str) -> Vec<u8> {
+    with_state(|st| {
+        st.windows.with_any(w, |w| {
+            w.options
+                .as_deref()
+                .map(|o| until_nul(&o.string(name)).to_vec())
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
 /// A number option of a session (0 if the session or its options are gone).
 fn session_number_option(s: SessionId, name: &str) -> i64 {
     with_state(|st| {
@@ -440,12 +453,15 @@ fn spawn_reset_pane(wp: PaneId) {
 }
 
 /// Store the command, the arguments and the working directory in a new pane.
-fn spawn_set_command(g: &Spawn<'_>, wp: PaneId, cwd: Option<CString>) {
+fn spawn_set_command(g: &Spawn<'_>, w: WindowId, wp: PaneId, cwd: Option<CString>) {
     // Now we have a pane with nothing running in it ready for the new
     // process. Work out the command and arguments and store the working
     // directory.
     let argv: Vec<CString> = if g.argv.is_empty() && !g.flags.intersects(SPAWN_RESPAWN) {
-        let cmd = session_string_option(g.s, "default-command");
+        let mut cmd = window_string_option(w, "window-default-command");
+        if cmd.is_empty() {
+            cmd = session_string_option(g.s, "default-command");
+        }
         if cmd.is_empty() {
             Vec::new()
         } else {
@@ -567,7 +583,7 @@ fn spawn_pane_graph(g: &Spawn<'_>) -> Result<PaneId, String> {
         }
     }
 
-    spawn_set_command(g, new_wp, cwd);
+    spawn_set_command(g, w, new_wp, cwd);
 
     spawn_process(g, new_wp, w, c)?;
     spawn_fire_pane_created(g, new_wp);
