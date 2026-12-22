@@ -99,11 +99,22 @@ pub fn window_get_fill_cell(w: WindowId, inside: bool, gc: &mut grid_cell) {
 /// Set the cell for a border cell type. `number` is the number of the pane, for the borders that
 /// show it (`None` if the pane is not in its window).
 fn window_set_border_cell(
-    pane_lines: pane_lines,
+    mut pane_lines: pane_lines,
     cell_type: cell_type,
     number: Option<u32>,
     gc: &mut grid_cell,
 ) {
+    // The Unicode lines have ambiguous width: draw them with ACS when that is wide.
+    if utf8_ambiguous_is_wide()
+        && matches!(
+            pane_lines,
+            pane_lines::PANE_LINES_DOUBLE
+                | pane_lines::PANE_LINES_HEAVY
+                | pane_lines::PANE_LINES_ROUNDED
+        )
+    {
+        pane_lines = pane_lines::PANE_LINES_SINGLE;
+    }
     match pane_lines {
         pane_lines::PANE_LINES_NUMBER => {
             if cell_type == cell_type::CELL_NONE {

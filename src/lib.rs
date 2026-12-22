@@ -139,6 +139,7 @@ cfg_pub_mods! {
     mod tty_term_;
     mod utf8;
     mod utf8_combined;
+    mod utf8_tables;
     mod window_;
     mod window_border;
     mod window_buffer;
@@ -262,6 +263,7 @@ use crate::{
     tty_term_::*,
     utf8::*,
     utf8_combined::*,
+    utf8_tables::*,
     window_::*,
     window_border::*,
     window_buffer::{BufferMode, WINDOW_BUFFER_MODE},

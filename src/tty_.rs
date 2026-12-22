@@ -325,7 +325,8 @@ impl tty {
 
     /// Should this terminal use ACS in place of UTF-8 line drawing?
     pub fn acs_needed(&self) -> bool {
-        (self.has(tty_code_code::TTYC_U8) && self.number(tty_code_code::TTYC_U8) == 0)
+        utf8_ambiguous_is_wide()
+            || (self.has(tty_code_code::TTYC_U8) && self.number(tty_code_code::TTYC_U8) == 0)
             || !self.client_utf8()
     }
 
@@ -674,12 +675,8 @@ pub fn tty_start_tty(c: &mut client) {
     }
     tty_putcode(tty, tty_code_code::TTYC_SMKX);
 
-    if tty.acs_needed() {
-        // log_debug("%s: using capabilities for ACS", (*c).name);
-        tty_putcode(tty, tty_code_code::TTYC_ENACS);
-    } else {
-        // log_debug("%s: using UTF-8 for ACS", (*c).name);
-    }
+    // Also when UTF-8 draws the lines: the ambiguous-width option can change to ACS later.
+    tty_putcode(tty, tty_code_code::TTYC_ENACS);
 
     tty_putcode(tty, tty_code_code::TTYC_CNORM);
     if tty.has(tty_code_code::TTYC_KMOUS) {
@@ -2033,7 +2030,7 @@ pub fn tty_check_codeset<'a>(
 
     // See if this can be mapped to an ACS character.
     let c = tty_acs_reverse_get(&gc.data.data, gc.data.size as usize);
-    if c != -1 {
+    if c != -1 && gc.data.width == 1 {
         utf8_set(&mut new.data, c as u8);
         new.attr |= grid_attr::GRID_ATTR_CHARSET;
         return new;
@@ -3346,7 +3343,10 @@ pub fn tty_attributes(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_styl
     if changed.intersects(grid_attr::GRID_ATTR_OVERLINE) {
         tty_putcode(tty, tty_code_code::TTYC_SMOL);
     }
-    if changed.intersects(grid_attr::GRID_ATTR_CHARSET) && tty.acs_needed() {
+    if changed.intersects(grid_attr::GRID_ATTR_CHARSET)
+        && tty.acs_needed()
+        && tty.has(tty_code_code::TTYC_ACSC)
+    {
         tty_putcode(tty, tty_code_code::TTYC_SMACS);
     }
 

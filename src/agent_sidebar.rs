@@ -772,8 +772,9 @@ pub fn agent_sidebar_draw(c: ClientId, top: u32, rows: u32) {
         ctx.cursormove(w as i32 - 1, 0);
         let border = border_cell(c);
         ctx.vline(rows, 0, 0, &border);
-        // The scroll bar replaces the border below the title when not all agents fit.
-        if entries.len() > page {
+        // The scroll bar replaces the border below the title when not all agents fit. Its
+        // characters have ambiguous width: with a wide one, one column has no room for them.
+        if entries.len() > page && !utf8_ambiguous_is_wide() {
             let mut gc = border;
             for (y, ch) in scrollbar(entries.len(), first, page, rows as usize - 1)
                 .into_iter()

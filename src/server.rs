@@ -327,7 +327,10 @@ pub fn server_start(
     // TODO pledge
 
     input_key_build();
-    utf8_update_width_cache(&options_global_array("codepoint-widths"));
+    utf8_update_width_cache(
+        &options_global_array("codepoint-widths"),
+        options_global_number("ambiguous-width") == 2,
+    );
     key_bindings_init();
     control_build_events();
     hooks_build_events();

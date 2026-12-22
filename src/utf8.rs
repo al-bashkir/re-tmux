@@ -13,7 +13,11 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use std::{cell::RefCell, collections::BTreeMap, ops::RangeInclusive};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ops::RangeInclusive,
+};
 
 use crate::compat::vis__;
 use crate::*;
@@ -208,9 +212,27 @@ fn utf8_parse_width_entry(s: &[u8]) -> Option<(RangeInclusive<wchar_t>, u32)> {
     Some((range, width))
 }
 
+thread_local! {
+    static AMBIGUOUS_WIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Are characters with ambiguous East Asian width two cells wide?
+pub fn utf8_ambiguous_is_wide() -> bool {
+    AMBIGUOUS_WIDE.get()
+}
+
+/// Is the code point in a table of inclusive ranges in order?
+pub fn utf8_in_ranges(wc: wchar_t, table: &[(u32, u32)]) -> bool {
+    let wc = wc as u32;
+    let i = table.partition_point(|&(_, last)| last < wc);
+    table.get(i).is_some_and(|&(first, _)| first <= wc)
+}
+
 /// Rebuild the cache of widths from the default list and the entries of the codepoint-widths
-/// option.
-pub fn utf8_update_width_cache(entries: &[Vec<u8>]) {
+/// option, and take the ambiguous-width option.
+pub fn utf8_update_width_cache(entries: &[Vec<u8>], ambiguous_wide: bool) {
+    AMBIGUOUS_WIDE.set(ambiguous_wide);
+
     let mut cache = BTreeMap::new();
     for wc in UTF8_DEFAULT_WIDE {
         cache.insert(wc, 2);
@@ -417,6 +439,13 @@ pub fn utf8_width(ud: &utf8_data) -> Option<i32> {
             width
         }
     };
+    // An entry of codepoint-widths comes first (it is in the cache above).
+    let width =
+        if width == 1 && utf8_ambiguous_is_wide() && utf8_in_ranges(wc, UTF8_AMBIGUOUS_RANGES) {
+            2
+        } else {
+            width
+        };
     (0..=0xff).contains(&width).then_some(width)
 }
 
@@ -981,19 +1010,37 @@ mod tests {
     #[test]
     fn width_cache_follows_the_entries() {
         let width = |wc: wchar_t| UTF8_STORE.with(|store| store.borrow().widths.get(&wc).copied());
-        utf8_update_width_cache(&[
-            b"U+3b1=2".to_vec(),
-            b"U+3b1-U+3b2=1".to_vec(),
-            b"bad".to_vec(),
-        ]);
+        utf8_update_width_cache(
+            &[
+                b"U+3b1=2".to_vec(),
+                b"U+3b1-U+3b2=1".to_vec(),
+                b"bad".to_vec(),
+            ],
+            false,
+        );
         assert_eq!(width(0x3b1), Some(1));
         assert_eq!(width(0x3b2), Some(1));
         assert_eq!(width(0x3b3), None);
         assert_eq!(width(0x1F1E6), Some(1));
         assert_eq!(width(0x1F385), Some(2));
-        utf8_update_width_cache(&[]);
+        utf8_update_width_cache(&[], false);
         assert_eq!(width(0x3b1), None);
         assert_eq!(width(0x1F1FF), Some(1));
+    }
+
+    /// The tables are in order without overlaps, and the lookup agrees with a linear search for
+    /// every code point.
+    #[test]
+    fn range_lookup_agrees_with_a_linear_search() {
+        let table = UTF8_AMBIGUOUS_RANGES;
+        assert!(table.iter().all(|&(first, last)| first <= last));
+        assert!(table.windows(2).all(|w| w[0].1 < w[1].0));
+        for wc in 0..=0x10FFFF_u32 {
+            let linear = table
+                .iter()
+                .any(|&(first, last)| (first..=last).contains(&wc));
+            assert_eq!(utf8_in_ranges(wc as wchar_t, table), linear, "{wc:X}");
+        }
     }
 
     fn utf8_locale() {

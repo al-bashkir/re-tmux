@@ -269,7 +269,17 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 270 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 271 + cfg!(feature = "utempter") as usize] = [
+    options_table_entry {
+        name: "ambiguous-width",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SERVER,
+        minimum: 1,
+        maximum: 2,
+        default_num: 1,
+        text: Some("Width of characters with ambiguous East Asian width."),
+        ..options_table_entry::const_default()
+    },
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,

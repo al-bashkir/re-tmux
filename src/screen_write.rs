@@ -2977,7 +2977,16 @@ impl screen_write_ctx<'_> {
 }
 
 /// Select character set for drawing border lines.
-fn screen_write_box_border_set(lines: box_lines, cell_type: cell_type, gc: &mut grid_cell) {
+fn screen_write_box_border_set(mut lines: box_lines, cell_type: cell_type, gc: &mut grid_cell) {
+    // The Unicode lines have ambiguous width: draw them with ACS when that is wide.
+    if utf8_ambiguous_is_wide()
+        && matches!(
+            lines,
+            box_lines::BOX_LINES_DOUBLE | box_lines::BOX_LINES_HEAVY | box_lines::BOX_LINES_ROUNDED
+        )
+    {
+        lines = box_lines::BOX_LINES_DEFAULT;
+    }
     match lines {
         box_lines::BOX_LINES_NONE => (),
         box_lines::BOX_LINES_DOUBLE => {

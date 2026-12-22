@@ -2183,8 +2183,14 @@ pub fn options_changed(name: impl ByteName) {
         }
     }
 
-    if name == "codepoint-widths" {
-        utf8_update_width_cache(&options_global_array("codepoint-widths"));
+    if matches!(name, "codepoint-widths" | "ambiguous-width") {
+        utf8_update_width_cache(
+            &options_global_array("codepoint-widths"),
+            options_global_number("ambiguous-width") == 2,
+        );
+        for w in all_window_ids().collect::<Vec<_>>() {
+            window_set_fill_cells_id(w);
+        }
     }
     if name == "input-buffer-size" {
         input_set_buffer_size(options_global_number(name) as usize);
@@ -3143,7 +3149,7 @@ mod tests {
         assert_eq!(found("@x[1]"), name("@x", Some("1")));
         assert_eq!(found("hist"), Err(OptionsMatchError::Ambiguous));
         assert_eq!(found("nonsense"), Err(OptionsMatchError::Unknown));
-        assert_eq!(found("ambiguous"), Err(OptionsMatchError::Unknown));
+        assert_eq!(found("histories"), Err(OptionsMatchError::Unknown));
         // A name that does not parse.
         assert_eq!(found(""), Err(OptionsMatchError::Invalid));
         assert_eq!(found("status-format[]"), Err(OptionsMatchError::Invalid));
