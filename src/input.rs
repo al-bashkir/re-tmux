@@ -3835,11 +3835,7 @@ fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
         }
         return;
     }
-    input_add_request(
-        ictx,
-        input_request_type::INPUT_REQUEST_CLIPBOARD,
-        ictx.input_end as i32,
-    );
+    input_add_request(ictx, input_request_type::INPUT_REQUEST_CLIPBOARD, 0);
 }
 
 /// Parse and decode OSC 52 clipboard data. Returns None on failure or if handled as a query. On
@@ -4171,7 +4167,7 @@ fn input_request_clipboard_reply(ir: &input_request, buf: &[u8], clip: u8) {
         paste_add_bytes(b"buffer", buf);
     }
 
-    if ir.idx == input_end_type::INPUT_END_BEL as i32 {
+    if ir.end == input_end_type::INPUT_END_BEL {
         input_reply_clipboard(ir.owner, buf, b"\x07", clip);
     } else {
         input_reply_clipboard(ir.owner, buf, b"\x1b\\", clip);
