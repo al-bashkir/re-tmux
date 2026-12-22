@@ -545,6 +545,11 @@ pub fn server_client_lost_id(id: ClientId) {
         events_fire_client("client-closed", id);
     }
 
+    client_update(id, |c| {
+        c.session = None;
+        c.last_session = None;
+    });
+
     if flags_of().intersects(client_flag::CONTROL) {
         control_stop(id);
     }
@@ -3497,7 +3502,13 @@ fn client_kill(c: ClientId) {
 
 /// The client has a new size: a control client has none, so it is left as it is.
 fn server_client_dispatch_resize(id: ClientId) {
-    if with_client(id, |c| c.flags.intersects(client_flag::CONTROL)).unwrap_or(true) {
+    // A control client has no tty to resize, and a tty that is closed (or not yet open) is left
+    // alone.
+    if with_client(id, |c| {
+        c.flags.intersects(client_flag::CONTROL) || !c.tty.flags.intersects(tty_flags::TTY_OPENED)
+    })
+    .unwrap_or(true)
+    {
         return;
     }
 
