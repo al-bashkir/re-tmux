@@ -264,8 +264,9 @@ pub fn tty_draw_line(
 
                 if px >= ex || i >= ex - px {
                     // Outside the area being drawn.
-                    empty = nx - i;
                     gcp = &GRID_DEFAULT_CELL;
+                    // Flush the background before clearing.
+                    empty = if gcp.bg == last.bg { nx - i } else { 0 };
                 } else {
                     // Get the current cell.
                     gc = grid_view_get_cell(gd, px + i, py);
