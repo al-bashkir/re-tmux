@@ -725,11 +725,12 @@ fn redraw_mark_border_cell(
     wx: i64,
     wy: i64,
     wp: &PaneFacts,
-    top_owner: bool,
-    bottom_owner: bool,
+    mut top_owner: bool,
+    mut bottom_owner: bool,
     mut mask: i32,
 ) {
     let (xoff, psx) = (wp.xoff, wp.sx);
+    let (yoff, psy) = (wp.yoff, wp.sy);
     let (pane_lines, floating) = (wp.pane_lines, wp.floating);
     let Some(bc) = bctx.get_window_cell(wx, wy) else {
         return;
@@ -748,6 +749,24 @@ fn redraw_mark_border_cell(
         _ => redraw_border::EMPTY,
     };
 
+    // A corner cell can be shared by four tiled panes, two on each side, and only one pane is
+    // kept for each side. So that none is lost whatever order panes are marked in, a pane keeps
+    // its corner only on the side clockwise from it: a pane above and to the left of the cell is
+    // the top pane, above and to the right is the right pane, and so on.
+    let mut side_owner = mask & (REDRAW_BORDER_U | REDRAW_BORDER_D) != 0;
+    if !floating
+        && matches!(
+            mask,
+            REDRAW_BORDER_L | REDRAW_BORDER_R | REDRAW_BORDER_U | REDRAW_BORDER_D
+        )
+    {
+        let above = wy >= yoff + psy;
+        let left = wx >= xoff + psx;
+        top_owner = above && left;
+        bottom_owner = !above && !left;
+        side_owner = above != left;
+    }
+
     if top_owner {
         b.top_wp = Some(wp.id);
         b.top_lines = pane_lines;
@@ -757,7 +776,7 @@ fn redraw_mark_border_cell(
         b.bottom_lines = pane_lines;
     }
 
-    if mask & (REDRAW_BORDER_U | REDRAW_BORDER_D) != 0 {
+    if side_owner {
         if wx < xoff {
             b.right_wp = Some(wp.id);
             b.right_lines = pane_lines;
