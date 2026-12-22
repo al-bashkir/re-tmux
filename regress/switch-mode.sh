@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Exercise switch-mode's session and window lists with a real attached client:
 # fuzzy filtering, movement and selection, the default and custom commands,
 # no-match cancellation, resize, zoom restoration, and -k mode teardown.
@@ -10,7 +12,7 @@ LC_ALL=C.UTF-8
 export PATH TERM LC_ALL
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-DIR=$(mktemp -d) || exit 1
+DIR=$(test_tmpdir) || exit 1
 TMUX_TMPDIR=$DIR
 export TMUX_TMPDIR
 INNER="$TEST_TMUX -LtestI$$ -f/dev/null"
@@ -24,8 +26,8 @@ fail()
 
 cleanup()
 {
-	$OUTER kill-server 2>/dev/null
-	$INNER kill-server 2>/dev/null
+	stop_server $OUTER || exit 1
+	stop_server $INNER || exit 1
 	rm -rf "$DIR"
 }
 trap cleanup 0 1 15
@@ -37,59 +39,41 @@ capture()
 
 wait_capture()
 {
-	marker=$1
-	i=0
-	while [ "$i" -lt 50 ]; do
-		captured=$(capture)
-		printf '%s\n' "$captured" | grep -Fq "$marker" && return 0
-		sleep 0.1
-		i=$((i + 1))
-	done
-	fail "timed out waiting for '$marker'"
+	wait_for_text "$1" capture || fail "timed out waiting for '$1'"
 }
 
 wait_count()
+{
+	wait_until capture_has_count "$1" "$2" "$DIR/capture" capture ||
+		fail "timed out waiting for $2 lines of '$1'"
+}
+
+wait_first()
 {
 	marker=$1
 	want=$2
 	i=0
 	while [ "$i" -lt 50 ]; do
-		captured=$(capture)
-		count=$(printf '%s\n' "$captured" | grep -Fc "$marker")
-		[ "$count" -eq "$want" ] && return 0
+		got=$(capture | grep -F "$marker" | head -1)
+		case "$got" in
+		"$want"*) return 0 ;;
+		esac
 		sleep 0.1
 		i=$((i + 1))
 	done
-	fail "found $count '$marker' rows, expected $want"
+	fail "first '$marker' row is '$got', expected prefix '$want'"
 }
 
 wait_format()
 {
-	target=$1
-	format=$2
-	want=$3
-	i=0
-	while [ "$i" -lt 50 ]; do
-		got=$($INNER display-message -p -t "$target" "$format" \
-		    2>/dev/null)
-		[ "$got" = "$want" ] && return 0
-		sleep 0.1
-		i=$((i + 1))
-	done
-	fail "$target format $format is '$got', expected '$want'"
+	wait_for_output "$3" $INNER display-message -p -t "$1" "$2" ||
+		fail "expected $2 for $1 to be '$3'"
 }
 
 wait_client_session()
 {
-	want=$1
-	i=0
-	while [ "$i" -lt 50 ]; do
-		got=$($INNER list-clients -F '#{client_session}' 2>/dev/null)
-		[ "$got" = "$want" ] && return 0
-		sleep 0.1
-		i=$((i + 1))
-	done
-	fail "client session is '$got', expected '$want'"
+	wait_for_output "$1" $INNER list-clients -F '#{client_session}' ||
+		fail "expected client session '$1'"
 }
 
 # Three alphabetically ordered sessions. alpha:main has two panes so -Z can be
@@ -117,7 +101,8 @@ $INNER switch-mode -s -t alpha:main.0 -F 'SESSION #{session_name}' \
 	"set-option -g @picked '%%'" || exit 1
 wait_count 'SESSION ' 3
 $INNER send-keys -t alpha:main.0 Up Enter || exit 1
-wait_format alpha:main.0 '#{@picked}' '=charlie:'
+charlie=$($INNER display-message -p -t charlie: '#{session_id}')
+wait_format alpha:main.0 '#{@picked}' "$charlie:"
 wait_format alpha:main.0 '#{pane_in_mode}' 0
 
 # Fuzzy filtering keeps only bravo for "brv". The default command switches the
@@ -126,7 +111,7 @@ $INNER switch-mode -s -t alpha:main.0 -F 'SESSION #{session_name}' || exit 1
 wait_count 'SESSION ' 3
 $INNER send-keys -t alpha:main.0 -l brv || exit 1
 wait_count 'SESSION ' 1
-printf '%s\n' "$captured" | grep -Fq 'SESSION bravo' ||
+grep -Fq 'SESSION bravo' "$DIR/capture" ||
 	fail "fuzzy session filter did not select bravo"
 $INNER send-keys -t alpha:main.0 Enter || exit 1
 wait_client_session bravo
@@ -145,10 +130,25 @@ $INNER send-keys -t alpha:main.0 -l pick || exit 1
 wait_count 'WINDOW ' 2
 $INNER send-keys -t alpha:main.0 Down Enter || exit 1
 picked=$($INNER show-option -gv @picked)
-case "$picked" in
-=bravo:0.) ;;
-*) fail "window selection produced '$picked', expected '=bravo:0.'" ;;
-esac
+bravo=$($INNER display-message -p -t bravo: '#{session_id}')
+[ "$picked" = "$bravo:0." ] || \
+	fail "window selection produced '$picked', expected '$bravo:0.'"
+
+# -O selects the sort order and -r reverses it. By name the aaa window is
+# first, by index main is, and by name reversed pick-two is.
+$INNER new-window -d -t alpha: -n aaa 'exec sleep 100' || exit 1
+$INNER switch-mode -w -t alpha:main.0 -F 'ORDER #{window_name}' -O name || exit 1
+wait_first 'ORDER ' 'ORDER aaa'
+$INNER send-keys -t alpha:main.0 Escape || exit 1
+wait_format alpha:main.0 '#{pane_in_mode}' 0
+$INNER switch-mode -w -t alpha:main.0 -F 'ORDER #{window_name}' -O index || exit 1
+wait_first 'ORDER ' 'ORDER last'
+$INNER send-keys -t alpha:main.0 Escape || exit 1
+wait_format alpha:main.0 '#{pane_in_mode}' 0
+$INNER switch-mode -w -t alpha:main.0 -F 'ORDER #{window_name}' -O name -r || exit 1
+wait_first 'ORDER ' 'ORDER pick-two'
+$INNER send-keys -t alpha:main.0 Escape || exit 1
+wait_format alpha:main.0 '#{pane_in_mode}' 0
 
 # Navigation with an empty result set must be harmless, and Escape cancels
 # without running the custom command.

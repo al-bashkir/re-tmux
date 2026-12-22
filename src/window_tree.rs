@@ -1270,15 +1270,16 @@ fn window_tree_update(mode: ModeId) {
 fn window_tree_get_target(item: &TreeItem) -> Option<(Vec<u8>, cmd_find_state)> {
     let p = window_tree_pull_item(item);
 
+    // The session ID, not the name: a name can be empty or have a ':' or a '.'.
     let target = match item.type_ {
         TreeType::None => None,
-        TreeType::Session => p.s.and_then(session_name).map(|s| format!("={s}:")),
-        TreeType::Window => match (p.s.and_then(session_name), p.wl.and_then(winlink_idx)) {
-            (Some(s), Some(idx)) => Some(format!("={s}:{idx}.")),
+        TreeType::Session => p.s.map(|s| format!("${}:", s.0)),
+        TreeType::Window => match (p.s, p.wl.and_then(winlink_idx)) {
+            (Some(s), Some(idx)) => Some(format!("${}:{idx}.", s.0)),
             _ => None,
         },
-        TreeType::Pane => match (p.s.and_then(session_name), p.wl.and_then(winlink_idx), p.wp) {
-            (Some(s), Some(idx), Some(wp)) => Some(format!("={s}:{idx}.%{}", wp.0)),
+        TreeType::Pane => match (p.s, p.wl.and_then(winlink_idx), p.wp) {
+            (Some(s), Some(idx), Some(wp)) => Some(format!("${}:{idx}.%{}", s.0, wp.0)),
             _ => None,
         },
     }?;

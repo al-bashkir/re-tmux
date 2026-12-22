@@ -150,10 +150,11 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             None => target.s,
         };
         if let Some(as_) = as_ {
-            let name = with_state(|st| st.sessions.with_any(as_, |s| s.name.clone()));
+            // The session ID: a name can be empty or have a ':' or a '.'.
+            let target = format!("${}", as_.0);
             return cmd_attach_session(
                 item,
-                name.as_deref().map(str::as_bytes),
+                Some(target.as_bytes()),
                 args.has(b'D'),
                 args.has(b'X'),
                 false,

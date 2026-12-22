@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the targets of switch-mode have the session ID
 # The keys of switch-mode, one by one: each key moves the selection, and
 # Enter shows which row it was on by running a command with its target. Also
 # the keys that close the mode, editing the filter with Left and Right, the
@@ -123,6 +124,9 @@ pick()
 	$INNER send-keys -t alpha:main.0 Enter || exit 1
 	wait_format alpha:main.0 '#{pane_in_mode}' 0
 	got=$($INNER show-option -gv @picked)
+	# The targets have the session IDs, in the order of the new-session.
+	expected=$(printf '%s\n' "$expected" |
+	    sed 's/=alpha:/$0:/; s/=bravo:/$1:/; s/=charlie:/$2:/')
 	[ "$got" = "$expected" ] ||
 		fail "keys '$*' picked '$got', expected '$expected'"
 }
@@ -177,7 +181,7 @@ $INNER send-keys -t alpha:main.0 -l ic || exit 1
 wait_capture '(search) pick'
 $INNER send-keys -t alpha:main.0 Enter || exit 1
 wait_format alpha:main.0 '#{pane_in_mode}' 0
-[ "$($INNER show-option -gv @picked)" = =alpha:1. ] ||
+[ "$($INNER show-option -gv @picked)" = '$0:1.' ] ||
 	fail "an edited filter picked $($INNER show-option -gv @picked)"
 
 # A name that looks like a format is text, not expanded.

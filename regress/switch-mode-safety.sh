@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the targets of switch-mode have the session ID
 # switch-mode with input that a user or a program can make: a very long filter,
 # bytes that are not UTF-8, names that look like formats and commands, sizes of
 # one cell, rows that go away while the mode is open, and the mode that kills
@@ -184,7 +185,7 @@ $INNER send-keys -t alpha:main.0 C-u || exit 1
 $INNER send-keys -t alpha:main.0 -l two || exit 1
 $INNER send-keys -t alpha:main.0 Enter || exit 1
 wait_format alpha:main.0 '#{pane_in_mode}' 0
-[ "$($INNER show-option -gv @picked)" = =bravo:0. ] ||
+[ "$($INNER show-option -gv @picked)" = '$1:0.' ] ||
 	fail "picked $($INNER show-option -gv @picked)"
 
 # A session that goes away: the session list.
@@ -267,7 +268,7 @@ wait_capture 'S a;b'
 $INNER send-keys -t alpha:main.0 -l 'a;b' || exit 1
 $INNER send-keys -t alpha:main.0 Enter || exit 1
 wait_format alpha:main.0 '#{pane_in_mode}' 0
-[ "$($INNER show-option -gv @picked)" = '=a;b"c$d:' ] ||
+[ "$($INNER show-option -gv @picked)" = '$3:' ] ||
 	fail "picked $($INNER show-option -gv @picked)"
 
 alive "end"

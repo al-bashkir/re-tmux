@@ -705,12 +705,12 @@ fn window_switch_run_command(mode: ModeId, c: Option<ClientId>) -> bool {
 
     let s = SessionId(session);
     // A session that is gone (or closed) has no row to run.
-    let Some(name) = with_state(|st| st.sessions.with(s, |s| s.name.to_string())) else {
+    if with_state(|st| st.sessions.with(s, |_| ())).is_none() {
         return false;
-    };
+    }
     let (target, fs) = match type_ {
         window_switch_type::WINDOW_SWITCH_TYPE_SESSION => (
-            format!("={name}:"),
+            format!("${session}:"),
             cmd_find_state::from_session(s, cmd_find_flags::empty()),
         ),
         window_switch_type::WINDOW_SWITCH_TYPE_WINDOW => {
@@ -718,7 +718,7 @@ fn window_switch_run_command(mode: ModeId, c: Option<ClientId>) -> bool {
                 return false;
             };
             (
-                format!("={name}:{winlink}."),
+                format!("${session}:{winlink}."),
                 cmd_find_state::from_winlink(wl, cmd_find_flags::empty()),
             )
         }

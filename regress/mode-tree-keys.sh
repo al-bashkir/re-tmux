@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the targets of a tree mode have the session ID
 # The keys of the tree modes (choose-tree and switch-mode) that no other script
 # ran: expand and collapse the current item and all items (Right, Left, +, -,
 # l, h, M-+, M--), tag and untag (t, T, C-t), the command for the tagged or the
@@ -105,10 +106,12 @@ lastrow() { $TMUX2 capture-pane -p -t "$OUTER" | sed -e 's/ *$//' | grep -v '^$'
 # clear it.
 picked()
 {
+	# The targets have the session IDs: a is $0 and b is $1.
+	w=$(printf '%s\n' "$2" | sed 's/=a:/$0:/g; s/=b:/$1:/g')
 	n=0
-	while [ "$($TMUX show -gv @picked)" != "$2" ]; do
+	while [ "$($TMUX show -gv @picked)" != "$w" ]; do
 		n=$((n + 1))
-		[ $n -le 50 ] || fail "$1: picked '$($TMUX show -gv @picked)', want '$2'"
+		[ $n -le 50 ] || fail "$1: picked '$($TMUX show -gv @picked)', want '$w'"
 		sleep 0.1
 	done
 	$TMUX set -g @picked '' || fail "set @picked failed"
