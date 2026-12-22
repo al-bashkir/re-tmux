@@ -3471,12 +3471,16 @@ impl screen_write_ctx<'_> {
         // Don't need to check that the attributes and whatnot are still the
         // same - input_parse will end the collection when anything that isn't
         // a plain character is encountered.
+        //
+        // Without wrapping, collect up to but not including the last column. Leave that cell to
+        // `cell` so repeated writes overwrite it and the cursor remains at the right edge.
 
         let s = self.screen();
         if (gc.data.width != 1 || gc.data.size != 1 || gc.data.data[0] >= 0x7f)
             || gc.flags.intersects(grid_flag::TAB)
             || gc.attr.intersects(grid_attr::GRID_ATTR_CHARSET)
-            || !s.mode.intersects(mode_flag::MODE_WRAP)
+            || (!s.mode.intersects(mode_flag::MODE_WRAP)
+                && s.cx.wrapping_add(self.item.used) >= sx.wrapping_sub(1))
             || s.mode.intersects(mode_flag::MODE_INSERT)
             || s.sel.is_some()
         {
