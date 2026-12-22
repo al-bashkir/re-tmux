@@ -39,16 +39,6 @@ pub static GRID_PADDING_CELL: grid_cell = grid_cell::new(
 );
 
 /// Cleared grid cell data.
-pub static GRID_CLEARED_CELL: grid_cell = grid_cell::new(
-    utf8_data::new(*b" ", 0, 1, 1),
-    grid_attr::empty(),
-    grid_flag::CLEARED,
-    8,
-    8,
-    8,
-    0,
-);
-
 pub const GRID_CLEARED_ENTRY: grid_cell_entry =
     grid_cell_entry::new(0, 8, 8, b' ', grid_flag::CLEARED);
 
@@ -431,35 +421,46 @@ impl grid_line {
             .count()
     }
 
-    /// Copy default into the cell at `px`.
-    fn clear_cell(&mut self, px: usize, bg: c_uint, moved: bool) {
-        let gce = &mut self.cells[px];
-        let old_offset = gce.offset();
-        let had_extd = gce.flags.intersects(grid_flag::EXTENDED);
+    /// Clear the cells of `range` with the background `bg`. With `keep`, a cell that has an
+    /// extended entry keeps it, so that cells which are cleared again and again do not use more
+    /// and more of them (they are only compacted when scrolled off screen). Not for cells that
+    /// were moved: their entries are in use by the cells they moved to.
+    fn clear_cells(&mut self, range: std::ops::Range<usize>, bg: c_uint, keep: bool) {
+        let keep = keep && self.extdsize != 0;
+        let rgb = bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) as u32 != 0;
 
-        *gce = GRID_CLEARED_ENTRY;
-        if !moved && had_extd && old_offset < self.extdsize() {
-            // Reuse the extended entry, so that cells which are cleared again and again do not
-            // use more and more of them (they are only compacted when scrolled off screen). Not
-            // for a cell that was moved: its extended entry is in use by the cell it moved to.
-            self.cells[px].flags |= grid_flag::EXTENDED;
-            self.cells[px].set_offset(old_offset);
-            let gee = self.extended_cell(px, &GRID_CLEARED_CELL);
-            if bg != 8 {
-                gee.bg = bg as i32;
-            }
-        } else if bg != 8 {
-            if (bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) as u32) != 0 {
-                let flags = self.cells[px].flags;
-                self.get_extended_cell(px, flags);
-                let gee = self.extended_cell(px, &GRID_CLEARED_CELL);
-                gee.bg = bg as i32;
+        let mut blank = GRID_CLEARED_ENTRY;
+        if bg & COLOUR_FLAG_256 as u32 != 0 {
+            blank.flags |= grid_flag::BG256;
+        }
+        blank.set_bg(bg as c_uchar);
+        if !rgb && !keep {
+            self.cells[range].fill(blank);
+            return;
+        }
+
+        let gee = grid_extd_entry {
+            data: utf8_build_one(b' '),
+            attr: 0,
+            flags: 0,
+            fg: 8,
+            bg: bg as i32,
+            us: 8,
+            link: 0,
+        };
+        for px in range {
+            let gce = &mut self.cells[px];
+            if keep && gce.flags.contains(grid_flag::EXTENDED) && gce.offset() < self.extdsize {
+                gce.flags = grid_flag::CLEARED | grid_flag::EXTENDED;
+            } else if rgb {
+                self.get_extended_cell(px, grid_flag::CLEARED);
             } else {
-                if (bg & COLOUR_FLAG_256 as u32) != 0 {
-                    self.cells[px].flags |= grid_flag::BG256;
-                }
-                self.cells[px].set_bg(bg as c_uchar);
+                *gce = blank;
+                continue;
             }
+            self.flags |= grid_line_flag::EXTENDED;
+            let offset = self.cells[px].offset() as usize;
+            self.extd[offset] = gee;
         }
     }
 
@@ -551,11 +552,6 @@ fn grid_line_set_time(gl: &mut grid_line) {
 /// Adjust number of lines. The lines that are cut off are dropped, and new lines are empty.
 pub fn grid_adjust_lines(gd: &mut grid, lines: c_uint) {
     gd.linedata.resize_with(lines as usize, grid_line::default);
-}
-
-/// Copy default into a cell.
-fn grid_clear_cell(gd: &mut grid, px: c_uint, py: c_uint, bg: c_uint, moved: bool) {
-    gd.linedata[py as usize].clear_cell(px as usize, bg, moved);
 }
 
 /// Check grid y position: true if there is no line at `py`.
@@ -793,24 +789,8 @@ fn grid_expand_line(gd: &mut grid, py: c_uint, mut sx: c_uint, bg: c_uint) {
         sx = gd_sx;
     }
 
-    if bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) as u32 != 0 {
-        // Each cell gets its own extended entry. The new entries must be zero first: clear_cell
-        // looks at the old entry.
-        gl.grow_cells(sx as usize, GRID_ZERO_ENTRY);
-        for xx in gl.cellsize as u32..sx {
-            gl.clear_cell(xx as usize, bg, false);
-        }
-    } else {
-        // All the new cells are the same compact entry.
-        let mut gce = GRID_CLEARED_ENTRY;
-        if bg != 8 {
-            if bg & COLOUR_FLAG_256 as u32 != 0 {
-                gce.flags |= grid_flag::BG256;
-            }
-            gce.set_bg(bg as c_uchar);
-        }
-        gl.grow_cells(sx as usize, gce);
-    }
+    gl.grow_cells(sx as usize, GRID_ZERO_ENTRY);
+    gl.clear_cells(gl.cellsize as usize..sx as usize, bg, false);
     gl.cellsize = sx as u16;
 }
 
@@ -963,7 +943,7 @@ pub fn grid_clear(gd: &mut grid, px: c_uint, py: c_uint, nx: c_uint, ny: c_uint,
         }
         let mut ox = nx;
         if COLOUR_DEFAULT(bg as i32) {
-            if px > sx {
+            if px >= sx {
                 continue;
             }
             if px + nx > sx {
@@ -972,9 +952,7 @@ pub fn grid_clear(gd: &mut grid, px: c_uint, py: c_uint, nx: c_uint, ny: c_uint,
         }
 
         grid_expand_line(gd, yy, px + ox, 8); // default bg first
-        for xx in px..px + ox {
-            grid_clear_cell(gd, xx, yy, bg, false);
-        }
+        gd.linedata[yy as usize].clear_cells(px as usize..(px + ox) as usize, bg, true);
     }
 }
 
@@ -1121,13 +1099,14 @@ pub fn grid_move_cells(gd: &mut grid, dx: c_uint, px: c_uint, py: c_uint, nx: c_
         gl.cellused = (dx + nx) as u16;
     }
 
-    // Wipe any cells that have been moved
-    for xx in px..px + nx {
-        if xx >= dx && xx < dx + nx {
-            continue;
-        }
-        gl.clear_cell(xx as usize, bg, true);
+    // Clear the source cells outside the destination.
+    let (mut from, mut end) = (px, px + nx);
+    if dx > px {
+        end = end.min(dx);
+    } else if px < dx + nx {
+        from = dx + nx;
     }
+    gl.clear_cells(from as usize..end as usize, bg, false);
 }
 
 /// Get ANSI foreground sequence.
