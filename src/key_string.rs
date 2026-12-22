@@ -65,10 +65,10 @@ macro_rules! KEYC_MOUSE_STRING {
                 KEYC_MOUSE_LOCATION_STATUS_DEFAULT
             ),
             KEYC_MOUSE_ENTRY!(
-                concat!($s, "StatusBorder"),
+                concat!($s, "SideStatusBorder"),
                 $t,
                 0,
-                KEYC_MOUSE_LOCATION_STATUS_BORDER
+                KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER
             ),
             KEYC_MOUSE_ENTRY!(
                 concat!($s, "ScrollbarUp"),
@@ -146,10 +146,10 @@ macro_rules! KEYC_MOUSE_STRING_I {
                 KEYC_MOUSE_LOCATION_STATUS_DEFAULT
             ),
             KEYC_MOUSE_ENTRY!(
-                concat!($s, $i, "StatusBorder"),
+                concat!($s, $i, "SideStatusBorder"),
                 $t,
                 $i,
-                KEYC_MOUSE_LOCATION_STATUS_BORDER
+                KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER
             ),
             KEYC_MOUSE_ENTRY!(
                 concat!($s, $i, "ScrollbarUp"),
@@ -252,13 +252,119 @@ macro_rules! KEYC_MOUSE_STRING11 {
         concat_array!($out, $out_i, KEYC_MOUSE_STRING_I!($t, $s, 9));
         concat_array!($out, $out_i, KEYC_MOUSE_STRING_I!($t, $s, 10));
         concat_array!($out, $out_i, KEYC_MOUSE_STRING_I!($t, $s, 11));
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 1, 1);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 2, 2);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 3, 3);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 6, 6);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 7, 7);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 8, 8);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 9, 9);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 10, 10);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 11, 11);
     };
 }
 
-static KEY_STRING_TABLE: [key_string_table_entry; 1444] = const {
+// The side status line entries of one mouse key type: `$i` is the number in the name ("" for
+// none) and `$b` the button.
+macro_rules! KEYC_SIDE_STRING {
+    ($out:ident, $out_i:ident, $t:ident, $s:literal, $i:literal, $b:literal) => {
+        concat_array!(
+            $out,
+            $out_i,
+            [
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatus"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusLeft"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_LEFT
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusRight"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_RIGHT
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusDefault"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_DEFAULT
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl0"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL0
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl1"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL1
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl2"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL2
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl3"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL3
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl4"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL4
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl5"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL5
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl6"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL6
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl7"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL7
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl8"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL8
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl9"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL9
+                ),
+            ]
+        );
+    };
+}
+
+static KEY_STRING_TABLE: [key_string_table_entry; 2369] = const {
     let mut out_i: usize = 0;
-    let mut out: [key_string_table_entry; 1444] =
-        [key_string_table_entry { string: "", key: 0 }; 1444];
+    let mut out: [key_string_table_entry; 2369] =
+        [key_string_table_entry { string: "", key: 0 }; 2369];
 
     let function_keys = [
         key_string_table_entry::new("F1", keyc::KEYC_F1 as u64 | KEYC_IMPLIED_META),
@@ -359,6 +465,100 @@ static KEY_STRING_TABLE: [key_string_table_entry; 1444] = const {
     concat_array!(out, out_i, function_keys);
 
     // Mouse keys.
+    let side_moves = [
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatus",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusLeft",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_LEFT
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusRight",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_RIGHT
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusDefault",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_DEFAULT
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusBorder",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl0",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL0
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl1",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL1
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl2",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL2
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl3",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL3
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl4",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL4
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl5",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL5
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl6",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL6
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl7",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL7
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl8",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL8
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl9",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL9
+        ),
+    ];
+    concat_array!(out, out_i, side_moves);
+
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_MOUSEDOWN, "MouseDown");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_MOUSEUP, "MouseUp");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_MOUSEDRAG, "MouseDrag");
@@ -369,6 +569,8 @@ static KEY_STRING_TABLE: [key_string_table_entry; 1444] = const {
         out_i,
         KEYC_MOUSE_STRING!(KEYC_TYPE_WHEELDOWN, "WheelDown")
     );
+    KEYC_SIDE_STRING!(out, out_i, KEYC_TYPE_WHEELUP, "WheelUp", "", 0);
+    KEYC_SIDE_STRING!(out, out_i, KEYC_TYPE_WHEELDOWN, "WheelDown", "", 0);
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_SECONDCLICK, "SecondClick");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_DOUBLECLICK, "DoubleClick");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_TRIPLECLICK, "TripleClick");
@@ -647,13 +849,27 @@ mod tests {
     ];
     const WHEEL_TYPES: [(&str, u64); 2] = [("WheelDown", 8), ("WheelUp", 9)];
     const BUTTONS: [u64; 9] = [1, 2, 3, 6, 7, 8, 9, 10, 11];
-    const LOCATIONS: [(&str, u64); 21] = [
+    const LOCATIONS: [(&str, u64); 35] = [
+        ("SideStatus", 21),
+        ("SideStatusLeft", 22),
+        ("SideStatusRight", 23),
+        ("SideStatusDefault", 24),
+        ("SideStatusControl0", 25),
+        ("SideStatusControl1", 26),
+        ("SideStatusControl2", 27),
+        ("SideStatusControl3", 28),
+        ("SideStatusControl4", 29),
+        ("SideStatusControl5", 30),
+        ("SideStatusControl6", 31),
+        ("SideStatusControl7", 32),
+        ("SideStatusControl8", 33),
+        ("SideStatusControl9", 34),
         ("Pane", 0),
         ("Status", 1),
         ("StatusLeft", 2),
         ("StatusRight", 3),
         ("StatusDefault", 4),
-        ("StatusBorder", 5),
+        ("SideStatusBorder", 5),
         ("Border", 6),
         ("ScrollbarUp", 7),
         ("ScrollbarSlider", 8),
@@ -716,13 +932,14 @@ mod tests {
             }
         }
         // All of them are in the table and nothing else is a mouse key there.
-        assert_eq!(n, 21 * (7 * 9 + 2));
+        assert_eq!(n, 35 * (7 * 9 + 2));
+        // And the 15 names of the moves on the side status line.
         assert_eq!(
             KEY_STRING_TABLE
                 .iter()
                 .filter(|e| KEYC_IS_MOUSE(e.key))
                 .count(),
-            n
+            n + 15
         );
 
         // Modifiers and flags go on top and do not change the key.

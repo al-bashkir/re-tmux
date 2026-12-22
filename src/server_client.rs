@@ -1152,9 +1152,10 @@ fn server_client_check_mouse_status(
     (m.sideat, m.sidewidth) = (sideat, sidewidth);
 
     // A drag of the border goes on wherever the mouse is.
-    if mflag != 0 && mloc == KEYC_MOUSE_LOCATION_STATUS_BORDER {
+    if mflag != 0 && mloc == KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER {
         return Some(mloc);
     }
+    let mut side = false;
     let start_drag = || {
         if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && mflag == 0 {
             client_update(c, |cl| cl.tty.mouse_drag_status = 1);
@@ -1183,50 +1184,66 @@ fn server_client_check_mouse_status(
         let separator = if at == 0 { m.sidewidth - 1 } else { at };
         start_drag();
         if m.sidewidth > 1 && x == separator {
-            return Some(KEYC_MOUSE_LOCATION_STATUS_BORDER);
+            return Some(KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER);
         }
+        side = true;
         status_side_get_range(c, x - at, y - top)
     };
+    // The location on the side status line has keys of its own.
+    let on = |status, side_status| if side { side_status } else { status };
     let Some(sr) = sr else {
-        return Some(KEYC_MOUSE_LOCATION_STATUS_DEFAULT);
+        return Some(on(
+            KEYC_MOUSE_LOCATION_STATUS_DEFAULT,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_DEFAULT,
+        ));
     };
 
+    let range = on(KEYC_MOUSE_LOCATION_STATUS, KEYC_MOUSE_LOCATION_SIDE_STATUS);
     Some(match sr.type_ {
         style_range_type::STYLE_RANGE_NONE => return None,
         style_range_type::STYLE_RANGE_LEFT => {
             log_debug!("mouse range: left");
-            KEYC_MOUSE_LOCATION_STATUS_LEFT
+            on(
+                KEYC_MOUSE_LOCATION_STATUS_LEFT,
+                KEYC_MOUSE_LOCATION_SIDE_STATUS_LEFT,
+            )
         }
         style_range_type::STYLE_RANGE_RIGHT => {
             log_debug!("mouse range: right");
-            KEYC_MOUSE_LOCATION_STATUS_RIGHT
+            on(
+                KEYC_MOUSE_LOCATION_STATUS_RIGHT,
+                KEYC_MOUSE_LOCATION_SIDE_STATUS_RIGHT,
+            )
         }
         style_range_type::STYLE_RANGE_PANE => {
             window_pane_find_id(sr.argument)?;
             m.wp = sr.argument as i32;
             log_debug!("mouse range: pane %%{}", m.wp);
-            KEYC_MOUSE_LOCATION_STATUS
+            range
         }
         style_range_type::STYLE_RANGE_WINDOW => {
             let fw = session_winlink_at(s, sr.argument as i32).and_then(winlink_window)?;
             m.w = fw.0 as i32;
             log_debug!("mouse range: window @{}", m.w);
-            KEYC_MOUSE_LOCATION_STATUS
+            range
         }
         style_range_type::STYLE_RANGE_SESSION => {
             session_find_id(sr.argument)?;
             m.s = sr.argument as i32;
             log_debug!("mouse range: session ${}", m.s);
-            KEYC_MOUSE_LOCATION_STATUS
+            range
         }
         style_range_type::STYLE_RANGE_USER => {
             log_debug!("mouse range: user");
-            KEYC_MOUSE_LOCATION_STATUS
+            range
         }
         style_range_type::STYLE_RANGE_CONTROL => {
             let n = sr.argument; // parsing keeps this < 10
             log_debug!("mouse range: control {}", n);
-            keyc_mouse_location_control(n)
+            on(
+                keyc_mouse_location_control(n),
+                keyc_mouse_location_side_control(n),
+            )
         }
     })
 }
@@ -2049,12 +2066,8 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
 
                         // Binding movement keys is useless since we only turn them on when the
                         // application requests, so don't let them exit the prefix table.
-                        if key == KEYC_MOUSEMOVE_PANE
-                            || key == KEYC_MOUSEMOVE_STATUS
-                            || key == KEYC_MOUSEMOVE_STATUS_LEFT
-                            || key == KEYC_MOUSEMOVE_STATUS_RIGHT
-                            || key == KEYC_MOUSEMOVE_STATUS_DEFAULT
-                            || key == KEYC_MOUSEMOVE_BORDER
+                        if key & KEYC_MASK_TYPE
+                            == KEYC_SHIFT_TYPE(key_code_type::KEYC_TYPE_MOUSEMOVE)
                         {
                             break 'forward_key;
                         }
