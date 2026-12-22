@@ -155,11 +155,8 @@ pub fn grid_view_insert_cells(gd: &mut grid, mut px: u32, mut py: u32, nx: u32, 
 
     let sx = grid_view_x(gd, gd.sx);
 
-    if px >= sx - 1 {
-        grid_clear(gd, px, py, 1, 1, bg);
-    } else {
-        grid_move_cells(gd, px + nx, px, py, sx - px - nx, bg);
-    }
+    grid_move_cells(gd, px + nx, px, py, sx - px - nx, bg);
+    grid_clear(gd, px, py, nx, 1, bg);
 }
 
 /// Delete characters.

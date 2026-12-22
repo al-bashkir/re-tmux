@@ -1546,7 +1546,10 @@ impl screen_write_ctx<'_> {
 
         let s = self.screen_mut();
         let (cx, cy) = (s.cx, s.cy);
-        grid_view_insert_cells(s.grid_mut(), cx, cy, nx, bg);
+        let gd = s.grid_mut();
+        screen_write_clear_padding(gd, cx, cy);
+        screen_write_clear_padding(gd, sx - nx, cy);
+        grid_view_insert_cells(gd, cx, cy, nx, bg);
 
         self.collect_flush(0, "screen_write_insertcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
@@ -1590,7 +1593,10 @@ impl screen_write_ctx<'_> {
 
         let s = self.screen_mut();
         let (cx, cy) = (s.cx, s.cy);
-        grid_view_delete_cells(s.grid_mut(), cx, cy, nx, bg);
+        let gd = s.grid_mut();
+        screen_write_clear_padding(gd, cx, cy);
+        screen_write_clear_padding(gd, cx + nx, cy);
+        grid_view_delete_cells(gd, cx, cy, nx, bg);
 
         self.collect_flush(0, "screen_write_deletecharacter");
         ttyctx.data = tty_ctx_data::N(nx);
@@ -1634,7 +1640,10 @@ impl screen_write_ctx<'_> {
 
         let s = self.screen_mut();
         let (cx, cy) = (s.cx, s.cy);
-        grid_view_clear(s.grid_mut(), cx, cy, nx, 1, bg);
+        let gd = s.grid_mut();
+        screen_write_clear_padding(gd, cx, cy);
+        screen_write_clear_padding(gd, cx + nx, cy);
+        grid_view_clear(gd, cx, cy, nx, 1, bg);
 
         self.collect_flush(0, "screen_write_clearcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
@@ -1800,7 +1809,9 @@ impl screen_write_ctx<'_> {
             }
         }
 
-        grid_view_clear(self.screen_mut().grid_mut(), cx, cy, sx - cx, 1, bg);
+        let gd = self.screen_mut().grid_mut();
+        screen_write_clear_padding(gd, cx, cy);
+        grid_view_clear(gd, cx, cy, sx - cx, 1, bg);
 
         let item = screen_write_citem {
             x: cx,
@@ -1834,6 +1845,7 @@ impl screen_write_ctx<'_> {
         if cx > sx - 1 {
             grid_view_clear(gd, 0, cy, sx, 1, bg);
         } else {
+            screen_write_clear_padding(gd, cx + 1, cy);
             grid_view_clear(gd, 0, cy, cx + 1, 1, bg);
         }
 
@@ -2040,6 +2052,7 @@ impl screen_write_ctx<'_> {
         } else {
             let gd = self.screen_mut().grid_mut();
             if cx < sx {
+                screen_write_clear_padding(gd, cx, cy);
                 grid_view_clear(gd, cx, cy, sx - cx, 1, bg);
             }
             grid_view_clear(gd, 0, cy + 1, sx, sy - (cy + 1), bg);
@@ -2091,6 +2104,7 @@ impl screen_write_ctx<'_> {
         if cx > sx - 1 {
             grid_view_clear(gd, 0, cy, sx, 1, bg);
         } else {
+            screen_write_clear_padding(gd, cx + 1, cy);
             grid_view_clear(gd, 0, cy, cx + 1, 1, bg);
         }
 
@@ -3297,6 +3311,51 @@ fn screen_write_clear_cell(gd: &mut grid, px: u32, py: u32) {
     grid_view_set_cell(gd, px, py, &gc);
 }
 
+/// If the cell at `px` is padding, it belongs to a tab or wide character that starts to its left
+/// and is about to be cut in two. Replace it and its padding with blank cells: a tab keeps its
+/// attributes, a wide character only its background. Gives true if cells were replaced.
+fn screen_write_clear_padding(gd: &mut grid, px: u32, py: u32) -> bool {
+    let sx = gd.sx;
+    if px >= sx {
+        return false;
+    }
+    let mut gc = grid_view_get_cell(gd, px, py);
+    if !gc.flags.intersects(grid_flag::PADDING) {
+        return false;
+    }
+
+    // Find the leading cell.
+    let mut xx = px;
+    while xx > 0 {
+        xx -= 1;
+        gc = grid_view_get_cell(gd, xx, py);
+        if !gc.flags.intersects(grid_flag::PADDING) {
+            break;
+        }
+    }
+
+    let blank = gc.flags.intersects(grid_flag::TAB).then(|| {
+        let mut blank = gc;
+        blank.flags.remove(grid_flag::TAB);
+        utf8_set(&mut blank.data, b' ');
+        blank
+    });
+    loop {
+        match &blank {
+            Some(blank) => grid_view_set_cell(gd, xx, py, blank),
+            None => screen_write_clear_cell(gd, xx, py),
+        }
+        xx += 1;
+        if xx == sx
+            || !grid_view_get_cell(gd, xx, py)
+                .flags
+                .intersects(grid_flag::PADDING)
+        {
+            return true;
+        }
+    }
+}
+
 /// Insert clears in the line `cl` (the line `y` of the grid) for a range of cells already cleared
 /// in the grid. Adjacent cells may have come from different characters and so have different
 /// backgrounds, so this is done in runs of the same colour.
@@ -3343,8 +3402,6 @@ impl screen_write_ctx<'_> {
     /// Finish and store collected cells.
     pub fn collect_end(&mut self) {
         let mut ci = self.item;
-        let mut bx = 0;
-        let mut bnx = 0;
 
         if ci.used == 0 {
             return;
@@ -3372,29 +3429,34 @@ impl screen_write_ctx<'_> {
         };
         cl.insert(ci);
 
-        if cx != 0 {
-            let mut xx = cx;
-            while xx > 0 {
-                let gc = grid_view_get_cell(gd, xx, cy);
+        // Break up the tabs and wide characters that either end of the cells cuts, and clear
+        // the parts of a wide character that are outside the cells.
+        let end = cx + ci.used;
+        for px in [cx, end] {
+            if px >= gd.sx {
+                continue;
+            }
+            let mut gc = grid_view_get_cell(gd, px, cy);
+            if !gc.flags.intersects(grid_flag::PADDING) {
+                continue;
+            }
+            let mut bx = px;
+            while bx > 0 {
+                bx -= 1;
+                gc = grid_view_get_cell(gd, bx, cy);
                 if !gc.flags.intersects(grid_flag::PADDING) {
                     break;
                 }
-                screen_write_clear_cell(gd, xx, cy);
-                log_debug!("screen_write_collect_end: padding erased (before) at {xx} (cx {cx})");
-                xx -= 1;
             }
-            if xx != cx {
-                // The loop stops before it reads column 0. At another column it stopped at a
-                // cell that is not padding, which the loop did not change.
-                let gc = grid_view_get_cell(gd, xx, cy);
-                if gc.data.width > 1 || gc.flags.intersects(grid_flag::PADDING) {
-                    screen_write_clear_cell(gd, xx, cy);
-                    log_debug!(
-                        "screen_write_collect_end: padding erased (before) at {xx} (cx {cx})"
-                    );
+            let ex = bx + u32::from(gc.data.width);
+            screen_write_clear_padding(gd, px, cy);
+            if !gc.flags.intersects(grid_flag::TAB) {
+                if bx < cx {
+                    screen_write_insert_clears(cl, gd, cy, bx, cx - bx);
                 }
-                bx = xx;
-                bnx = cx - xx;
+                if ex > end {
+                    screen_write_insert_clears(cl, gd, cy, end, ex - end);
+                }
             }
         }
 
@@ -3402,31 +3464,7 @@ impl screen_write_ctx<'_> {
         if let Some(bytes) = cl.data.get(ci.x as usize..(ci.x + ci.used) as usize) {
             grid_view_set_cells(gd, cx, cy, &ci.gc, bytes);
         }
-        if bnx != 0 {
-            screen_write_insert_clears(cl, gd, cy, bx, bnx);
-        }
-        self.set_cursor((cx + ci.used) as i32, -1);
-
-        let s = self.screen_mut();
-        let cx = s.cx;
-        let sx = s.grid().sx;
-        let (gd, lines) = screen_write_grid_and_lines(s);
-        let Some(cl) = lines.get_mut(cy as usize) else {
-            return;
-        };
-        let mut xx = cx;
-        while xx < sx {
-            let gc = grid_view_get_cell(gd, xx, cy);
-            if !gc.flags.intersects(grid_flag::PADDING) {
-                break;
-            }
-            screen_write_clear_cell(gd, xx, cy);
-            log_debug!("screen_write_collect_end: padding erased (after) at {xx} (cx {cx})");
-            xx += 1;
-        }
-        if xx != cx {
-            screen_write_insert_clears(cl, gd, cy, cx, xx - cx);
-        }
+        self.set_cursor(end as i32, -1);
     }
 
     /// Write cell data, collecting if necessary.
@@ -3487,15 +3525,6 @@ impl screen_write_ctx<'_> {
 impl screen_write_ctx<'_> {
     /// Write cell data.
     pub fn cell(&mut self, gc: &grid_cell) {
-        let mut ttyctx = tty_ctx::default();
-
-        let (sx, sy) = self.size();
-
-        let width = gc.data.width as u32;
-        // xx, not_wrap;
-        let mut skip = true;
-        let mut redraw = false;
-
         // Ignore padding cells.
         if gc.flags.intersects(grid_flag::PADDING) {
             return;
@@ -3505,44 +3534,72 @@ impl screen_write_ctx<'_> {
         if self.combine(gc) {
             return;
         }
+        self.cell1(gc, 0);
+    }
+
+    /// Write a cell, replacing the `old_width` columns already written for its base.
+    fn cell1(&mut self, gc: &grid_cell, old_width: u32) {
+        let mut ttyctx = tty_ctx::default();
+
+        let (sx, sy) = self.size();
+
+        let width = gc.data.width as u32;
+        // xx, not_wrap;
+        let mut skip = true;
+        let mut redraw = false;
+
+        // If this character is wider than the screen, ignore it.
+        if width > sx {
+            return;
+        }
 
         // Flush any existing scrolling.
         self.collect_flush(1, "screen_write_cell");
 
         // If this character doesn't fit, ignore it.
         let s = self.screen();
-        let (cx, cy, mode) = (s.cx, s.cy, s.mode);
-        if !mode.intersects(mode_flag::MODE_WRAP)
-            && width > 1
-            && (width > sx || (cx != sx && cx > sx - width))
-        {
+        let (cx, mode) = (s.cx, s.mode);
+        if !mode.intersects(mode_flag::MODE_WRAP) && width > 1 && cx != sx && cx > sx - width {
             return;
         }
 
-        // If in insert mode, make space for the cells.
-        if mode.intersects(mode_flag::MODE_INSERT) {
-            grid_view_insert_cells(self.screen_mut().grid_mut(), cx, cy, width, 8);
-            skip = false;
+        // Do not insert again for columns already written on this line.
+        let mut ins_width = width;
+        if cx <= sx - width {
+            ins_width = ins_width.saturating_sub(old_width);
         }
 
         // Check this will fit on the current line and wrap if not.
-        if mode.intersects(mode_flag::MODE_WRAP) && width <= sx && cx > sx - width {
+        if mode.intersects(mode_flag::MODE_WRAP) && cx > sx - width {
             // log_debug("%s: wrapped at %u,%u", __func__, cx, cy);
             self.linefeed(true, 8);
             self.set_cursor(0, -1);
             self.collect_flush(0, "screen_write_cell");
         }
 
-        // Sanity check cursor position. (A character wider than the screen is ignored: C wraps
-        // sx - width here and writes the padding cells beyond the line.)
+        // Sanity check cursor position.
         let (cx, cy) = self.cursor();
-        if width > sx || cx > sx - width || cy > sy - 1 {
+        if cx > sx - width || cy > sy - 1 {
             return;
         }
-        self.initctx(&mut ttyctx, 0, 0);
 
-        // Handle overwriting of UTF-8 characters. The line is read once: if nothing changes it
-        // below (skip stays true), these are still what the line holds at the cursor.
+        // If in insert mode, make space for the new columns.
+        if mode.intersects(mode_flag::MODE_INSERT) && ins_width != 0 {
+            let gd = self.screen_mut().grid_mut();
+            let px = cx + width - ins_width;
+            redraw |= screen_write_clear_padding(gd, px, cy);
+            redraw |= screen_write_clear_padding(gd, sx - ins_width, cy);
+            grid_view_insert_cells(gd, px, cy, ins_width, 8);
+            skip = false;
+        }
+        self.initctx(&mut ttyctx, 0, 0);
+        if old_width != 0 {
+            ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_INVALIDATE;
+        }
+
+        // Clear tabs and wide characters cut by either end of the write. The line is read once:
+        // if nothing changes it below (skip stays true), these are still what the line holds at
+        // the cursor.
         let gd = self.screen_mut().grid_mut();
         let y = gd.hsize + cy;
         let (extended, cellsize, entry) = {
@@ -3554,8 +3611,9 @@ impl screen_write_ctx<'_> {
             )
         };
         if extended {
-            let now_gc = grid_view_get_cell(self.screen().grid(), cx, cy);
-            if self.overwrite(&now_gc, width) {
+            let start = screen_write_clear_padding(gd, cx, cy);
+            let end = screen_write_clear_padding(gd, cx + width, cy);
+            if start || end {
                 redraw = true;
                 skip = false;
             }
@@ -3614,19 +3672,23 @@ impl screen_write_ctx<'_> {
         // Move the cursor. If not wrapping, stick at the last character and
         // replace it.
         let not_wrap = !(mode.intersects(mode_flag::MODE_WRAP)) as i32;
-        if cx <= (sx as i32 - not_wrap - width as i32) as u32 {
+        if width as i32 <= sx as i32 - not_wrap
+            && cx <= (sx as i32 - not_wrap - width as i32) as u32
+        {
             self.set_cursor((cx + width) as i32, -1);
         } else {
             self.set_cursor(sx as i32 - not_wrap, -1);
         }
 
         // Create space for character in insert mode.
-        if mode.intersects(mode_flag::MODE_INSERT) {
+        if mode.intersects(mode_flag::MODE_INSERT) && ins_width != 0 {
             self.collect_flush(0, "screen_write_cell");
-            ttyctx.data = tty_ctx_data::N(width);
+            ttyctx.ocx += width - ins_width;
+            ttyctx.data = tty_ctx_data::N(ins_width);
             if self.should_draw_line(cy) {
                 self.tty_send(tty_cmd_insertcharacter, &mut ttyctx);
             }
+            ttyctx.ocx -= width - ins_width;
         }
 
         // If not writing, done now.
@@ -3671,7 +3733,7 @@ impl screen_write_ctx<'_> {
     /// it.
     fn combine(&mut self, gc: &grid_cell) -> bool {
         let ud = &gc.data;
-        let (mut cx, cy) = self.cursor();
+        let (cx, cy) = self.cursor();
 
         let mut ttyctx = tty_ctx::default();
 
@@ -3751,18 +3813,29 @@ impl screen_write_ctx<'_> {
 
         // Force the width to 2 for modifiers and variation selector.
         if last.data.width == 1 && force_wide {
+            let (sx, _) = self.size();
+            let wrap = self.screen().mode.intersects(mode_flag::MODE_WRAP);
+            if sx < 2 || (cx == sx && !wrap) {
+                return true;
+            }
             last.data.width = 2;
-            n = 2;
-            cx += 1;
-        } else {
-            force_wide = false;
+
+            // Clear the old character before moving to the next line.
+            if cx == sx {
+                let mut tmp_gc = last;
+                utf8_set(&mut tmp_gc.data, b' ');
+                self.set_cursor(cx as i32 - 1, cy as i32);
+                self.cell1(&tmp_gc, 1);
+            }
+
+            // Write through the normal path.
+            self.set_cursor(cx as i32 - 1, cy as i32);
+            self.cell1(&last, 1);
+            return true;
         }
 
         // Set the new cell.
         grid_view_set_cell(self.screen_mut().grid_mut(), cx - n, cy, &last);
-        if force_wide {
-            grid_view_set_padding(self.screen_mut().grid_mut(), cx - 1, cy, last.bg);
-        }
 
         // Check if all of this character is visible. No character will be obscured in the middle,
         // only on left or right, but there could be an empty range in the visible ranges so we add
@@ -3776,81 +3849,15 @@ impl screen_write_ctx<'_> {
             return true;
         }
 
-        // Redraw the combined cell. If forcing the cell to width 2, reset the
-        // cached cursor position in the tty, since we don't really know
-        // whether the terminal thought the character was width 1 or width 2
-        // and what it is going to do now.
+        // Redraw the combined cell.
         self.set_cursor(cx as i32 - n as i32, cy as i32);
         self.initctx(&mut ttyctx, 0, 0);
-        if force_wide {
-            ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_INVALIDATE;
-        }
         if self.should_draw_line(cy) {
             self.tty_send_cell(tty_cmd_cell, &mut ttyctx, &last);
         }
         self.set_cursor(cx as i32, cy as i32);
 
         true
-    }
-
-    // UTF-8 wide characters are a bit of an annoyance. They take up more than one
-    // cell on the screen, so following cells must not be drawn by marking them as
-    // padding.
-    //
-    // So far, so good. The problem is, when overwriting a padding cell, or a UTF-8
-    // character, it is necessary to also overwrite any other cells which covered
-    // by the same character.
-
-    /// Clear the padding cells around the cell `gc` at the cursor, which a cell of `width` cells
-    /// is going to overwrite. Gives true if a cell was cleared.
-    fn overwrite(&mut self, gc: &grid_cell, width: u32) -> bool {
-        let (cx, cy) = self.cursor();
-        let gd = self.screen_mut().grid_mut();
-
-        let mut done = false;
-
-        if gc.flags.intersects(grid_flag::PADDING) {
-            // A padding cell, so clear any following and leading padding
-            // cells back to the character. Don't overwrite the current
-            // cell as that happens later anyway.
-            let mut xx = cx + 1;
-            while {
-                xx -= 1;
-                xx > 0
-            } {
-                let tmp_gc = grid_view_get_cell(gd, xx, cy);
-                if !tmp_gc.flags.intersects(grid_flag::PADDING) {
-                    break;
-                }
-                // log_debug("%s: padding at %u,%u", __func__, xx, cy);
-                screen_write_clear_cell(gd, xx, cy);
-            }
-
-            // Overwrite the character at the start of this padding.
-            // log_debug("%s: character at %u,%u", __func__, xx, cy);
-            screen_write_clear_cell(gd, xx, cy);
-            done = true;
-        }
-
-        // Overwrite any padding cells that belong to any UTF-8 characters
-        // we'll be overwriting with the current character.
-        if width != 1 || gc.data.width != 1 || gc.flags.intersects(grid_flag::PADDING) {
-            let mut xx = cx + width - 1;
-            while {
-                xx += 1;
-                xx < gd.sx
-            } {
-                let tmp_gc = grid_view_get_cell(gd, xx, cy);
-                if !tmp_gc.flags.intersects(grid_flag::PADDING) {
-                    break;
-                }
-                // log_debug("%s: overwrite at %u,%u", __func__, xx, cy);
-                screen_write_clear_cell(gd, xx, cy);
-                done = true;
-            }
-        }
-
-        done
     }
 }
 
