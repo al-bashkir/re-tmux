@@ -2791,13 +2791,7 @@ fn input_osc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: 
     match option {
         0 | 2 => input_set_title(ictx, sctx, p),
         4 => input_osc_4(ictx, sctx, p),
-        7 => {
-            if let Some(pane) = ictx.pane()
-                && screen_set_path(sctx.screen_mut(), p, true)
-            {
-                input_redraw_pane_window(pane);
-            }
-        }
+        7 => input_osc_7(ictx, sctx, p),
         8 => input_osc_8(ictx, sctx, p),
         9 => input_osc_9(ictx, sctx, p),
         10 => input_osc_10(ictx, sctx, p),
@@ -3186,10 +3180,49 @@ fn input_osc_9_parse(p: &[u8]) -> Option<(progress_bar_state, i32)> {
 
 /// Handle the OSC 9;4 sequence for progress bars.
 fn input_osc_9(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, arg: &[u8]) {
+    if let Some(path) = arg.strip_prefix(b"9;") {
+        input_osc_9_9(ictx, sctx, path);
+        return;
+    }
     match input_osc_9_parse(arg) {
         Some((state, progress)) => input_set_progress_bar(ictx, sctx, state, progress),
         None => log_debug!("bad OSC 9;4 {}", String::from_utf8_lossy(arg)),
     }
+}
+
+/// Handle the OSC 7 sequence for the working directory.
+fn input_osc_7(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if let Some(pane) = ictx.pane()
+        && screen_set_path(sctx.screen_mut(), p, true)
+    {
+        input_redraw_pane_window(pane);
+    }
+}
+
+/// Handle the OSC 9;9 sequence for the working directory. This is a path, which may be in double
+/// quotes, so make it a file:// URI as from OSC 7.
+fn input_osc_9_9(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let Some(host) = crate::libc::host_name() else {
+        return;
+    };
+    let p = p
+        .strip_prefix(b"\"")
+        .and_then(|p| p.strip_suffix(b"\""))
+        .unwrap_or(p);
+    if !p.starts_with(b"/") {
+        return;
+    }
+
+    let mut uri = b"file://".to_vec();
+    uri.extend_from_slice(&host);
+    for &ch in p {
+        if ch.is_ascii_alphanumeric() || b"-._~/".contains(&ch) {
+            uri.push(ch);
+        } else {
+            uri.extend_from_slice(format!("%{ch:02X}").as_bytes());
+        }
+    }
+    input_osc_7(ictx, sctx, &uri);
 }
 
 /// Handle the OSC 10 sequence for setting and querying foreground colour.
