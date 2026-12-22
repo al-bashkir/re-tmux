@@ -27,13 +27,13 @@ EOF
 $TMUX -C attach -r -t s <$DIR/in >$DIR/out 2>&1
 grep -q '^end$' $DIR/out || { echo "no output at the end:"; cat $DIR/out; exit 1; }
 
-# A client that is not read-only still starts them. The jobs that a command
-# starts run in order, so those of the read-only client have run by then.
-$TMUX list-clients -F x >/dev/null
-$TMUX display-message -p "#(touch $DIR/owner)" >/dev/null
+# A client that is not read-only still starts them. A job stops when its client
+# exits, maybe before it did anything, so the commands are repeated.
 rc=0
 n=0
 until [ -e $DIR/owner ] && [ -e $DIR/hook ]; do
+	$TMUX list-clients -F x >/dev/null
+	$TMUX display-message -p "#(touch $DIR/owner)" >/dev/null
 	n=$((n + 1))
 	[ $n -lt 50 ] || { echo "no job of the owner:"; ls $DIR; rc=1; break; }
 	sleep 0.1
