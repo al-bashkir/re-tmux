@@ -270,6 +270,18 @@ pub fn utf8_ambiguous_is_wide() -> bool {
     AMBIGUOUS_WIDE.get()
 }
 
+thread_local! {
+    /// The widths of the characters seen last, by their first four bytes (no character has four
+    /// zero bytes), so that `utf8_append` does not work out a width again.
+    static WIDTH_SLOTS: [Cell<(u32, u8)>; 256] = const { [const { Cell::new((0, 0)) }; 256] };
+}
+
+/// The key of a character in `WIDTH_SLOTS` and its slot.
+fn utf8_width_slot(ud: &utf8_data) -> (u32, usize) {
+    let key = u32::from_ne_bytes([ud.data[0], ud.data[1], ud.data[2], ud.data[3]]);
+    (key, (key.wrapping_mul(2_654_435_761) >> 24) as usize)
+}
+
 /// Is the code point in a table of inclusive ranges in order?
 pub fn utf8_in_ranges(wc: wchar_t, table: &[(u32, u32)]) -> bool {
     let wc = wc as u32;
@@ -286,6 +298,7 @@ pub fn utf8_update_width_cache(
 ) {
     AMBIGUOUS_WIDE.set(ambiguous_wide);
     CLUSTER_WIDTH.set(cluster_width);
+    WIDTH_SLOTS.with(|slots| slots.iter().for_each(|slot| slot.set((0, 0))));
 
     let mut cache = BTreeMap::new();
     for wc in UTF8_DEFAULT_WIDE {
@@ -644,10 +657,17 @@ pub fn utf8_append(ud: &mut utf8_data, ch: c_uchar) -> utf8_state {
     if ud.width == 0xff {
         return utf8_state::UTF8_ERROR;
     }
-    let Some(width) = utf8_width(ud) else {
-        return utf8_state::UTF8_ERROR;
-    };
-    ud.width = width as u8;
+    let (key, n) = utf8_width_slot(ud);
+    let (seen, width) = WIDTH_SLOTS.with(|slots| slots[n].get());
+    if seen == key {
+        ud.width = width;
+    } else {
+        let Some(width) = utf8_width(ud) else {
+            return utf8_state::UTF8_ERROR;
+        };
+        ud.width = width as u8;
+        WIDTH_SLOTS.with(|slots| slots[n].set((key, ud.width)));
+    }
     utf8_state::UTF8_DONE
 }
 
@@ -1095,6 +1115,23 @@ mod tests {
         utf8_update_width_cache(&[], false, unicode_cluster_width::UNICODE_CLUSTER_SEPARATE);
         assert_eq!(width(0x3b1), None);
         assert_eq!(width(0x1F1FF), Some(1));
+    }
+
+    /// A width that was worked out once is not kept past a change of the options.
+    #[test]
+    fn a_new_option_replaces_the_width_of_a_seen_character() {
+        utf8_locale();
+        let width = || utf8_read("\u{3b1}".as_bytes()).map(|(ud, _)| ud.width);
+        let update = |wide| {
+            utf8_update_width_cache(&[], wide, unicode_cluster_width::UNICODE_CLUSTER_SEPARATE);
+        };
+        update(false);
+        assert_eq!(width(), Some(1));
+        assert_eq!(width(), Some(1));
+        update(true);
+        assert_eq!(width(), Some(2));
+        update(false);
+        assert_eq!(width(), Some(1));
     }
 
     /// The tables are in order without overlaps, and the lookup agrees with a linear search for
