@@ -43,7 +43,10 @@ fn should_combine(with: wchar_t, add: wchar_t) -> bool {
     }
 
     // Emoji skin tone modifiers.
-    matches!(add, 0x1F44B..=0x1F450
+    matches!(add, 0x261D
+        | 0x26F9
+        | 0x270A..=0x270D
+        | 0x1F44B..=0x1F450
         | 0x1F466..=0x1F469
         | 0x1F46E
         | 0x1F470..=0x1F478
