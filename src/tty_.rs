@@ -1566,8 +1566,8 @@ pub fn tty_clamp_line(
         *x = ctx.xoff + px - ctx.wox;
         *rx = nx;
     } else if xoff < ctx.wox as i32 && xend > ctx.wox + ctx.wsx {
-        // Both left and right not visible.
-        *i = ctx.wox;
+        // Both left and right not visible. xoff is signed: the difference wraps as in C.
+        *i = ctx.wox.wrapping_sub(xoff as u32);
         *x = left;
         *rx = ctx.wsx;
     } else if xoff < ctx.wox as i32 {
@@ -1678,7 +1678,7 @@ pub fn tty_clamp_area(
         *rx = nx;
     } else if xoff < ctx.wox && xoff + nx > ctx.wox + ctx.wsx {
         // Both left and right not visible.
-        *i = ctx.wox;
+        *i = ctx.wox - xoff;
         *x = left;
         *rx = ctx.wsx;
     } else if xoff < ctx.wox {
