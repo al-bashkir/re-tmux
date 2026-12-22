@@ -1855,13 +1855,19 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
         Ok(input_csi_type::INPUT_CSI_DA) => match input_get(ictx, 0, 0, 0) {
             -1 => (),
             0 => {
+                // With set-clipboard on, the reply names OSC 52 support.
+                let clip = if options_global_number("set-clipboard") == 2 {
+                    ";52"
+                } else {
+                    ""
+                };
                 #[cfg(feature = "sixel")]
                 {
-                    input_reply!(ictx, "\x1b[?1;2;4c");
+                    input_reply!(ictx, "\x1b[?1;2;4{clip}c");
                 }
                 #[cfg(not(feature = "sixel"))]
                 {
-                    input_reply!(ictx, "\x1b[?1;2c");
+                    input_reply!(ictx, "\x1b[?1;2{clip}c");
                 }
             }
             _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch),
