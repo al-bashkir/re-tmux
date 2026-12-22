@@ -450,6 +450,9 @@ fn input_key_encode(
     mut key: key_code,
     options: &KeyOptions,
 ) -> bool {
+    // Keys from send-keys are like any other key here.
+    key &= !KEYC_SENT;
+
     // Mouse keys need a pane.
     if KEYC_IS_MOUSE(key) {
         return true;
