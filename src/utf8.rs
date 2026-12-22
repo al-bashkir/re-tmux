@@ -212,8 +212,57 @@ fn utf8_parse_width_entry(s: &[u8]) -> Option<(RangeInclusive<wchar_t>, u32)> {
     Some((range, width))
 }
 
+/// The unicode-cluster-width option: the cells that the characters of a cluster (an Indic
+/// conjunct or a consonant with a vowel sign) share, or no cluster.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum unicode_cluster_width {
+    UNICODE_CLUSTER_NARROW,
+    UNICODE_CLUSTER_WIDE,
+    UNICODE_CLUSTER_SEPARATE,
+}
+
+impl unicode_cluster_width {
+    /// The value of the option, which is the number of the choice.
+    pub fn from_option(value: i64) -> Self {
+        match value {
+            0 => Self::UNICODE_CLUSTER_NARROW,
+            1 => Self::UNICODE_CLUSTER_WIDE,
+            _ => Self::UNICODE_CLUSTER_SEPARATE,
+        }
+    }
+}
+
 thread_local! {
     static AMBIGUOUS_WIDE: Cell<bool> = const { Cell::new(false) };
+    static CLUSTER_WIDTH: Cell<unicode_cluster_width> =
+        const { Cell::new(unicode_cluster_width::UNICODE_CLUSTER_SEPARATE) };
+}
+
+pub fn utf8_get_cluster_width() -> unicode_cluster_width {
+    CLUSTER_WIDTH.get()
+}
+
+/// Read the code point at `*offset` of a character and move the offset after it, or none if the
+/// bytes there are no code point.
+pub fn utf8_next_codepoint(ud: &utf8_data, offset: &mut usize) -> Option<wchar_t> {
+    let bytes = ud.initialized_slice().get(*offset..)?;
+    let &first = bytes.first()?;
+    if first < 0x80 {
+        *offset += 1;
+        return Some(first as wchar_t);
+    }
+    let mut one = utf8_data::default();
+    if utf8_open(&mut one, first) != utf8_state::UTF8_MORE {
+        return None;
+    }
+    let size = usize::from(one.size);
+    one.data
+        .get_mut(..size)?
+        .copy_from_slice(bytes.get(..size)?);
+    one.have = one.size;
+    let wc = utf8_towc(&one)?;
+    *offset += size;
+    Some(wc)
 }
 
 /// Are characters with ambiguous East Asian width two cells wide?
@@ -229,9 +278,14 @@ pub fn utf8_in_ranges(wc: wchar_t, table: &[(u32, u32)]) -> bool {
 }
 
 /// Rebuild the cache of widths from the default list and the entries of the codepoint-widths
-/// option, and take the ambiguous-width option.
-pub fn utf8_update_width_cache(entries: &[Vec<u8>], ambiguous_wide: bool) {
+/// option, and take the ambiguous-width and unicode-cluster-width options.
+pub fn utf8_update_width_cache(
+    entries: &[Vec<u8>],
+    ambiguous_wide: bool,
+    cluster_width: unicode_cluster_width,
+) {
     AMBIGUOUS_WIDE.set(ambiguous_wide);
+    CLUSTER_WIDTH.set(cluster_width);
 
     let mut cache = BTreeMap::new();
     for wc in UTF8_DEFAULT_WIDE {
@@ -735,14 +789,28 @@ pub fn utf8_sanitize(mut s: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The character at the start of `s` and the number of bytes that it takes, or none if no
+/// complete, valid character of more than one byte starts there.
+pub fn utf8_read(s: &[u8]) -> Option<(utf8_data, usize)> {
+    let mut ud = utf8_data::default();
+    if s.is_empty() {
+        return None;
+    }
+    let (next, used) = utf8_decode(s, &mut ud);
+    (next == Utf8Next::Char).then_some((ud, used))
+}
+
 /// The width of the bytes in cells.
 pub fn utf8_cstrwidth(mut s: &[u8]) -> u32 {
     let mut ud = utf8_data::default();
     let mut width: u32 = 0;
     while let Some(&first) = s.first() {
-        let (next, used) = utf8_decode(s, &mut ud);
+        let (next, mut used) = utf8_decode(s, &mut ud);
         match next {
-            Utf8Next::Char => width += u32::from(ud.width),
+            Utf8Next::Char => {
+                used += utf8_join_cluster(&mut ud, s.get(used..).unwrap_or_default());
+                width += u32::from(ud.width);
+            }
             Utf8Next::Byte => {
                 if first > 0x1f && first != 0x7f {
                     width += 1;
@@ -1017,13 +1085,14 @@ mod tests {
                 b"bad".to_vec(),
             ],
             false,
+            unicode_cluster_width::UNICODE_CLUSTER_SEPARATE,
         );
         assert_eq!(width(0x3b1), Some(1));
         assert_eq!(width(0x3b2), Some(1));
         assert_eq!(width(0x3b3), None);
         assert_eq!(width(0x1F1E6), Some(1));
         assert_eq!(width(0x1F385), Some(2));
-        utf8_update_width_cache(&[], false);
+        utf8_update_width_cache(&[], false, unicode_cluster_width::UNICODE_CLUSTER_SEPARATE);
         assert_eq!(width(0x3b1), None);
         assert_eq!(width(0x1F1FF), Some(1));
     }
@@ -1032,14 +1101,20 @@ mod tests {
     /// every code point.
     #[test]
     fn range_lookup_agrees_with_a_linear_search() {
-        let table = UTF8_AMBIGUOUS_RANGES;
-        assert!(table.iter().all(|&(first, last)| first <= last));
-        assert!(table.windows(2).all(|w| w[0].1 < w[1].0));
-        for wc in 0..=0x10FFFF_u32 {
-            let linear = table
-                .iter()
-                .any(|&(first, last)| (first..=last).contains(&wc));
-            assert_eq!(utf8_in_ranges(wc as wchar_t, table), linear, "{wc:X}");
+        for table in [
+            UTF8_AMBIGUOUS_RANGES,
+            UTF8_INDIC_CONSONANTS,
+            UTF8_INDIC_EXTENDS,
+            UTF8_INDIC_SPACING_MARKS,
+        ] {
+            assert!(table.iter().all(|&(first, last)| first <= last));
+            assert!(table.windows(2).all(|w| w[0].1 < w[1].0));
+            for wc in 0..=0x10FFFF_u32 {
+                let linear = table
+                    .iter()
+                    .any(|&(first, last)| (first..=last).contains(&wc));
+                assert_eq!(utf8_in_ranges(wc as wchar_t, table), linear, "{wc:X}");
+            }
         }
     }
 

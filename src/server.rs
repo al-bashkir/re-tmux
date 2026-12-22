@@ -330,6 +330,7 @@ pub fn server_start(
     utf8_update_width_cache(
         &options_global_array("codepoint-widths"),
         options_global_number("ambiguous-width") == 2,
+        unicode_cluster_width::from_option(options_global_number("unicode-cluster-width")),
     );
     key_bindings_init();
     control_build_events();

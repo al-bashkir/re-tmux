@@ -2183,10 +2183,14 @@ pub fn options_changed(name: impl ByteName) {
         }
     }
 
-    if matches!(name, "codepoint-widths" | "ambiguous-width") {
+    if matches!(
+        name,
+        "codepoint-widths" | "ambiguous-width" | "unicode-cluster-width"
+    ) {
         utf8_update_width_cache(
             &options_global_array("codepoint-widths"),
             options_global_number("ambiguous-width") == 2,
+            unicode_cluster_width::from_option(options_global_number("unicode-cluster-width")),
         );
         for w in all_window_ids().collect::<Vec<_>>() {
             window_set_fill_cells_id(w);

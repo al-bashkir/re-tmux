@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::rc::Rc;
 
@@ -200,8 +201,6 @@ pub trait PromptHandler {
 /// Where a prompt draws to: a writer that has a screen and a cursor (`ScreenWriter`, or a context
 /// that a caller holds as a pointer).
 pub trait PromptCanvas {
-    /// The column of the cursor of the screen.
-    fn cursor_x(&self) -> u32;
     /// Set the cursor style, the mode flags and the cursor colour that the screen has by default.
     fn set_default_cursor(&mut self, cstyle: screen_cursor_style, mode: mode_flag, ccolour: i32);
     /// Move the cursor to a column and a line of the screen.
@@ -308,7 +307,16 @@ fn buffer_bytes(buffer: &[utf8_data]) -> Vec<u8> {
 
 /// The width of the first `n` items.
 fn buffer_width(buffer: &[utf8_data], n: usize) -> u32 {
-    buffer.iter().take(n).map(|ud| u32::from(ud.width)).sum()
+    let mut rest = &buffer[..n.min(buffer.len())];
+    let mut width = 0;
+    loop {
+        let (used, cell) = utf8_cellwidth(rest);
+        if used == 0 {
+            return width;
+        }
+        width += cell;
+        rest = &rest[used..];
+    }
 }
 
 /// The text and the width of an item. The C code reads the item after the end of the buffer (the
@@ -1407,60 +1415,53 @@ pub fn prompt_get_type(id: PromptId) -> Option<prompt_type> {
     with_state(|st| st.prompts.with(id, |p| p.type_))
 }
 
-/// Redraw character. Return true if can continue redrawing, false otherwise.
-fn prompt_redraw_character(
+/// Draw the items of one cell, `cell` wide, if all of it is in the visible columns. Return true if
+/// can continue redrawing, false otherwise.
+fn prompt_redraw_cell(
     w: &mut impl PromptCanvas,
     offset: u32,
     pwidth: u32,
     width: &mut u32,
     gc: &mut grid_cell,
-    ud: &utf8_data,
+    items: &[utf8_data],
+    cell: u32,
 ) -> bool {
     if *width < offset {
-        *width += u32::from(ud.width);
+        *width += cell;
         return true;
     }
     if *width >= offset + pwidth {
         return false;
     }
-    *width += u32::from(ud.width);
+    *width += cell;
     if *width > offset + pwidth {
         return false;
     }
 
-    let ch = ud.data[0];
-    if ud.size == 1 && (ch <= 0x1f || ch == 0x7f) {
-        gc.data.data[0] = b'^';
-        gc.data.data[1] = if ch == 0x7f { b'?' } else { ch | 0x40 };
-        gc.data.size = 2;
-        gc.data.have = 2;
-        gc.data.width = 2;
-    } else {
-        utf8_copy(&mut gc.data, ud);
+    for ud in items {
+        let ch = ud.data[0];
+        if ud.size == 1 && (ch <= 0x1f || ch == 0x7f) {
+            gc.data.data[0] = b'^';
+            gc.data.data[1] = if ch == 0x7f { b'?' } else { ch | 0x40 };
+            gc.data.size = 2;
+            gc.data.have = 2;
+            gc.data.width = 2;
+        } else {
+            utf8_copy(&mut gc.data, ud);
+        }
+        w.cell(gc);
     }
-    w.cell(gc);
     true
 }
 
-/// Redraw quote indicator '^' if necessary. Return true if can continue redrawing, false
-/// otherwise.
-fn prompt_redraw_quote(
-    pr: &prompt,
-    pcursor: u32,
-    input_x: u32,
-    w: &mut impl PromptCanvas,
-    offset: u32,
-    pwidth: u32,
-    width: &mut u32,
-    gc: &mut grid_cell,
-) -> bool {
-    if pr.flags.intersects(prompt_flags::PROMPT_QUOTENEXT)
-        && pcursor >= offset
-        && w.cursor_x() == input_x.wrapping_add(pcursor - offset)
-    {
-        return prompt_redraw_character(w, offset, pwidth, width, gc, &item(b'^'));
+/// The input as it is shown: with the quote indicator '^' at the cursor.
+fn prompt_display_buffer(p: &prompt) -> Cow<'_, [utf8_data]> {
+    if !p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
+        return Cow::Borrowed(&p.buffer);
     }
-    true
+    let mut input = p.buffer.clone();
+    input.insert(p.index.min(input.len()), item(b'^'));
+    Cow::Owned(input)
 }
 
 /// Draw the stored completion matches.
@@ -1568,11 +1569,9 @@ fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, Vec<u8>, style
 
     pl.label_width = format_width(&expanded).min(aw);
 
-    let pcursor = buffer_width(&p.buffer, p.index);
-    let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
-    if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
-        pwidth += 1;
-    }
+    let input = prompt_display_buffer(p);
+    let pcursor = buffer_width(&input, p.index);
+    let pwidth = buffer_width(&input, input.len());
 
     let mut avail = aw - pl.label_width;
     if avail == 0 {
@@ -1660,7 +1659,6 @@ pub fn prompt_draw_to(
     }
 
     let p = &copy;
-    let pcursor = buffer_width(&p.buffer, p.index);
 
     if pl.content_width != 0 {
         w.cursormove(pl.content_x as i32, py as i32);
@@ -1670,34 +1668,27 @@ pub fn prompt_draw_to(
 
         w.cursormove(pl.input_x as i32, py as i32);
         let mut width = 0;
-        for ud in &p.buffer {
-            if !prompt_redraw_quote(
-                p,
-                pcursor,
-                pl.input_x,
+        let input = prompt_display_buffer(p);
+        let mut rest: &[utf8_data] = &input;
+        loop {
+            let (used, cell) = utf8_cellwidth(rest);
+            if used == 0 {
+                break;
+            }
+            let (items, next) = rest.split_at(used);
+            rest = next;
+            if !prompt_redraw_cell(
                 w,
                 pl.input_offset,
                 pl.input_width,
                 &mut width,
                 &mut gc,
+                items,
+                cell,
             ) {
                 break;
             }
-            if !prompt_redraw_character(w, pl.input_offset, pl.input_width, &mut width, &mut gc, ud)
-            {
-                break;
-            }
         }
-        prompt_redraw_quote(
-            p,
-            pcursor,
-            pl.input_x,
-            w,
-            pl.input_offset,
-            pl.input_width,
-            &mut width,
-            &mut gc,
-        );
 
         prompt_draw_complete(p, w, pl.content_x, pl.content_width, pl.cursor_x, py, &gc);
     }
@@ -1737,13 +1728,16 @@ fn clicked_completion(list: &[Vec<u8>], clicked: u32, avail: u32) -> Option<Opti
 /// on: the first item that starts at or after it.
 fn click_index(buffer: &[utf8_data], target: u32) -> usize {
     let mut width = 0;
-    for (idx, ud) in buffer.iter().enumerate() {
-        if width >= target {
-            return idx;
+    let mut idx = 0;
+    while width < target {
+        let (used, cell) = utf8_cellwidth(buffer.get(idx..).unwrap_or_default());
+        if used == 0 {
+            break;
         }
-        width += u32::from(ud.width);
+        idx += used;
+        width += cell;
     }
-    buffer.len()
+    idx
 }
 
 impl prompt {
@@ -1813,10 +1807,8 @@ pub fn prompt_mouse(
         return PROMPT_KEY_HANDLED;
     }
 
-    let mut pwidth = buffer_width(&copy.buffer, copy.buffer.len());
-    if copy.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
-        pwidth += 1;
-    }
+    let input = prompt_display_buffer(&copy);
+    let pwidth = buffer_width(&input, input.len());
 
     with_state(|st| {
         st.prompts.with_mut(id, |p| {
@@ -1830,7 +1822,11 @@ pub fn prompt_mouse(
             } else {
                 pl.input_offset + x - pl.input_x
             };
-            let idx = click_index(&p.buffer, target.min(pwidth));
+            let mut idx = click_index(&input, target.min(pwidth));
+            // A click after the quote indicator is one item further in the buffer.
+            if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) && idx > p.index {
+                idx -= 1;
+            }
             if idx == p.index {
                 return PROMPT_KEY_HANDLED;
             }

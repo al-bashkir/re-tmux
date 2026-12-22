@@ -830,7 +830,9 @@ pub fn format_draw_to(
                     }
 
                     // Not a UTF-8 character - ASCII or not valid.
-                    if more != utf8_state::UTF8_DONE {
+                    if more == utf8_state::UTF8_DONE {
+                        i += utf8_join_cluster(&mut sy.gc.data, text.get(i..).unwrap_or_default());
+                    } else {
                         if at(i) < 0x20 || at(i) > 0x7e {
                             // Ignore nonprintable characters.
                             i += 1;
@@ -1211,7 +1213,7 @@ fn format_style_end(text: &[u8], i: usize) -> Option<usize> {
 /// What a walk over a text reads at a position that is not a `#`.
 enum FormatGlyph {
     /// A printable ASCII byte: a character of width 1.
-    Ascii(u8),
+    Ascii,
     /// A character of UTF-8.
     Utf8(utf8_data),
     /// A byte that starts no character (or a control byte): no width, and it is not copied.
@@ -1221,21 +1223,93 @@ enum FormatGlyph {
 impl FormatGlyph {
     fn width(&self) -> u32 {
         match self {
-            Self::Ascii(_) => 1,
+            Self::Ascii => 1,
             Self::Utf8(ud) => u32::from(ud.width),
             Self::Skipped => 0,
         }
     }
+}
 
-    /// Add the bytes of the character to `out`.
-    fn copy_to(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::Ascii(b) => out.push(*b),
-            Self::Utf8(ud) => {
-                out.extend_from_slice(ud.data.get(..ud.size as usize).unwrap_or_default());
-            }
-            Self::Skipped => {}
+/// Apply the style `text` (the bytes between `#[` and `]`) to `sy`. True if it moves drawing to a
+/// different list, marker or alignment. Only clusters need it.
+fn format_apply_style(sy: &mut style, text: &[u8]) -> bool {
+    if utf8_get_cluster_width() == unicode_cluster_width::UNICODE_CLUSTER_SEPARATE {
+        return false;
+    }
+    let mut nsy = *sy;
+    if style_parse(&mut nsy, &GRID_DEFAULT_CELL, text).is_err() {
+        return false;
+    }
+
+    // Outside the list, ignore focus and markers.
+    if sy.list == style_list::STYLE_LIST_OFF && nsy.list != style_list::STYLE_LIST_ON {
+        nsy.list = style_list::STYLE_LIST_OFF;
+    }
+
+    // The focus is part of the list.
+    let part = |list| {
+        if list == style_list::STYLE_LIST_FOCUS {
+            style_list::STYLE_LIST_ON
+        } else {
+            list
         }
+    };
+    // No alignment is the same as left.
+    let align = |align| {
+        if align == style_align::STYLE_ALIGN_DEFAULT {
+            style_align::STYLE_ALIGN_LEFT
+        } else {
+            align
+        }
+    };
+    let (before, after) = (part(sy.list), part(nsy.list));
+    let changed = before != after
+        || (after == style_list::STYLE_LIST_OFF && align(sy.align) != align(nsy.align));
+    *sy = nsy;
+    changed
+}
+
+/// Join the characters that follow `ud` (which ends at `text[i]`) to its cell, also across styles
+/// that keep drawing in the same place. Gives the position after the cluster.
+fn format_join_cluster(ud: &mut utf8_data, text: &[u8], i: usize, sy: &mut style) -> usize {
+    let rest = |i: usize| text.get(i..).unwrap_or_default();
+    if !utf8_starts_cluster(ud) {
+        return i;
+    }
+    let mut i = i + utf8_join_cluster(ud, rest(i));
+    while rest(i).starts_with(b"#[") {
+        let mut tmp = *sy;
+        let mut next = i;
+        while rest(next).starts_with(b"#[") {
+            let Some(end) = format_style_end(text, next) else {
+                return i;
+            };
+            if format_apply_style(&mut tmp, &text[next + 2..end]) {
+                return i;
+            }
+            next = end + 1;
+        }
+        let used = utf8_join_cluster(ud, rest(next));
+        if used == 0 {
+            return i;
+        }
+        *sy = tmp;
+        i = next + used;
+    }
+    i
+}
+
+/// Copy the styles of a cluster that a trim drops.
+fn format_copy_style(out: &mut Vec<u8>, span: &[u8]) {
+    let mut i = 0;
+    while i < span.len() {
+        if span[i..].starts_with(b"#[")
+            && let Some(end) = format_style_end(span, i)
+        {
+            out.extend_from_slice(&span[i..=end]);
+            i = end;
+        }
+        i += 1;
     }
 }
 
@@ -1247,7 +1321,7 @@ impl FormatGlyph {
 fn format_glyph_at(text: &[u8], i: usize, rewind: bool) -> (FormatGlyph, usize) {
     let b = text[i];
     if b > 0x1f && b < 0x7f {
-        return (FormatGlyph::Ascii(b), i + 1);
+        return (FormatGlyph::Ascii, i + 1);
     }
     let mut ud = utf8_data::default();
     if utf8_open(&mut ud, b) != utf8_state::UTF8_MORE {
@@ -1270,6 +1344,8 @@ fn format_glyph_at(text: &[u8], i: usize, rewind: bool) -> (FormatGlyph, usize) 
 /// The text ends at the first NUL, as a C string does.
 pub fn format_width(expanded: &[u8]) -> u32 {
     let text = format_cut_nul(expanded);
+    let mut sy = style::ZERO;
+    style_set(&mut sy, &GRID_DEFAULT_CELL);
     let mut i = 0;
     let mut width: u32 = 0;
     while i < text.len() {
@@ -1281,10 +1357,14 @@ pub fn format_width(expanded: &[u8]) -> u32 {
                 let Some(end) = format_style_end(text, i) else {
                     return 0;
                 };
+                format_apply_style(&mut sy, text.get(i + 2..end).unwrap_or_default());
                 i = end + 1;
             }
         } else {
-            let (glyph, next) = format_glyph_at(text, i, false);
+            let (mut glyph, mut next) = format_glyph_at(text, i, false);
+            if let FormatGlyph::Utf8(ud) = &mut glyph {
+                next = format_join_cluster(ud, text, next, &mut sy);
+            }
             width += glyph.width();
             i = next;
         }
@@ -1300,6 +1380,8 @@ pub fn format_width(expanded: &[u8]) -> u32 {
 /// The text ends at the first NUL, as a C string does.
 pub fn format_trim_left(expanded: &[u8], limit: u32) -> Vec<u8> {
     let text = format_cut_nul(expanded);
+    let mut sy = style::ZERO;
+    style_set(&mut sy, &GRID_DEFAULT_CELL);
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
     let mut i = 0;
     let mut width: u32 = 0;
@@ -1320,13 +1402,21 @@ pub fn format_trim_left(expanded: &[u8], limit: u32) -> Vec<u8> {
                 let Some(end) = format_style_end(text, i) else {
                     break;
                 };
+                format_apply_style(&mut sy, text.get(i + 2..end).unwrap_or_default());
                 out.extend_from_slice(&text[i..=end]);
                 i = end + 1;
             }
         } else {
-            let (glyph, next) = format_glyph_at(text, i, true);
-            if width + glyph.width() <= limit {
-                glyph.copy_to(&mut out);
+            let (mut glyph, mut next) = format_glyph_at(text, i, true);
+            if let FormatGlyph::Utf8(ud) = &mut glyph {
+                next = format_join_cluster(ud, text, next, &mut sy);
+            }
+            if !matches!(glyph, FormatGlyph::Skipped) {
+                if width + glyph.width() <= limit {
+                    out.extend_from_slice(&text[i..next]);
+                } else {
+                    format_copy_style(&mut out, &text[i..next]);
+                }
             }
             width += glyph.width();
             i = next;
@@ -1345,6 +1435,8 @@ pub fn format_trim_right(expanded: &[u8], limit: u32) -> Vec<u8> {
         return text.to_vec();
     }
     let skip: u32 = total_width - limit;
+    let mut sy = style::ZERO;
+    style_set(&mut sy, &GRID_DEFAULT_CELL);
 
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
     let mut i = 0;
@@ -1369,13 +1461,21 @@ pub fn format_trim_right(expanded: &[u8], limit: u32) -> Vec<u8> {
                 let Some(end) = format_style_end(text, i) else {
                     break;
                 };
+                format_apply_style(&mut sy, text.get(i + 2..end).unwrap_or_default());
                 out.extend_from_slice(&text[i..=end]);
                 i = end + 1;
             }
         } else {
-            let (glyph, next) = format_glyph_at(text, i, true);
-            if width >= skip {
-                glyph.copy_to(&mut out);
+            let (mut glyph, mut next) = format_glyph_at(text, i, true);
+            if let FormatGlyph::Utf8(ud) = &mut glyph {
+                next = format_join_cluster(ud, text, next, &mut sy);
+            }
+            if !matches!(glyph, FormatGlyph::Skipped) {
+                if width >= skip {
+                    out.extend_from_slice(&text[i..next]);
+                } else {
+                    format_copy_style(&mut out, &text[i..next]);
+                }
             }
             width += glyph.width();
             i = next;
@@ -1528,7 +1628,7 @@ mod tests {
         ));
         assert!(matches!(
             format_glyph_at(b"x~", 1, true),
-            (FormatGlyph::Ascii(b'~'), 2)
+            (FormatGlyph::Ascii, 2)
         ));
     }
 

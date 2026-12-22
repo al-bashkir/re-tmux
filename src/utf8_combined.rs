@@ -13,7 +13,161 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::{utf8_data, utf8_towc, wchar_t};
+use crate::{
+    UTF8_INDIC_CONSONANTS, UTF8_INDIC_EXTENDS, UTF8_INDIC_SPACING_MARKS, UTF8_SIZE,
+    unicode_cluster_width, utf8_data, utf8_get_cluster_width, utf8_in_ranges, utf8_next_codepoint,
+    utf8_read, utf8_towc, wchar_t,
+};
+
+fn is_indic_consonant(wc: wchar_t) -> bool {
+    utf8_in_ranges(wc, UTF8_INDIC_CONSONANTS)
+}
+
+/// Is this an Indic extend (`Indic_Conjunct_Break=Extend`)?
+fn is_indic_extend(wc: wchar_t) -> bool {
+    utf8_in_ranges(wc, UTF8_INDIC_EXTENDS)
+}
+
+fn is_indic_spacing_mark(wc: wchar_t) -> bool {
+    utf8_in_ranges(wc, UTF8_INDIC_SPACING_MARKS)
+}
+
+/// Is this an Indic linker (`Indic_Conjunct_Break=Linker`): the virama of Devanagari, Bengali,
+/// Gujarati, Oriya, Telugu or Malayalam?
+fn is_indic_linker(wc: wchar_t) -> bool {
+    matches!(wc, 0x094D | 0x09CD | 0x0ACD | 0x0B4D | 0x0C4D | 0x0D4D)
+}
+
+/// The first code point of the character if it is in U+0900 to U+0D7F.
+fn first_indic(ud: &utf8_data) -> Option<wchar_t> {
+    match ud.initialized_slice() {
+        [0xe0, 0xa4..=0xb5, _, ..] => utf8_next_codepoint(ud, &mut 0),
+        _ => None,
+    }
+}
+
+/// Does the character start with an Indic base character?
+fn is_indic_letter(ud: &utf8_data) -> bool {
+    first_indic(ud).is_some_and(|wc| {
+        !is_indic_linker(wc) && !is_indic_extend(wc) && !is_indic_spacing_mark(wc)
+    })
+}
+
+/// Is there a consonant and a linker in `last` before the consonant `wc` (UAX #29 rule `GB9c`)?
+fn is_indic_conjunct(last: &utf8_data, wc: wchar_t) -> bool {
+    let mut offset = 0;
+    if !is_indic_consonant(wc)
+        || !utf8_next_codepoint(last, &mut offset).is_some_and(is_indic_consonant)
+    {
+        return false;
+    }
+    let mut linked = false;
+    while offset < last.initialized_slice().len() {
+        let Some(wc) = utf8_next_codepoint(last, &mut offset) else {
+            return false;
+        };
+        if is_indic_consonant(wc) {
+            if !linked {
+                return false;
+            }
+            linked = false;
+        } else if is_indic_linker(wc) {
+            linked = true;
+        } else if !is_indic_extend(wc) {
+            return false;
+        }
+    }
+    linked
+}
+
+/// Could this character start an Indic cluster?
+pub fn utf8_starts_cluster(ud: &utf8_data) -> bool {
+    utf8_get_cluster_width() != unicode_cluster_width::UNICODE_CLUSTER_SEPARATE
+        && is_indic_letter(ud)
+}
+
+/// Join the next character `ud` to the cell `last`? The first code point of `ud` decides. Gives the
+/// width of the joined cell.
+pub fn utf8_join(last: &utf8_data, ud: &utf8_data) -> Option<u8> {
+    let mode = utf8_get_cluster_width();
+    if mode == unicode_cluster_width::UNICODE_CLUSTER_SEPARATE {
+        return None;
+    }
+    let wc = first_indic(ud)?;
+    if !is_indic_conjunct(last, wc) && !(is_indic_spacing_mark(wc) && is_indic_letter(last)) {
+        return None;
+    }
+    let wide = mode == unicode_cluster_width::UNICODE_CLUSTER_WIDE;
+    Some(if last.width == 1 && wide {
+        2
+    } else {
+        last.width
+    })
+}
+
+/// How many of the items share the first cell, and the width of that cell. No item of no size is
+/// taken.
+pub fn utf8_cellwidth(items: &[utf8_data]) -> (usize, u32) {
+    let Some(&first) = items.first().filter(|ud| ud.size != 0) else {
+        return (0, 0);
+    };
+    let mut cell = first;
+    if items.len() == 1 || !utf8_starts_cluster(&cell) {
+        return (1, u32::from(cell.width));
+    }
+    let mut width = cell.width;
+    let mut used = 1;
+    while let Some(next) = items.get(used).filter(|ud| ud.size != 0) {
+        let (start, size) = (usize::from(cell.size), usize::from(next.size));
+        if start + size > UTF8_SIZE {
+            break;
+        }
+        match utf8_join(&cell, next) {
+            Some(joined) => width = joined,
+            None if next.width != 0 && !utf8_is_vs(next) => break,
+            None => (),
+        }
+        cell.data[start..start + size].copy_from_slice(next.initialized_slice());
+        cell.size += next.size;
+        cell.have = cell.size;
+        cell.width = width;
+        used += 1;
+    }
+    (used, u32::from(width))
+}
+
+/// Add to `ud` the characters at the start of `s` that share its cell. Gives the bytes of `s` that
+/// are used: they are more than the bytes added if a character of no width does not fit.
+pub fn utf8_join_cluster(ud: &mut utf8_data, s: &[u8]) -> usize {
+    if !utf8_starts_cluster(ud) {
+        return 0;
+    }
+    let mut used = 0;
+    let mut at = 0;
+    while let Some((next, len)) = utf8_read(s.get(at..).unwrap_or_default()) {
+        at += len;
+        let joined = utf8_join(ud, &next);
+        let width = match joined {
+            Some(width) => width,
+            None if next.width != 0 && !utf8_is_vs(&next) => break,
+            None => ud.width,
+        };
+        let (start, size) = (usize::from(ud.size), usize::from(next.size));
+        if start + size > UTF8_SIZE {
+            if joined.is_some() {
+                break;
+            }
+            used = at;
+            continue;
+        }
+        ud.data[start..start + size].copy_from_slice(next.initialized_slice());
+        ud.size += next.size;
+        ud.have = ud.size;
+        ud.width = width;
+        used = at;
+    }
+    used
+}
 
 /// Does the character end with a zero width joiner (U+200D)?
 pub fn utf8_has_zwj(ud: &utf8_data) -> bool {

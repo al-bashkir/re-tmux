@@ -2580,10 +2580,6 @@ impl Drop for ScreenWriter<'_> {
 }
 
 impl PromptCanvas for ScreenWriter<'_> {
-    fn cursor_x(&self) -> u32 {
-        self.screen().cx
-    }
-
     fn set_default_cursor(&mut self, cstyle: screen_cursor_style, mode: mode_flag, ccolour: i32) {
         let s = self.ctx.screen_mut();
         s.default_cstyle = cstyle;
@@ -2636,8 +2632,8 @@ impl screen_write_ctx<'_> {
                         i = next;
                         continue;
                     }
-                    (screen_write_utf8::Char(ud), next) => {
-                        i = next;
+                    (screen_write_utf8::Char(mut ud), next) => {
+                        i = next + utf8_join_cluster(&mut ud, msg.get(next..).unwrap_or_default());
                         gc.data = ud;
                         if maxlen > 0 && size + gc.data.width as usize > maxlen as usize {
                             while size < maxlen as usize {
@@ -2844,9 +2840,9 @@ fn screen_write_text_width(msg: &[u8]) -> usize {
         if ch > 0x7f {
             match screen_write_read_utf8(msg, i) {
                 (screen_write_utf8::Cut, _) => break,
-                (screen_write_utf8::Char(ud), next) => {
+                (screen_write_utf8::Char(mut ud), next) => {
+                    i = next + utf8_join_cluster(&mut ud, msg.get(next..).unwrap_or_default());
                     size += ud.width as usize;
-                    i = next;
                     continue;
                 }
                 (screen_write_utf8::Invalid, next) => {
@@ -4235,10 +4231,14 @@ impl screen_write_ctx<'_> {
             return zero_width;
         }
 
-        // Check if we need to combine characters. This could be a Korean
-        // Hangul Jamo character, zero width (set above), a modifier character
+        // Check if we need to combine characters. This could be an Indic conjunct or spacing
+        // mark, a Korean Hangul Jamo character, zero width (set above), a modifier character
         // (with an existing Unicode character) or a previous ZWJ.
-        if !zero_width {
+        if let Some(width) = utf8_join(&last.data, ud) {
+            if width > last.data.width {
+                force_wide = true;
+            }
+        } else if !zero_width {
             match hanguljamo_check_state(&last.data, ud) {
                 hanguljamo_state::HANGULJAMO_STATE_NOT_COMPOSABLE => return true,
                 hanguljamo_state::HANGULJAMO_STATE_CHOSEONG => return false,

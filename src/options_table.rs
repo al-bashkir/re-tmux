@@ -24,6 +24,7 @@ use crate::*;
 
 // Choice option type lists.
 static OPTIONS_TABLE_MODE_KEYS_LIST: [&str; 2] = ["emacs", "vi"];
+static OPTIONS_TABLE_UNICODE_CLUSTER_WIDTH_LIST: [&str; 3] = ["1", "2", "separate"];
 static OPTIONS_TABLE_CLOCK_MODE_STYLE_LIST: [&str; 4] =
     ["12", "24", "12-with-seconds", "24-with-seconds"];
 static OPTIONS_TABLE_STATUS_LIST: [&str; 6] = ["off", "on", "2", "3", "4", "5"];
@@ -269,7 +270,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 271 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 272 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -746,6 +747,17 @@ pub static OPTIONS_TABLE: [options_table_entry; 271 + cfg!(feature = "utempter")
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},purple4,magenta}"),
         text: Some("Light theme colour for magenta."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "unicode-cluster-width",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_SERVER,
+        choices: &OPTIONS_TABLE_UNICODE_CLUSTER_WIDTH_LIST,
+        default_num: 2,
+        text: Some(
+            "How to handle Unicode clusters such as Indic conjuncts: joined and one or two columns wide, or each character separately.",
+        ),
         ..options_table_entry::const_default()
     },
     options_table_entry {
