@@ -238,11 +238,6 @@ pub enum ServerLock {
     /// The lock file that guards the start, open, with its path: the server removes the file and
     /// closes it, and the parent closes it when `server_start` returns.
     File(OwnedFd, CString),
-    /// Descriptor 0. The client that systemd starts has no lock file, and tmux 3.8 passes 0 in its
-    /// place (`server_start (..., 0, NULL)`), so the server closes descriptor 0 where it would
-    /// close the lock file (`if (lockfd >= 0) { unlink (lockfile); free (lockfile); close (lockfd); }`).
-    #[cfg(systemd)]
-    Stdin,
 }
 
 /// Start the server. Unless `NOFORK` is set, the process forks: the parent (the client) gets its
@@ -376,8 +371,6 @@ pub fn server_start(
             let _ = sys::unlink(&lockfile);
             drop(lockfd);
         }
-        #[cfg(systemd)]
-        Some(ServerLock::Stdin) => sys::close_stdin(),
         None => {}
     }
 
@@ -630,6 +623,9 @@ fn server_signal(sig: i32) {
             server_send_exit();
         }
         libc::SIGCHLD => server_child_signal(),
+        // The socket that systemd made is not replaced.
+        #[cfg(systemd)]
+        libc::SIGUSR1 if crate::compat::systemd::systemd_activated() => {}
         libc::SIGUSR1 => {
             // Delete the accept event: take it out, so that no borrow lasts across the call.
             let ev = with_state(|st| st.server.accept.take());

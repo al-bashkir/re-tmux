@@ -342,9 +342,8 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
     #[cfg(systemd)]
     {
         if crate::compat::systemd::systemd_activated() {
-            // There is no lock file. As in tmux 3.8 the server gets 0 in its place, and closes
-            // descriptor 0.
-            fd = Ok(server_start(proc_, flags, &base, Some(ServerLock::Stdin)));
+            // There is no lock file.
+            fd = Ok(server_start(proc_, flags, &base, None));
         } else {
             fd = client_connect(&base, socket_path, client_flags_now);
         }
