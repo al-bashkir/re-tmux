@@ -49,6 +49,7 @@ fn tty_full_width(tty: &tty, ctx: &tty_ctx) -> bool {
 }
 
 const TTY_BLOCK_INTERVAL: libc::suseconds_t = 100_000; // 100 millis
+const TTY_BLOCK_GRACE: libc::suseconds_t = 10_000; // 10 millis
 const TTY_QUERY_TIMEOUT: i32 = 5;
 const TTY_REQUEST_LIMIT: i32 = 30;
 
@@ -396,10 +397,15 @@ pub extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, data: *mut c
     with_event_client(data, tty_timer);
 }
 
-/// The timer of a tty that blocked runs out: the client redraws, and the tty goes on if it did
-/// not lose too much since.
+/// The timer of a tty runs out. After the grace period, block if the output is still large. A tty
+/// that blocked redraws the client, and goes on if it did not lose too much since.
 fn tty_timer(c: &mut client) {
     let tty = &mut c.tty;
+    if tty.flags.intersects(tty_flags::TTY_GRACE) {
+        tty.flags &= !tty_flags::TTY_GRACE;
+        tty_block_maybe(tty, c.redraw, true);
+        return;
+    }
     let tv = libc::timeval {
         tv_sec: 0,
         tv_usec: TTY_BLOCK_INTERVAL,
@@ -419,25 +425,43 @@ fn tty_timer(c: &mut client) {
     tty.timer.add(Some(&tv));
 }
 
-pub fn tty_block_maybe(tty: &mut tty) -> i32 {
+/// Drop the output of a tty that cannot keep up. `redraw` is the rest of a redraw that the client
+/// waits for. A large output gets a grace period first: a fast terminal can take it (`expired` is
+/// set when that period is over).
+fn tty_block_maybe(tty: &mut tty, redraw: usize, expired: bool) -> i32 {
     let size = tty.out_len();
     let tv = libc::timeval {
         tv_sec: 0,
         tv_usec: TTY_BLOCK_INTERVAL,
     };
+    let grace = libc::timeval {
+        tv_sec: 0,
+        tv_usec: TTY_BLOCK_GRACE,
+    };
 
     if size == 0 {
         tty.flags &= !tty_flags::TTY_NOBLOCK;
-    } else if tty.flags.intersects(tty_flags::TTY_NOBLOCK) {
-        return 0;
     }
-
-    if size < TTY_BLOCK_START(tty.sx, tty.sy) as usize {
+    if tty.flags.intersects(tty_flags::TTY_NOBLOCK)
+        || size < TTY_BLOCK_START(tty.sx, tty.sy) as usize
+        || redraw > 0
+    {
+        if tty.flags.intersects(tty_flags::TTY_GRACE) {
+            tty.flags &= !tty_flags::TTY_GRACE;
+            tty.timer.del();
+        }
         return 0;
     }
 
     if tty.flags.intersects(tty_flags::TTY_BLOCK) {
         return 1;
+    }
+    if !expired {
+        if !tty.flags.intersects(tty_flags::TTY_GRACE) {
+            tty.flags |= tty_flags::TTY_GRACE;
+            tty.timer.add(Some(&grace));
+        }
+        return 0;
     }
     tty.flags |= tty_flags::TTY_BLOCK;
 
@@ -487,7 +511,7 @@ fn tty_write_out(c: &mut client) {
             _b(client_name_of(&c.name)),
             c.redraw
         );
-    } else if tty_block_maybe(tty) != 0 {
+    } else if tty_block_maybe(tty, 0, false) != 0 {
         return;
     }
 
@@ -518,7 +542,8 @@ pub fn tty_open(c: &mut client) -> Result<(), Vec<u8>> {
     c.tty.flags &= !(tty_flags::TTY_NOCURSOR
         | tty_flags::TTY_FREEZE
         | tty_flags::TTY_BLOCK
-        | tty_flags::TTY_TIMER);
+        | tty_flags::TTY_TIMER
+        | tty_flags::TTY_GRACE);
 
     let bits = id_bits(ClientId(c.id));
     let Some(fd) = c.fd.as_deref().map(std::os::fd::AsFd::as_fd) else {
@@ -757,7 +782,7 @@ pub fn tty_stop_tty(c: &mut client) {
     tty.program_status_last = None;
 
     tty.timer.del();
-    tty.flags &= !tty_flags::TTY_BLOCK;
+    tty.flags &= !(tty_flags::TTY_BLOCK | tty_flags::TTY_GRACE);
 
     if let Some(event_in) = &tty.event_in {
         event_in.del();
