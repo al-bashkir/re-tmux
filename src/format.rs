@@ -4814,9 +4814,14 @@ fn format_build_modifiers(
 /// Match using the fuzzy matcher: "1" or "0", or with positions the comma separated columns of the
 /// matched characters ("" for no match).
 fn format_match_fuzzy(pattern: &[u8], text: &[u8], positions: bool) -> Vec<u8> {
-    // Bytes that are not UTF-8 are not drawn and have no width.
-    let drawn: String = text.utf8_chunks().map(|chunk| chunk.valid()).collect();
-    let width = format_width(drawn.as_bytes()).max(1);
+    // The width matters for the positions only.
+    let width = if positions {
+        // Bytes that are not UTF-8 are not drawn and have no width.
+        let drawn: String = text.utf8_chunks().map(|chunk| chunk.valid()).collect();
+        format_width(drawn.as_bytes()).max(1)
+    } else {
+        1
+    };
 
     let value = match fuzzy_match(pattern, text, width) {
         None if positions => String::new(),
