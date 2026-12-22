@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: its OSC 133 marks differ (k=s for A and N, exit status flag).
+
 . ./input-common.inc
 
 start_pane alternate 10 3 'MAIN\033[?1049hALT\033[?1049lZ\n'

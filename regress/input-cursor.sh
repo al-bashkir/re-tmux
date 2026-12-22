@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: it does not know CHT (CSI I).
+
 . ./input-common.inc
 
 start_pane cursor 10 3 'ABCDE\r\033[2Cxy\033[1D!\033[4GZ\n'

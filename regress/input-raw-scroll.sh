@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: it does not clear a scroll region of one line.
+
 . ./input-common.inc
 
 start_pane single-lf 12 1 'old\r\nX'
