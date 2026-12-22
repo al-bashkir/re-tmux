@@ -196,15 +196,14 @@ impl grid_line {
         self.extd = new_extd.into_boxed_slice();
     }
 
-    /// Make room for `sx` cells. The new entries are zero: `clear_cell` looks at the old entry.
-    /// The cells after `cellsize` are not in use and are zero too (reflow does not reallocate
-    /// when it lowers `cellsize`).
-    fn grow_cells(&mut self, sx: usize) {
+    /// Make room for `sx` cells, with `new` in the entries from `cellsize` on (reflow lowers
+    /// `cellsize` without a new array, so the old entries after it are not kept).
+    fn grow_cells(&mut self, sx: usize, new: grid_cell_entry) {
         // One allocation, as realloc of C.
         let mut cells = std::mem::take(&mut self.cells).into_vec();
         cells.truncate(self.cellsize as usize);
         cells.reserve_exact(sx.saturating_sub(cells.len()));
-        cells.resize(sx, GRID_ZERO_ENTRY);
+        cells.resize(sx, new);
         self.cells = cells.into_boxed_slice();
     }
 
@@ -609,12 +608,23 @@ fn grid_expand_line(gd: &mut grid, py: c_uint, mut sx: c_uint, bg: c_uint) {
         sx = gd_sx;
     }
 
-    // The new entries must be zero: clear_cell looks at the old entry. The stored size may
-    // have changed during reflow, so the old array may be longer than `cellsize`.
-    gl.grow_cells(sx as usize);
-
-    for xx in gl.cellsize as u32..sx {
-        gl.clear_cell(xx as usize, bg, false);
+    if bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) as u32 != 0 {
+        // Each cell gets its own extended entry. The new entries must be zero first: clear_cell
+        // looks at the old entry.
+        gl.grow_cells(sx as usize, GRID_ZERO_ENTRY);
+        for xx in gl.cellsize as u32..sx {
+            gl.clear_cell(xx as usize, bg, false);
+        }
+    } else {
+        // All the new cells are the same compact entry.
+        let mut gce = GRID_CLEARED_ENTRY;
+        if bg != 8 {
+            if bg & COLOUR_FLAG_256 as u32 != 0 {
+                gce.flags |= grid_flag::BG256;
+            }
+            gce.set_bg(bg as c_uchar);
+        }
+        gl.grow_cells(sx as usize, gce);
     }
     gl.cellsize = sx as u16;
 }
