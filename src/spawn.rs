@@ -764,6 +764,7 @@ fn spawn_process(
                     // The process of a respawned pane has gone (or is going): its exit must not
                     // close the empty pane.
                     p.pid = 0;
+                    p.tty.fill(0);
                 })
             });
             break 'complete;

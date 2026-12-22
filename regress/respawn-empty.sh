@@ -43,6 +43,7 @@ p=$(pid "$id")
 $TMUX respawn-pane -E -k -t "$id" || fail "respawn-pane -E -k"
 sleep 1
 ! kill -0 "$p" 2>/dev/null || fail "process $p still running"
+[ -z "$(tty "$id")" ] || fail "respawn-pane -E -k: old tty '$(tty "$id")'"
 
 # The same for respawn-window.
 $TMUX respawn-window -t "$id2" 'sleep 100' || fail "respawn-window"
