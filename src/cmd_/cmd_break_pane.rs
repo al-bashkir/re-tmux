@@ -66,6 +66,7 @@ fn cmd_break_pane_float(item: CmdqItemId, args: &args, w: WindowId, wp: PaneId) 
 
     layout_set_cell_floating(w, lc, true);
     pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp);
+    redraw_invalidate_scene_id(w);
 
     if !args.has(b'd') {
         window_set_active_pane_id(w, wp, true);

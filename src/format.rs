@@ -2485,6 +2485,24 @@ pub fn format_cb_pane_unzoomed_height(ft: &format_tree) -> format_table_type {
     format!("{sy}").into()
 }
 
+/// Callback for `pane_visible`.
+pub fn format_cb_pane_visible(ft: &format_tree) -> format_table_type {
+    let Some((id, destroyed)) = ft.with_pane(|wp| {
+        (
+            PaneId(wp.id),
+            wp.flags.intersects(window_pane_flags::PANE_DESTROYED),
+        )
+    }) else {
+        return format_table_type::None;
+    };
+    if destroyed {
+        return format_table_type::String("0".into());
+    }
+    redraw_update_scenes();
+    let scenes = with_state(|st| st.panes.with_any(id, |p| p.visible_scenes));
+    format_table_type::String(if scenes.unwrap_or(0) != 0 { "1" } else { "0" }.into())
+}
+
 /// Callback for `pane_unzoomed_width`.
 pub fn format_cb_pane_unzoomed_width(ft: &format_tree) -> format_table_type {
     let Some((wpid, alternate, sb_w, sb_pad)) = ft.with_pane(|wp| {
@@ -3259,6 +3277,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_unseen_changes", format_cb_pane_unseen_changes),
     format_table_entry::safe("pane_unzoomed_height", format_cb_pane_unzoomed_height),
     format_table_entry::safe("pane_unzoomed_width", format_cb_pane_unzoomed_width),
+    format_table_entry::safe("pane_visible", format_cb_pane_visible),
     format_table_entry::safe("pane_width", format_cb_pane_width),
     format_table_entry::safe("pane_x", format_cb_pane_x),
     format_table_entry::safe("pane_y", format_cb_pane_y),

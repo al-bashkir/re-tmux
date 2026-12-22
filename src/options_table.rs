@@ -270,7 +270,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 272 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 274 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -2166,6 +2166,11 @@ pub static OPTIONS_TABLE: [options_table_entry; 272 + cfg!(feature = "utempter")
         "",
         "Run when the focus exits a pane, if the focus-events option is on."
     ),
+    options_table_pane_hook!(
+        "pane-invisible",
+        "",
+        "Run when a pane is no longer visible on any attached client."
+    ),
     options_table_pane_hook!("pane-mode-changed", "", "Run when a pane changes mode."),
     options_table_pane_hook!("pane-mode-entered", "", "Run when a pane enters a mode."),
     options_table_pane_hook!("pane-mode-exited", "", "Run when a pane exits a mode."),
@@ -2199,6 +2204,11 @@ pub static OPTIONS_TABLE: [options_table_entry; 272 + cfg!(feature = "utempter")
         "pane-title-changed",
         "",
         "Run when a pane title is changed."
+    ),
+    options_table_pane_hook!(
+        "pane-visible",
+        "",
+        "Run when a pane becomes visible on an attached client."
     ),
     options_table_hook!("session-closed", "", "Run when a session is closed."),
     options_table_hook!("session-created", "", "Run when a new session is created."),

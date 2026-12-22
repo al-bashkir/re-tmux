@@ -165,6 +165,7 @@ use std::{
     },
     mem::size_of,
     ptr::{NonNull, null_mut},
+    rc::Rc,
     sync::{
         Mutex,
         atomic::{self, AtomicBool, AtomicU32, AtomicU64},
@@ -1596,6 +1597,8 @@ bitflags::bitflags! {
         /// The program used synchronized output on the alternate screen: that screen is not
         /// batched.
         const PANE_SYNCSEEN = 0x1000000;
+        /// Some client shows the pane (the pane-visible hook ran last).
+        const PANE_VISIBLE = 0x2000000;
     }
 }
 
@@ -1624,6 +1627,9 @@ struct window_pane {
     yoff: i32,
 
     flags: window_pane_flags,
+
+    /// The number of client scenes that show the pane.
+    visible_scenes: u32,
 
     sb_slider_y: u32,
     sb_slider_h: u32,
@@ -2937,7 +2943,7 @@ struct client {
     redraw: usize,
 
     /// The cached scene of the window the client draws (see `screen_redraw.rs`).
-    redraw_scene: Option<Box<redraw_scene>>,
+    redraw_scene: Option<Rc<redraw_scene>>,
 
     repeat_timer: Timer,
 

@@ -766,6 +766,9 @@ pub struct ServerRuntime {
     pub exit: Cell<bool>,
     /// The timer of the hourly tidy (set once, by `server_start`).
     pub tidy: OnceCell<Timer>,
+    /// The event that runs the loop once more after a change of pane visibility (set once, by
+    /// `server_start`).
+    pub visibility: OnceCell<Timer>,
     /// The event that waits for a client to connect to the socket (none until `server_add_accept`
     /// makes it).
     pub accept: RefCell<Option<Event>>,
@@ -782,6 +785,7 @@ impl ServerRuntime {
             client_flags: Cell::new(client_flag::empty()),
             exit: Cell::new(false),
             tidy: OnceCell::new(),
+            visibility: OnceCell::new(),
             accept: RefCell::new(None),
             last_attached: Cell::new(-1),
         }

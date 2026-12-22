@@ -47,6 +47,7 @@
 
 use std::cmp::{max, min};
 use std::ops::RangeInclusive;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::*;
@@ -221,6 +222,89 @@ pub struct redraw_scene {
     sy: u32,
     ox: u32,
     oy: u32,
+
+    /// The panes that have a cell in the scene, each one once. The scene counts in the
+    /// `visible_scenes` of each of them while it lives.
+    visible_panes: Vec<PaneId>,
+}
+
+impl Drop for redraw_scene {
+    fn drop(&mut self) {
+        // A pane that is gone has no count to change.
+        for &id in &self.visible_panes {
+            redraw_count_pane(id, -1);
+        }
+    }
+}
+
+/// Add `n` to the number of scenes that show a pane.
+fn redraw_count_pane(id: PaneId, n: i32) {
+    with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            p.visible_scenes = p.visible_scenes.wrapping_add_signed(n);
+        })
+    });
+}
+
+/// The panes of the lines of a scene that are not destroyed, each one once. They are counted as
+/// shown.
+fn redraw_scene_show_panes(lines: &[redraw_line]) -> Vec<PaneId> {
+    let mut panes = Vec::new();
+    for span in lines.iter().flat_map(|line| line.spans.iter().flatten()) {
+        if let redraw_span_data::Pane { wp, .. } = span.data
+            && !panes.contains(&wp)
+            && with_state(|st| {
+                st.panes.with_any(wp, |p| {
+                    !p.flags.intersects(window_pane_flags::PANE_DESTROYED)
+                })
+            }) == Some(true)
+        {
+            redraw_count_pane(wp, 1);
+            panes.push(wp);
+        }
+    }
+    panes
+}
+
+/// Can the client show a window?
+fn redraw_client_can_show(cid: ClientId) -> bool {
+    with_client(cid, |c| {
+        !c.flags
+            .intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)
+            && c.tty.flags.intersects(tty_flags::TTY_OPENED)
+    }) == Some(true)
+        && redraw_client_window(cid).is_some()
+}
+
+/// Drop the scene of a client, or make it again if it is stale, so that the visibility of the
+/// panes is up to date. A client that draws its window anew later makes its scene then.
+pub fn redraw_check_scene(cid: ClientId) {
+    if !redraw_client_can_show(cid) {
+        redraw_free_scene(cid);
+    } else if with_client(cid, |c| c.flags.intersects(client_flag::REDRAWWINDOW)) != Some(true) {
+        redraw_get_scene(cid);
+    }
+}
+
+/// Make the stale scenes of all clients again, so that the pane counts are current.
+pub fn redraw_update_scenes() {
+    for cid in all_client_ids() {
+        let window =
+            |c: ClientId| with_client(c, |c| c.redraw_scene.as_ref().map(|s| s.w)).flatten();
+        let old = window(cid);
+        let new = redraw_get_scene(cid).map(|s| s.w);
+        if new.is_some() && old.is_some() && old != new {
+            server_redraw_client_id(cid);
+        }
+    }
+}
+
+/// Free the scene of a client.
+fn redraw_free_scene(cid: ClientId) {
+    // The scene drops after the scope of the client.
+    drop(with_state(|st| {
+        st.clients.with_mut_any(cid, |c| c.redraw_scene.take())
+    }));
 }
 
 impl redraw_scene {
@@ -1164,7 +1248,7 @@ fn redraw_build_cells(bctx: &mut redraw_build_ctx, panes: &[PaneFacts]) -> bool 
 }
 
 /// Build and return a redraw scene for a client.
-fn redraw_make_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
+fn redraw_make_scene(cid: ClientId) -> Option<Rc<redraw_scene>> {
     if with_client(cid, |c| c.flags.intersects(client_flag::SUSPENDED))? {
         return None;
     }
@@ -1198,7 +1282,8 @@ fn redraw_make_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
             w.0
         );
     }
-    Some(Box::new(redraw_scene {
+    let visible_panes = redraw_scene_show_panes(&lines);
+    Some(Rc::new(redraw_scene {
         w: bctx.w,
         lines,
         generation,
@@ -1206,6 +1291,7 @@ fn redraw_make_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
         sy: bctx.sy,
         ox: bctx.ox,
         oy: bctx.oy,
+        visible_panes,
     }))
 }
 
@@ -1332,8 +1418,12 @@ pub fn redraw_invalidate_all_scenes() {
 /// Take the cached redraw scene out of the client, rebuilding it if needed. The caller puts it
 /// back when it has finished with it, so nothing in the client is borrowed while the scene is
 /// drawn.
-fn redraw_get_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
-    let scene = with_state(|st| st.clients.with_mut_any(cid, |c| c.redraw_scene.take())).flatten();
+fn redraw_get_scene(cid: ClientId) -> Option<Rc<redraw_scene>> {
+    if !redraw_client_can_show(cid) {
+        redraw_free_scene(cid);
+        return None;
+    }
+    let scene = with_client(cid, |c| c.redraw_scene.clone()).flatten();
     let w = redraw_client_window(cid)?;
     let (ox, oy, sx, sy) = redraw_get_window_offset(cid)?;
 
@@ -1353,7 +1443,13 @@ fn redraw_get_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
         );
     }
     drop(scene);
-    redraw_make_scene(cid)
+    redraw_free_scene(cid);
+    let scene = redraw_make_scene(cid);
+    with_state(|st| {
+        st.clients
+            .with_mut_any(cid, |c| c.redraw_scene.clone_from(&scene))
+    });
+    scene
 }
 
 /// Draw a pane span.
@@ -1908,11 +2004,6 @@ fn redraw_draw(cid: ClientId, wp: Option<PaneId>, mut flags: i32) {
         return;
     };
     redraw_draw_scene(cid, wp, flags, &scene);
-    // The scene is put back after the draw.
-    with_state(|st| {
-        st.clients
-            .with_mut_any(cid, |c| c.redraw_scene = Some(scene))
-    });
 }
 
 /// The size and place of a pane that has a prompt and is not empty.
@@ -2156,10 +2247,6 @@ pub fn redraw_client_damage(cid: ClientId) {
         #[cfg(feature = "sixel")]
         redraw_damage_images(cid, w, &damage);
     }
-    with_state(|st| {
-        st.clients
-            .with_mut_any(cid, |c| c.redraw_scene = Some(scene))
-    });
 }
 
 /// End the synchronized update of a pane and clear what is dirty in it.
@@ -2691,6 +2778,7 @@ mod tests {
             sy: 23,
             ox: 5,
             oy: 6,
+            visible_panes: Vec::new(),
         }
     }
 

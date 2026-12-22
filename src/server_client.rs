@@ -535,6 +535,8 @@ pub fn server_client_lost_id(id: ClientId) {
     status_message_clear_id(id);
 
     file_lost_client(id, libc::EINTR);
+    // The panes of the scene are not seen by this client any more.
+    drop(client_update(id, |c| c.redraw_scene.take()));
 
     with_state(|s| s.clients.close(id));
     log_debug!("lost client {:p}", id_bits(id));
@@ -2304,7 +2306,9 @@ pub fn server_client_handle_key_after(
 }
 
 /// Client functions that need to happen every loop.
-pub fn server_client_loop() {
+/// Gives true if a pane became visible or invisible, so that the loop runs once more for the
+/// hooks.
+pub fn server_client_loop() -> bool {
     // Check for window resize. This is done before redrawing.
     for w in all_window_ids() {
         server_client_check_window_resize(w);
@@ -2328,6 +2332,7 @@ pub fn server_client_loop() {
             server_client_check_redraw(c);
             server_client_reset_state(c);
         }
+        redraw_check_scene(c);
     }
 
     // Any windows will have been redrawn as part of clients, so clear their flags now.
@@ -2359,12 +2364,15 @@ pub fn server_client_loop() {
         check_window_name(w);
     }
 
-    // Send theme updates.
+    // Send theme updates and check pane visibility.
+    let mut changed = false;
     for w in all_window_ids() {
         for wp in window_pane_ids_of(w, PaneList::Panes) {
             window_pane_send_theme_update_id(wp);
+            changed |= window_pane_update_visible(wp);
         }
     }
+    changed
 }
 
 /// The panes of a window (in list order) that have one of the flags. It makes no vector for a

@@ -2259,6 +2259,7 @@ impl window_pane {
             xoff: 0,
             yoff: 0,
             flags: window_pane_flags::empty(),
+            visible_scenes: 0,
             sb_slider_y: 0,
             sb_slider_h: 0,
             sb_auto_visible: false,
@@ -5086,6 +5087,34 @@ pub fn window_pane_get_theme_id(id: PaneId) -> client_theme {
         // a theme themselves.
         colour_totheme(window_pane_get_bg_id(id))
     }
+}
+
+/// Fire the hook of a pane that became visible or invisible on the clients. True if it did.
+pub fn window_pane_update_visible(id: PaneId) -> bool {
+    let visible = with_state(|st| {
+        st.panes.with_mut(id, |p| {
+            let visible = p.visible_scenes != 0;
+            if p.flags.intersects(window_pane_flags::PANE_DESTROYED)
+                || visible == p.flags.intersects(window_pane_flags::PANE_VISIBLE)
+            {
+                return None;
+            }
+            p.flags.set(window_pane_flags::PANE_VISIBLE, visible);
+            Some(visible)
+        })
+    })
+    .flatten();
+    let Some(visible) = visible else {
+        return false;
+    };
+    let name = if visible {
+        "pane-visible"
+    } else {
+        "pane-invisible"
+    };
+    log_debug!("window_pane_update_visible: %{} {}", id.0, name);
+    events_fire_pane(name, id);
+    true
 }
 
 /// Tell the pane about a change of theme, if it has asked for them.

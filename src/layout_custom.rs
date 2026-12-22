@@ -545,6 +545,7 @@ fn layout_parse_apply(
     layout_fix_panes(w, None);
     if pctx.version > 1 {
         layout_parse_apply_ctx(w, pctx);
+        redraw_invalidate_scene_id(w);
     }
     recalculate_sizes();
     read_tree(w, |t| t.print(lc, &FUNC, 0));

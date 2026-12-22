@@ -190,6 +190,9 @@ pub fn server_create_socket(flags: client_flag) -> Result<OwnedFd, Vec<u8>> {
     })
 }
 
+/// Nothing to do: the event only makes the loop run once more.
+extern "C-unwind" fn server_visibility_event(_fd: i32, _events: i16, _data: *mut c_void) {}
+
 /// Tidy up every hour.
 extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_void) {
     let tv = timeval {
@@ -408,6 +411,10 @@ pub fn server_start(
         }
     });
 
+    let mut visibility = Timer::new();
+    visibility.set(server_visibility_event, null_mut());
+    with_state(|st| st.server.visibility.set(visibility).is_ok());
+
     server_acl_init();
 
     server_add_accept(0);
@@ -439,7 +446,13 @@ fn server_loop() -> i32 {
         }
     }
 
-    server_client_loop();
+    if server_client_loop() {
+        with_state(|st| {
+            if let Some(visibility) = st.server.visibility.get() {
+                visibility.active(EV_TIMEOUT.into(), 1);
+            }
+        });
+    }
 
     #[cfg(debug_assertions)]
     graph_check();
