@@ -676,6 +676,7 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
     })
     .unwrap_or_default();
 
+    screen_write_flush_batch(wp);
     server_close_pane_files(wp);
 
     let Some((flags, status, remain_on_exit)) = with_state(|st| {

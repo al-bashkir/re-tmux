@@ -2780,7 +2780,8 @@ pub fn server_client_reset_state(c: ClientId) {
     };
     let wp = window_active_id(w);
     let mut mode = mode_flag::empty();
-    let mut pane_mode = mode_flag::empty();
+    // Output of the pane is not drawn yet (sync mode or batch): the cursor does not move to it.
+    let mut pending = false;
     let mut prompt = false;
 
     let mut cx = 0;
@@ -2848,11 +2849,11 @@ pub fn server_client_reset_state(c: ClientId) {
         }
         if !prompt {
             let mut cursor = false;
-            if let Some((screen_mode, screen_cx, screen_cy)) =
-                with_pane_screen(wp, |s| (s.mode, s.cx, s.cy))
+            if let Some((screen_pending, screen_cx, screen_cy)) =
+                with_pane_screen(wp, |s| (screen_write_has_pending(s), s.cx, s.cy))
                 && let Some(geom) = pane_box(wp)
             {
-                pane_mode = screen_mode;
+                pending = screen_pending;
 
                 let ((_, ox, oy, sx, sy), sidebar) = offset();
                 // The pane offsets are signed (a floating pane can be partly outside the window).
@@ -2900,7 +2901,7 @@ pub fn server_client_reset_state(c: ClientId) {
     } else if matches!(src, ModeScreen::None) {
         mode &= !mode_flag::MODE_CURSOR;
     }
-    if !pane_mode.intersects(mode_flag::MODE_SYNC) {
+    if !pending {
         client_update(c, |cl| tty_cursor(&mut cl.tty, cx, cy));
     } else {
         let tty_mode = with_client(c, |cl| cl.tty.mode).unwrap_or(mode_flag::empty());

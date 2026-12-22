@@ -2289,6 +2289,7 @@ impl window_pane {
             resize_queue: VecDeque::new(),
             resize_timer: Timer::new(),
             sync_timer: Timer::new(),
+            write_timer: Timer::new(),
             ictx: None,
             cached_gc: grid_cell::ZERO,
             cached_active_gc: grid_cell::ZERO,
@@ -2607,6 +2608,7 @@ fn window_pane_destroy_id(id: PaneId) {
         s.panes.with_any(id, |p| {
             p.resize_timer.del();
             p.sync_timer.del();
+            p.write_timer.del();
             p.sb_auto_timer.del();
         })
     });
@@ -2796,6 +2798,7 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
         return;
     }
 
+    screen_write_flush_batch(id);
     screen_write_stop_sync_id(id);
 
     // The queue, the size and the screen change in one scope. The mode and the event come after

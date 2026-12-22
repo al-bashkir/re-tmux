@@ -1225,6 +1225,11 @@ const SCREEN_WRITE_SYNC: i32 = 0x1;
 /// A floating pane overlaps the pane (valid only with `SCREEN_WRITE_CHECKED_IF_OBSCURED`).
 const SCREEN_WRITE_OBSCURED: i32 = 0x2;
 const SCREEN_WRITE_CHECKED_IF_OBSCURED: i32 = 0x4;
+/// The write is the parse of the input of a pane.
+const SCREEN_WRITE_INPUT: i32 = 0x8;
+/// The output of this input write is kept for the batch timer of the pane (only with
+/// `SCREEN_WRITE_INPUT`).
+const SCREEN_WRITE_BATCH: i32 = 0x20;
 /// The write is the flush of the output that was collected in sync mode.
 const SCREEN_WRITE_PENDING: i32 = 0x10;
 
@@ -1589,6 +1594,9 @@ bitflags::bitflags! {
         const PANE_CLOSEONCANCEL = 0x400000;
         /// The pane has a utmp record.
         const PANE_UTMP = 0x800000;
+        /// The program used synchronized output on the alternate screen: that screen is not
+        /// batched.
+        const PANE_SYNCSEEN = 0x1000000;
     }
 }
 
@@ -1669,6 +1677,8 @@ struct window_pane {
     resize_queue: VecDeque<window_pane_resize>,
     resize_timer: Timer,
     sync_timer: Timer,
+    /// Draws the batched output of the pane.
+    write_timer: Timer,
 
     /// The input parser of the pty of the pane. The pane drops it in `window_pane_destroy`, before
     /// the pane itself goes (its drop writes to the pane).

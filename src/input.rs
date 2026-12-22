@@ -2280,6 +2280,7 @@ fn input_csi_dispatch_sm_private(ictx: &input_ctx, sctx: &mut screen_write_ctx<'
             2026 => {
                 if let Some(pane) = ictx.pane() {
                     screen_write_start_sync_id(pane);
+                    sctx.update_batch();
                 }
             }
             _ => log_debug!(

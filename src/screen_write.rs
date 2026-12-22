@@ -491,18 +491,96 @@ fn screen_write_cell_is_single(gc: &grid_cell) -> bool {
             .intersects(grid_flag::CLEARED | grid_flag::PADDING | grid_flag::TAB)
 }
 
-/// Write what was collected while the pane was in sync mode. A pane that shows a mode now does
-/// not get it: its base screen is not on the terminals. A pane that is gone has nothing.
+/// Has the screen output that is not on the terminals yet (sync mode, or collected lines)?
+pub fn screen_write_has_pending(s: &screen) -> bool {
+    s.mode.intersects(mode_flag::MODE_SYNC) || screen_write_has_collected(s)
+}
+
+fn screen_write_has_collected(s: &screen) -> bool {
+    let list = s.write_list.as_deref();
+    list.is_some_and(|list| list.start != list.end || list.scrolled != 0)
+}
+
+/// Can the output of the pane be batched? Not on an alternate screen that had synchronized
+/// output: that program says itself when to draw.
+fn screen_write_can_batch(id: PaneId) -> bool {
+    let can = with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            // Images are drawn at once: a later redraw of the collected lines would cover them.
+            #[cfg(feature = "sixel")]
+            if wp.base.images.as_deref().is_some_and(|l| !l.is_empty()) {
+                return false;
+            }
+            wp.base.saved_grid.is_none() || !wp.flags.intersects(window_pane_flags::PANE_SYNCSEEN)
+        })
+    });
+    can == Some(true)
+}
+
+/// Draw what is batched now. A pane in sync mode keeps it until the update ends.
+pub fn screen_write_flush_batch(id: PaneId) {
+    let Some(sync) = with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            wp.write_timer.del();
+            wp.base.mode.intersects(mode_flag::MODE_SYNC)
+        })
+    }) else {
+        return;
+    };
+    if window_pane_mode_first_id(id).is_some() {
+        screen_write_clear_pending(id);
+    } else if !sync {
+        screen_write_flush_pending(id);
+    }
+}
+
+/// The batch timer of a pane (`arg` has the ID of the pane in the bits, see `id_bits`): draw the
+/// batch, and wait again while there is output.
+extern "C-unwind" fn screen_write_batch_callback(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: PaneId = id_from_bits(arg);
+    let pending = with_state(|st| {
+        st.panes
+            .with_any(id, |wp| screen_write_has_collected(&wp.base))
+    });
+    screen_write_flush_batch(id);
+    let sync = with_state(|st| {
+        st.panes
+            .with_any(id, |wp| wp.base.mode.intersects(mode_flag::MODE_SYNC))
+    });
+    if pending == Some(true) && sync == Some(false) && screen_write_can_batch(id) {
+        screen_write_start_batch(id);
+    }
+}
+
+/// Start the batch timer of a pane, if it does not run.
+fn screen_write_start_batch(id: PaneId) {
+    let tv = timeval {
+        tv_sec: 0,
+        tv_usec: 5000,
+    };
+
+    with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            if !wp.write_timer.initialized() {
+                wp.write_timer.set(screen_write_batch_callback, id_bits(id));
+            }
+            if !wp.write_timer.pending() {
+                wp.write_timer.add(Some(&tv));
+            }
+        })
+    });
+}
+
+/// Write what was collected while the pane was in sync mode or batched. A pane that shows a mode
+/// now does not get it: its base screen is not on the terminals. A pane that is gone has nothing.
 fn screen_write_flush_pending(id: PaneId) {
     if window_pane_mode_first_id(id).is_some() {
         screen_write_clear_pending(id);
         return;
     }
     let pending = with_state(|st| {
-        st.panes.with_any(id, |wp| {
-            let list = wp.base.write_list.as_deref();
-            list.is_some_and(|list| list.start != list.end || list.scrolled != 0)
-        })
+        st.panes
+            .with_any(id, |wp| screen_write_has_collected(&wp.base))
     });
     if pending != Some(true) {
         return;
@@ -751,7 +829,10 @@ fn screen_write_init_pane(id: PaneId, shown: bool) -> Option<screen_write_ctx<'s
 /// the reset of it) free no pane while they write, and they stop the context before they return.
 pub fn screen_write_start_input_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
     if window_pane_mode_first_id(id).is_none() {
-        return screen_write_init_pane(id, false);
+        let mut ctx = screen_write_init_pane(id, false)?;
+        ctx.flags |= SCREEN_WRITE_INPUT;
+        ctx.update_batch();
+        return Some(ctx);
     }
     let s = with_state(|st| st.panes.with_any(id, |p| (&raw const p.base).cast_mut()))?;
     Some(screen_write_init(s))
@@ -794,10 +875,63 @@ pub fn screen_write_start_screen<'a>(
 }
 
 impl screen_write_ctx<'_> {
-    /// Finish writing.
+    /// Finish writing. The input of a pane leaves its output in the batch: it is drawn now if the
+    /// batch timer does not run, else when the timer fires.
     pub fn stop(&mut self) {
         self.collect_end();
         self.collect_flush(0, "screen_write_stop");
+
+        let Some(id) = self.pane else {
+            return;
+        };
+        if self.flags & SCREEN_WRITE_INPUT == 0
+            || self.screen().mode.intersects(mode_flag::MODE_SYNC)
+        {
+            return;
+        }
+        if self.flags & SCREEN_WRITE_BATCH == 0 {
+            screen_write_flush_batch(id);
+            return;
+        }
+        let waiting =
+            with_state(|st| st.panes.with_any(id, |wp| wp.write_timer.pending())) == Some(true);
+        if !waiting {
+            screen_write_flush_pending(id);
+        }
+        screen_write_start_batch(id);
+    }
+
+    /// Set or clear `SCREEN_WRITE_BATCH`: the answer of `screen_write_can_batch` for the parser of
+    /// a pane. It is asked again when the screen changes.
+    pub fn update_batch(&mut self) {
+        self.flags &= !SCREEN_WRITE_BATCH;
+        if let Some(id) = self.pane
+            && self.flags & SCREEN_WRITE_INPUT != 0
+            && screen_write_can_batch(id)
+        {
+            self.flags |= SCREEN_WRITE_BATCH;
+        }
+    }
+
+    /// Flush before an operation that cannot be collected.
+    fn flush(&mut self) {
+        self.collect_end();
+        self.collect_flush(0, "screen_write_flush");
+        if let Some(id) = self.pane {
+            screen_write_flush_batch(id);
+        }
+    }
+
+    /// Remember, or forget, that the alternate screen of the pane had synchronized output.
+    fn pane_set_syncseen(&self, seen: bool) {
+        let Some(id) = self.pane else {
+            return;
+        };
+        with_state(|st| {
+            st.panes.with_mut_any(id, |wp| {
+                wp.flags.set(window_pane_flags::PANE_SYNCSEEN, seen);
+            })
+        });
     }
 }
 
@@ -933,6 +1067,7 @@ impl screen_write_ctx<'_> {
 
     /// Reset screen state.
     pub fn reset(&mut self) {
+        self.flush();
         screen_reset_tabs(self.screen_mut());
         let sy = self.screen().grid().sy;
         self.scrollregion(0, sy - 1);
@@ -1490,9 +1625,9 @@ impl screen_write_ctx<'_> {
         ttyctx.target.redraw(0, ttyctx.sy);
     }
 
-    /// Keep pending output until the end of a synchronized update.
+    /// Keep pending output until the end of a synchronized update or of a batch.
     fn keep_pending(&self) -> bool {
-        self.screen().mode.intersects(mode_flag::MODE_SYNC)
+        self.flags & SCREEN_WRITE_BATCH != 0 || self.screen().mode.intersects(mode_flag::MODE_SYNC)
     }
 
     /// Should we draw the `nx` by `ny` cells at `(px, py)` to the TTY? Not when the pane is going
@@ -2939,8 +3074,13 @@ pub fn screen_write_start_sync_id(id: PaneId) {
         tv_usec: 0,
     };
 
+    screen_write_flush_batch(id);
+
     with_state(|st| {
         st.panes.with_mut_any(id, |wp| {
+            if wp.base.saved_grid.is_some() {
+                wp.flags |= window_pane_flags::PANE_SYNCSEEN;
+            }
             wp.base.mode |= mode_flag::MODE_SYNC;
             if !wp.sync_timer.initialized() {
                 wp.sync_timer.set(screen_write_sync_callback, id_bits(id));
@@ -3229,6 +3369,12 @@ impl screen_write_ctx<'_> {
         let mut ttyctx = tty_ctx::default();
         let (sx, _) = self.size();
         let ranges = self.visible_ranges(0, y, sx);
+        // A redraw of a pane with a prompt is left to the redraw of the window, which draws the
+        // prompt over the line.
+        let prompt = collected
+            .iter()
+            .any(|ci| ci.type_ == screen_write_citem_type::Redraw)
+            && self.pane.is_some_and(window_pane_has_prompt_id);
         for ci in &collected {
             log_debug!(
                 "collect list: x={} (last {}), y={}, used={}",
@@ -3258,7 +3404,10 @@ impl screen_write_ctx<'_> {
                 } else if ci.type_ == screen_write_citem_type::Redraw {
                     self.initctx(&mut ttyctx, 1, 1);
                     ttyctx.data = tty_ctx_data::N(w_length);
-                    self.tty_send(tty_cmd_redrawline, &mut ttyctx);
+                    match self.pane {
+                        Some(id) if prompt => screen_write_damage_lines(id, y, 1),
+                        _ => self.tty_send(tty_cmd_redrawline, &mut ttyctx),
+                    }
                 } else {
                     self.initctx(&mut ttyctx, 0, 1);
                     if ttyctx
@@ -4038,6 +4187,7 @@ impl screen_write_ctx<'_> {
     pub fn rawstring(&mut self, data: &[u8], allow_invisible_panes: bool) {
         let mut ttyctx = tty_ctx::default();
 
+        self.flush();
         self.initctx(&mut ttyctx, 0, 0);
         if allow_invisible_panes {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
@@ -4102,7 +4252,8 @@ impl screen_write_ctx<'_> {
                 self.cursormove(-1, cy as i32 - lines as i32, 0);
             }
         }
-        self.collect_flush(0, "screen_write_sixelimage");
+        // The image is not collected: what is batched goes before it.
+        self.flush();
 
         log_debug!("before screen_write_initctx");
         self.initctx(&mut ttyctx, 0, 0);
@@ -4113,6 +4264,7 @@ impl screen_write_ctx<'_> {
 
         log_debug!("before tty_write");
         self.tty_send(crate::tty_::tty_cmd_sixelimage, &mut ttyctx);
+        self.update_batch();
 
         log_debug!("before screen_write_cursormove");
         self.cursormove(0, (cy + y) as i32, 0);
@@ -4126,10 +4278,12 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        self.collect_flush(0, "screen_write_alternateon");
+        self.flush();
         if !screen_alternate_on(self.screen_mut(), gc, cursor) {
             return;
         }
+        self.pane_set_syncseen(self.screen().mode.intersects(mode_flag::MODE_SYNC));
+        self.update_batch();
         self.pane_alternate_on();
 
         self.initctx(&mut ttyctx, 1, 0);
@@ -4144,10 +4298,12 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        self.collect_flush(0, "screen_write_alternateoff");
+        self.flush();
         if !screen_alternate_off(self.screen_mut(), gc, cursor) {
             return;
         }
+        self.pane_set_syncseen(false);
+        self.update_batch();
         self.pane_alternate_off();
 
         self.initctx(&mut ttyctx, 1, 0);

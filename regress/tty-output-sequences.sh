@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Fails on tmux 3.8 on purpose: it clears a short part of a line with EL1, not with spaces.
+# Fails on tmux 3.8 on purpose: it batches the output of a pane, so ED1 redraws the whole line.
 
 # The bytes that the client writes to its terminal when the pane gets ED1 (erase above, CSI 1 J),
 # ICH (insert characters, CSI @), SD (scroll down, CSI T) and DECALN (the E screen, ESC # 8). The
@@ -83,9 +83,11 @@ OFF=$(od -An -v -tx1 "$DIR/log" | tr -d ' \n' | wc -c)
 
 E20=EEEEEEEEEEEEEEEEEEEE
 step ed1 '\033[3;8H\033[1J' \
-	'\033[?2026h\033[1;1H\033[K\r\n\033[K\r\n        \010\033[?12l\033[?25h\033[?2026l'
-step ich '\033[2;5H\033[3@' '\033[2;5H\033[3@'
-step sd '\033[2T' '\033[?2026h\033[A\033[2T\n\033[?2026l'
+	'\033[?2026h\033[1;1H\033[K\r\n\033[K\r\n        CCCCCCCCCCCC\033[3;8H\033[?12l\033[?25h\033[?2026l'
+step ich '\033[2;5H\033[3@' \
+	'\033[?2026h\033[?25l\033[2;1H\033[K\033[4C\033[?12l\033[?25h\033[?2026l'
+step sd '\033[2T' \
+	'\033[?2026h\033[?25l\033[H\033[K\r\n\033[K\r\n\033[K\r\n\033[K\r\n        CCCCCCCCCCCC\033[6;1HDDDDDDDDDDDDDDDDDDDD\033[2;5H\033[?12l\033[?25h\033[?2026l'
 step decaln '\033#8' \
-	"\\033[?2026h\\033[H$E20\\033[2;1H$E20\\033[3;1H$E20\\033[4;1H$E20\\033[5;1H$E20\\033[6;1H$E20\\033[1;1H\\033[?2026l"
+	"\\033[?2026h\\033[?25l\\033[H$E20\\033[2;1H$E20\\033[3;1H$E20\\033[4;1H$E20\\033[5;1H$E20\\033[6;1H$E20\\033[1;1H\\033[?12l\\033[?25h\\033[?2026l"
 exit 0
