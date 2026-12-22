@@ -91,10 +91,20 @@ process_exited()
 	! kill -0 "$1" 2>/dev/null
 }
 
+# A loop of its own, not wait_until: some scripts define their own wait_until,
+# and stop_server must still work in them.
 wait_for_exit()
-{
-	wait_until process_exited "$1"
-}
+(
+	regress_tries=0
+	until process_exited "$1"; do
+		if [ "$regress_tries" -eq 200 ]; then
+			echo "server $1 did not exit" >&2
+			return 1
+		fi
+		regress_tries=$((regress_tries + 1))
+		sleep 0.05
+	done
+)
 
 # kill-server can return before the old server has closed its socket and
 # reaped its panes. Wait for the process, not merely for the socket to vanish.
