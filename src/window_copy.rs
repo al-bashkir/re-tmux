@@ -5379,13 +5379,22 @@ impl window_copy_mode_data {
     /// The index in the marks of a position of the backing grid; none if the line is not on the
     /// screen of the mode (the marks are of the lines on the screen).
     fn search_mark_at(&self, gd: &grid, px: u32, py: u32) -> Option<u32> {
-        if py < gd.hsize - self.oy {
+        if px >= gd.sx || py < gd.hsize - self.oy {
             return None;
         }
         if py > gd.hsize - self.oy + gd.sy - 1 {
             return None;
         }
         Some(((py - (gd.hsize - self.oy)) * gd.sx) + px)
+    }
+
+    /// The index in the marks of the cursor, and whether the cursor is after the last column: it
+    /// takes the last cell then.
+    fn search_mark_at_cursor(&self, gd: &grid) -> Option<(u32, bool)> {
+        let cy = gd.hsize - self.oy + self.cy;
+        let after = self.cx >= gd.sx;
+        let cx = if after { gd.sx - 1 } else { self.cx };
+        Some((self.search_mark_at(gd, cx, cy)?, after))
     }
 
     /// Go right, after the match that has the mark of the cell at fx,fy (nothing moves if the
@@ -5631,12 +5640,11 @@ impl window_copy_mode_data {
     fn match_at_cursor(&self, gd: &grid) -> Option<Vec<u8>> {
         self.searchmark.as_ref()?;
 
-        let cy = gd.hsize - self.oy + self.cy;
-
-        let mut at = self.search_mark_at(gd, self.cx, cy)?;
+        let (mut at, after) = self.search_mark_at_cursor(gd)?;
 
         if self.mark_at(at as usize) == 0
-            && (at == 0
+            && (after
+                || at == 0
                 || ({
                     at -= 1;
                     self.mark_at(at as usize) == 0
@@ -6123,13 +6131,13 @@ impl window_copy_mode_data {
             return;
         }
 
-        if let Some(mut cursor) = self.search_mark_at(gd, self.cx, cy) {
-            if cursor != 0 && emacs && self.searchdirection != 0 {
-                if u32::from(self.mark_at(cursor as usize - 1)) == mark {
+        if let Some((mut cursor, after)) = self.search_mark_at_cursor(gd) {
+            if (after || cursor != 0) && emacs && self.searchdirection != 0 {
+                if !after {
                     cursor -= 1;
-                    found = true;
                 }
-            } else if u32::from(self.mark_at(cursor as usize)) == mark {
+                found = u32::from(self.mark_at(cursor as usize)) == mark;
+            } else if !after && u32::from(self.mark_at(cursor as usize)) == mark {
                 found = true;
             }
             if found {
@@ -8560,6 +8568,18 @@ mod tests {
         // A cell with a mark keeps it.
         d.mark_match(&gd, 0, 0, 1, true);
         assert_eq!(d.mark_at(0), u8::MAX);
+    }
+
+    #[test]
+    fn the_cursor_after_the_last_column_takes_no_mark_of_the_next_line() {
+        let gd = text_grid(4, &[b"xxab", b"cdxx"]);
+        let sgd = text_grid(2, &[b"cd"]);
+        let mut d = marked_data(&gd, &sgd);
+        assert_eq!(d.search_mark_at(&gd, 4, 0), None);
+        // The cursor is after the last column of the first line: the match of the next line is
+        // not at the cursor.
+        d.cx = 4;
+        assert_eq!(d.match_at_cursor(&gd), None);
     }
 
     #[test]
