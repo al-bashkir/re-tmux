@@ -721,7 +721,7 @@ fn scrollbar(len: usize, first: usize, page: usize, track: usize) -> Vec<char> {
 }
 
 /// Draw the sidebar of the client in `rows` rows of the tty from row `top`. The rows are the
-/// window area, so a popup over the sidebar stays on top.
+/// window area.
 pub fn agent_sidebar_draw(c: ClientId, top: u32, rows: u32) {
     let Some((w, sidebar, oo)) = with_client(c, |cl| {
         (sidebar_width(cl), cl.agent_sidebar, ClientOptions::of(cl))
@@ -789,7 +789,7 @@ pub fn agent_sidebar_draw(c: ClientId, top: u32, rows: u32) {
     with_state(|st| {
         st.clients.with_mut_any(c, |cl| {
             for y in 0..rows {
-                tty_draw_line_visible(&mut cl.tty, &screen, 0, y, w, 0, top + y, None);
+                tty_draw_line(&mut cl.tty, &screen, 0, y, w, 0, top + y, None);
             }
         })
     });

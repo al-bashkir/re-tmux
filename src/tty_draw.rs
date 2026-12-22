@@ -42,7 +42,7 @@ fn tty_draw_line_clear(
     }
 
     // If genuine BCE is available, can try escape sequences.
-    if !tty.client_overlay_clip() && !wrapped && nx >= 10 && !tty_fake_bce(tty, defaults, bg) {
+    if !wrapped && nx >= 10 && !tty_fake_bce(tty, defaults, bg) {
         // Off the end of the line, use EL if available.
         if px.saturating_add(nx) >= tty.sx && tty.has(tty_code_code::TTYC_EL) {
             tty_cursor(tty, px, py);
@@ -65,9 +65,7 @@ fn tty_draw_line_clear(
         }
     }
 
-    // Couldn't use an escape sequence, use spaces. C clips the clear to the visible ranges
-    // here; the Rust callers pass a visible range already (tty_draw_line_visible), and
-    // clipping twice moves the edge of a cut wide character.
+    // Couldn't use an escape sequence, use spaces.
     if px != 0 || !wrapped {
         tty_cursor(tty, px, py);
     }
@@ -102,28 +100,6 @@ fn tty_draw_line_get_empty(gc: &grid_cell, last_bg: i32, nx: u32) -> u32 {
         }
     } else {
         0
-    }
-}
-
-/// Draw a line from screen to tty, but only the parts of it that are not covered by the overlay
-/// of the client. The arguments are the same as for `tty_draw_line`.
-pub fn tty_draw_line_visible(
-    tty: &mut tty,
-    s: &screen,
-    px: u32,
-    py: u32,
-    nx: u32,
-    atx: u32,
-    aty: u32,
-    style_ctx: Option<&tty_style_ctx>,
-) {
-    // Copy the ranges: drawing a line can ask the overlay again, which changes them.
-    let n = tty_check_overlay_range(tty, atx, aty, nx);
-    let ranges = tty.ranges()[..n].to_vec();
-    for rr in ranges {
-        if rr.nx != 0 {
-            tty_draw_line(tty, s, px + (rr.px - atx), py, rr.nx, rr.px, aty, style_ctx);
-        }
     }
 }
 

@@ -53,14 +53,14 @@ CLIENT=$($TMUX list-clients -F '#{client_name}')
 [ -n "$CLIENT" ] || fail "no client"
 
 # resize WIDTH HEIGHT: make the outer window (the terminal of the client) this
-# size and wait (at most 5 s) until the pane of the inner server has it.
+# size and wait (at most 5 s) until the window of the inner server has it.
 resize()
 {
 	$TMUX2 resize-window -t o -x "$1" -y "$2" || fail "resize-window failed"
 	n=0
-	while [ "$($TMUX display-message -p -t a:0 '#{pane_width}x#{pane_height}')" != "$1x$2" ]; do
+	while [ "$($TMUX display-message -p -t a:0 '#{window_width}x#{window_height}')" != "$1x$2" ]; do
 		n=$((n + 1))
-		[ $n -le 50 ] || fail "the pane did not get the size $1x$2"
+		[ $n -le 50 ] || fail "the window did not get the size $1x$2"
 		sleep 0.1
 	done
 }

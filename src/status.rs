@@ -773,7 +773,6 @@ pub fn status_prompt_set(
     if !client_exists_any(c) {
         return;
     }
-    server_client_clear_overlay(c);
     status_message_clear_id(c);
     status_prompt_clear_id(c);
     status_push_screen(c);

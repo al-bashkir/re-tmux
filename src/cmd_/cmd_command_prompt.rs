@@ -65,11 +65,6 @@ struct cmd_command_prompt_cdata {
     argv: RefCell<Vec<Vec<u8>>>,
 }
 
-/// A C string from bytes: the bytes up to the first NUL.
-pub(crate) fn c_string(bytes: &[u8]) -> CString {
-    CString::new(until_nul(bytes)).unwrap_or_default()
-}
-
 fn cmd_command_prompt_args_parse(_args: &args, _idx: u32) -> args_parse_type {
     args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING
 }

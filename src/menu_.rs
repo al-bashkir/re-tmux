@@ -171,7 +171,7 @@ pub fn menu_new(title: &[u8]) -> menu {
     }
 }
 
-/// The cell for a style option of a menu or a popup: the default cell with the style option on it,
+/// The cell for a style option of a menu: the default cell with the style option on it,
 /// and then the colours of the style string of the command (if any).
 pub(crate) fn menu_style_cell(
     source: OptionsSource,

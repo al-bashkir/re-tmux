@@ -33,10 +33,10 @@
 //! - Special handling for ESC inside a DCS to allow arbitrary byte sequences to
 //!   be passed to the underlying terminals.
 //!
-//! The file has no unsafe code. The parser finds the palette of its pane or popup by the ID of its
-//! owner, when it needs it. A view mode has no palette, and the parser of the test that parses
-//! random streams holds a palette of its own. The popup and the view mode give the screen to write
-//! to as a borrow that they take out of their owner for the parse.
+//! The file has no unsafe code. The parser finds the palette of its pane by the ID of its owner,
+//! when it needs it. A view mode has no palette, and the parser of the test that parses random
+//! streams holds a palette of its own. The view mode gives the screen to write to as a borrow that
+//! it takes out of its owner for the parse.
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -124,7 +124,6 @@ enum input_end_type {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputOwner {
     Pane(PaneId),
-    Popup(PopupId),
     /// The view mode of a pane (an entry of the modes).
     Copy(ModeId),
 }
@@ -188,11 +187,11 @@ impl input_ctx {
         self.input_buf.len().saturating_sub(1)
     }
 
-    /// The pane of the parser (none for the parser of a popup or of a view mode).
+    /// The pane of the parser (none for the parser of a view mode).
     fn pane(&self) -> Option<PaneId> {
         match self.owner {
             InputOwner::Pane(id) => Some(id),
-            InputOwner::Popup(_) | InputOwner::Copy(_) => None,
+            InputOwner::Copy(_) => None,
         }
     }
 }
@@ -224,8 +223,7 @@ fn input_with_palette<R>(
     result
 }
 
-/// Take the palette out of the pane or popup that owns a parser: an empty palette stays in its
-/// place. Nothing for a view mode, or an owner that is gone.
+/// Take the palette out of the pane that owns a parser: an empty palette stays in its place. Nothing for a view mode, or an owner that is gone.
 fn input_palette_take(owner: InputOwner) -> Option<colour_palette> {
     match owner {
         InputOwner::Pane(id) => with_state(|st| {
@@ -233,23 +231,15 @@ fn input_palette_take(owner: InputOwner) -> Option<colour_palette> {
                 std::mem::replace(&mut p.palette, colour_palette_init())
             })
         }),
-        InputOwner::Popup(id) => with_state(|st| {
-            st.popups.with_mut(id, |pd| {
-                std::mem::replace(&mut pd.palette, colour_palette_init())
-            })
-        }),
         InputOwner::Copy(_) => None,
     }
 }
 
-/// Give the palette back to the pane or popup that owns a parser (see `input_palette_take`).
+/// Give the palette back to the pane that owns a parser (see `input_palette_take`).
 fn input_palette_put(owner: InputOwner, palette: colour_palette) {
     match owner {
         InputOwner::Pane(id) => {
             with_state(|st| st.panes.with_mut_any(id, |p| p.palette = palette));
-        }
-        InputOwner::Popup(id) => {
-            with_state(|st| st.popups.with_mut(id, |pd| pd.palette = palette));
         }
         InputOwner::Copy(_) => (),
     }
@@ -1026,14 +1016,10 @@ fn input_ground_timer_callback(owner: InputOwner) {
     });
 }
 
-/// The parser of a pane, a popup or a view mode. The timer of each kind of owner has its own small
+/// The parser of a pane or a view mode. The timer of each kind of owner has its own small
 /// callback, which gets the ID of the owner.
 extern "C-unwind" fn input_ground_timer_pane(_fd: c_int, _events: c_short, arg: *mut c_void) {
     input_ground_timer_callback(InputOwner::Pane(id_from_bits(arg)));
-}
-
-extern "C-unwind" fn input_ground_timer_popup(_fd: c_int, _events: c_short, arg: *mut c_void) {
-    input_ground_timer_callback(InputOwner::Popup(id_from_bits(arg)));
 }
 
 extern "C-unwind" fn input_ground_timer_copy(_fd: c_int, _events: c_short, arg: *mut c_void) {
@@ -1103,9 +1089,9 @@ const INPUT_ZERO_CELL: input_cell = input_cell {
     g1set: 0,
 };
 
-/// Make an input parser. The owner (a pane, a popup or a copy mode) holds the box, and drops it to
+/// Make an input parser. The owner (a pane or a copy mode) holds the box, and drops it to
 /// destroy the parser; its address stays the same while the owner holds it. The parser finds the
-/// palette of its pane or popup by the ID of the owner, when it needs it.
+/// palette of its pane by the ID of the owner, when it needs it.
 pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
     let mut ictx = Box::new(input_ctx {
         own_palette: None,
@@ -1148,7 +1134,6 @@ pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
             ictx.request_timer
                 .set(input_request_timer_pane, id_bits(id));
         }
-        InputOwner::Popup(id) => ictx.ground_timer.set(input_ground_timer_popup, id_bits(id)),
         InputOwner::Copy(id) => ictx.ground_timer.set(input_ground_timer_copy, id_bits(id)),
     }
 
@@ -1224,7 +1209,7 @@ fn input_set_state(
 /// The parser of an owner, taken out of the owner for a parse. The owner has no parser while the
 /// parse runs, so nothing else reaches the parser then: the readers of the parser of an owner (the
 /// timers of the parser, `input_pending` for `capture-pane -P`, `input_reset_pane` for `send-keys
-/// -R`, the free of the pane, the popup and the view mode, and the respawn of a pane) all run from
+/// -R`, the free of the pane and the view mode, and the respawn of a pane) all run from
 /// the event loop or the command queue, and a parse does not return to either: it runs the
 /// handlers of the parser, and these call only the sinks of events, the tty and the screen. The
 /// parser of an owner that has none (a pane that has no pty) gives none.
@@ -1232,9 +1217,6 @@ fn input_take(owner: InputOwner) -> Option<Box<input_ctx>> {
     match owner {
         InputOwner::Pane(id) => {
             with_state(|st| st.panes.with_mut_any(id, |p| p.ictx.take())).flatten()
-        }
-        InputOwner::Popup(id) => {
-            with_state(|st| st.popups.with_mut(id, |pd| pd.ictx.take())).flatten()
         }
         InputOwner::Copy(id) => window_copy_input_take(id),
     }
@@ -1249,16 +1231,6 @@ fn input_put(owner: InputOwner, ictx: Box<input_ctx>) {
             st.panes.with_mut_any(id, |p| match p.ictx {
                 None => {
                     p.ictx = Some(ictx);
-                    None
-                }
-                Some(_) => Some(ictx),
-            })
-        })
-        .unwrap_or(None),
-        InputOwner::Popup(id) => with_state(|st| {
-            st.popups.with_mut(id, |pd| match pd.ictx {
-                None => {
-                    pd.ictx = Some(ictx);
                     None
                 }
                 Some(_) => Some(ictx),
@@ -1397,7 +1369,7 @@ fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
     sctx.stop();
 }
 
-/// Parse given input for the screen `s` of an owner (a popup or a view mode). `target` starts the
+/// Parse given input for the screen `s` of an owner (a view mode). `target` starts the
 /// screen write context. The caller takes the screen out of its owner and puts it back after the
 /// parse, so no table is open while the parser writes (the target finds the owner by its ID).
 pub fn input_parse_screen(owner: InputOwner, s: &mut screen, target: WriteTarget, buf: &[u8]) {
@@ -3583,29 +3555,10 @@ fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
     };
 
     if let Some(pane) = ictx.pane() {
-        // Normal window.
         screen_write_pane_setselection_clip(pane, &clip, &out);
         events_fire_pane("pane-set-clipboard", pane);
         paste_add_bytes(b"buffer", &out);
-    } else {
-        // Popup window.
-        if !input_client_selection(ictx, until_nul(&clip), &out) {
-            return;
-        }
-        paste_add_bytes(b"buffer", &out);
     }
-}
-
-/// Send the clipboard to the terminal of the client of the parser (the client of a popup). False
-/// if the parser has no client.
-fn input_client_selection(ictx: &input_ctx, clip: &[u8], data: &[u8]) -> bool {
-    let InputOwner::Popup(id) = ictx.owner else {
-        return false;
-    };
-    let Some(client) = with_state(|st| st.popups.with(id, |pd| pd.c.id())) else {
-        return false;
-    };
-    with_client_tty(client, |tty| tty_set_selection_(tty, Some(clip), data)).is_some()
 }
 
 /// Handle the OSC 104 sequence for unsetting (multiple) palette entries.
@@ -3667,16 +3620,10 @@ pub fn input_reply_clipboard(owner: InputOwner, buf: &[u8], end: &[u8], clip: u8
     input_write(owner, &reply);
 }
 
-/// Write a reply to what the owner of the parser reads from: the pty of a pane or the job of a
-/// popup. A view mode has no program to write to, and an owner that is gone gets nothing.
+/// Write a reply to what the owner of the parser reads from: the pty of a pane. A view mode has no program to write to, and an owner that is gone gets nothing.
 fn input_write(owner: InputOwner, reply: &[u8]) {
     match owner {
         InputOwner::Pane(id) => window_pane_write_id(id, reply),
-        InputOwner::Popup(id) => {
-            if let Some(Some(job)) = with_state(|st| st.popups.with(id, |pd| pd.job)) {
-                job_write_id(job, reply);
-            }
-        }
         InputOwner::Copy(_) => (),
     }
 }

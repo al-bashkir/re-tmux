@@ -19,7 +19,7 @@
 //! generation number of the window is increased; this is done at various points, such as when a
 //! pane is moved or resized. The scene only includes the part of the client used for the window:
 //! panes, pane status lines, borders, scrollbars, the menu of the window and any area outside the
-//! window. The client status line and popup are not included.
+//! window. The client status line is not included.
 //!
 //! A scene is made from spans. A span is a horizontal run of cells on one visible line that can be
 //! drawn in the same way. Each span has a type, for example: pane content or pane border cells or
@@ -81,7 +81,6 @@ const REDRAW_PANE_STATUS: i32 = 0x10;
 const REDRAW_PANE_SCROLLBAR: i32 = 0x20;
 const REDRAW_STATUS: i32 = 0x40;
 const REDRAW_MENU: i32 = 0x80;
-const REDRAW_OVERLAY: i32 = 0x100;
 const REDRAW_SIDEBAR: i32 = 0x200;
 
 // Draw everything.
@@ -302,30 +301,19 @@ struct redraw_draw_ctx<'a> {
     isolates: bool,
     status_top: bool,
 
-    /// The size of the tty, whether a message or a prompt is shown instead of the status line,
-    /// and the overlay, when the draw began.
+    /// The size of the tty and whether a message or a prompt is shown instead of the status line,
+    /// when the draw began.
     tty_size: (u32, u32),
     status_busy: bool,
-    overlay: Option<(&'static overlay_ops, PopupId)>,
 }
 
 /// The calls to the tty. The tty belongs to the client that is drawn, and each call runs on it in a
 /// short scope of the table of clients. The client stays in the table while the scene is drawn.
-/// The tty code that runs in a scope looks up no client (the overlay check reads the popup only).
+/// The tty code that runs in a scope looks up no client.
 impl redraw_draw_ctx<'_> {
     /// Run `f` on the tty of the client that is drawn.
     fn with_tty<R>(&self, f: impl FnOnce(&mut tty) -> R) -> Option<R> {
         with_state(|st| st.clients.with_mut_any(self.cid, |c| f(&mut c.tty)))
-    }
-
-    /// The parts of a range of the line that the overlay leaves visible (the overlay changes the
-    /// ranges when it is asked again, so they are copied).
-    fn overlay_ranges(&self, x: u32, y: u32, n: u32) -> Vec<visible_range> {
-        self.with_tty(|tty| {
-            let n = tty_check_overlay_range(tty, x, y, n);
-            tty.ranges()[..n].to_vec()
-        })
-        .unwrap_or_default()
     }
 
     /// Draw a line of a screen on the tty (`tty_draw_line`). The screen is in a scope of its own
@@ -351,13 +339,12 @@ impl redraw_draw_ctx<'_> {
     }
 
     /// Draw a line of the status screen of the client (the pushed screen of a message or a prompt,
-    /// or its own) on the part of the tty that the overlay leaves visible
-    /// (`tty_draw_line_visible`). The screen is a field of the client, as the tty is.
-    fn draw_status_line_visible(&self, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
+    /// or its own). The screen is a field of the client, as the tty is.
+    fn draw_status_line(&self, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
         with_state(|st| {
             st.clients.with_mut_any(self.cid, |c| {
                 let s = c.status.pushed.as_deref().unwrap_or(&c.status.screen);
-                tty_draw_line_visible(&mut c.tty, s, px, py, n, x, y, None);
+                tty_draw_line(&mut c.tty, s, px, py, n, x, y, None);
             })
         });
     }
@@ -392,7 +379,6 @@ fn redraw_flags_to_string(flags: i32) -> String {
         (REDRAW_PANE_STATUS, "pane-status"),
         (REDRAW_PANE_SCROLLBAR, "scrollbar"),
         (REDRAW_MENU, "menu"),
-        (REDRAW_OVERLAY, "overlay"),
         (REDRAW_SIDEBAR, "sidebar"),
     ] {
         if flags & flag != 0 {
@@ -1601,23 +1587,15 @@ fn redraw_draw_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, y: u32) {
     };
     let span = &shifted;
 
-    for rr in dctx.overlay_ranges(span.x, y, span.width) {
-        if rr.nx == 0 {
-            continue;
+    let (x, n) = (span.x, span.width);
+    match span.data {
+        redraw_span_data::Pane { .. } => redraw_draw_pane_span(dctx, span, x, y, n),
+        redraw_span_data::Border(_) | redraw_span_data::Empty | redraw_span_data::Outside => {
+            redraw_draw_border_span(dctx, span, x, y, n);
         }
-        let (x, n) = (rr.px, rr.nx);
-
-        match span.data {
-            redraw_span_data::Pane { .. } => redraw_draw_pane_span(dctx, span, x, y, n),
-            redraw_span_data::Border(_) | redraw_span_data::Empty | redraw_span_data::Outside => {
-                redraw_draw_border_span(dctx, span, x, y, n);
-            }
-            redraw_span_data::Status { .. } => redraw_draw_status_span(dctx, span, x, y, n),
-            redraw_span_data::Scrollbar { .. } => {
-                redraw_draw_scrollbar_span(dctx, span, x, y, n);
-            }
-            redraw_span_data::Menu { .. } => redraw_draw_menu_span(dctx, span, x, y, n),
-        }
+        redraw_span_data::Status { .. } => redraw_draw_status_span(dctx, span, x, y, n),
+        redraw_span_data::Scrollbar { .. } => redraw_draw_scrollbar_span(dctx, span, x, y, n),
+        redraw_span_data::Menu { .. } => redraw_draw_menu_span(dctx, span, x, y, n),
     }
 }
 
@@ -1753,7 +1731,7 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         .then_some(mark.wp)
         .flatten();
 
-    let (status_lines, sidebar, isolates, tty_size, status_busy, overlay) = with_state(|st| {
+    let (status_lines, sidebar, isolates, tty_size, status_busy) = with_state(|st| {
         st.clients.with_any(cid, |c| {
             (
                 status_line_size_in(st, c),
@@ -1761,7 +1739,6 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
                 c.flags.intersects(client_flag::UTF8) && c.tty.term().has(tty_code_code::TTYC_BIDI),
                 (c.tty.sx, c.tty.sy),
                 c.message_string.is_some() || c.prompt_id.is_some(),
-                c.tty.overlay,
             )
         })
     })?;
@@ -1780,7 +1757,6 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         status_top: OptionsSource::Session(s).number("status-position") == Some(0),
         tty_size,
         status_busy,
-        overlay,
     })
 }
 
@@ -2023,13 +1999,8 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
             tty_sy.saturating_sub(lines)
         };
         for i in 0..lines {
-            dctx.draw_status_line_visible((0, i, tty_sx), (0, y.saturating_add(i)));
+            dctx.draw_status_line((0, i, tty_sx), (0, y.saturating_add(i)));
         }
-    }
-    if let Some((ops, id)) = dctx.overlay
-        && flags & REDRAW_OVERLAY != 0
-    {
-        (ops.draw)(cid, id);
     }
 
     dctx.reset();
@@ -2113,12 +2084,7 @@ pub fn redraw_screen_id(id: ClientId) {
     let mut flags = 0;
 
     if client_flags.intersects(client_flag::REDRAWWINDOW) {
-        let overlay = if client_flags.intersects(client_flag::REDRAWOVERLAY) {
-            REDRAW_ALL
-        } else {
-            REDRAW_ALL & !REDRAW_OVERLAY
-        };
-        redraw_draw(id, None, overlay);
+        redraw_draw(id, None, REDRAW_ALL);
         return;
     }
 
@@ -2131,9 +2097,6 @@ pub fn redraw_screen_id(id: ClientId) {
         if sidebar {
             flags |= REDRAW_SIDEBAR;
         }
-    }
-    if client_flags.intersects(client_flag::REDRAWOVERLAY) {
-        flags |= REDRAW_OVERLAY;
     }
     if client_flags.intersects(client_flag::REDRAWMENU) || menu {
         flags |= REDRAW_MENU;
@@ -2497,8 +2460,8 @@ mod tests {
             "status border pane-status"
         );
         assert_eq!(
-            redraw_flags_to_string(REDRAW_MENU | REDRAW_OVERLAY),
-            "menu overlay"
+            redraw_flags_to_string(REDRAW_MENU | REDRAW_SIDEBAR),
+            "menu sidebar"
         );
         assert!(redraw_flags_to_string(REDRAW_ALL).ends_with("all"));
     }

@@ -21,29 +21,6 @@ use crate::compat::imsg::Imsg;
 use crate::options_::*;
 use crate::*;
 
-/// A function that runs on the screen of an overlay.
-pub type OnScreen<'a> = dyn FnMut(&screen) + 'a;
-
-/// What an overlay does for a client. Each function gets the ID of the data of the overlay (a
-/// popup): the overlay finds it in the table when it runs.
-pub struct overlay_ops {
-    /// The parts of the cells `px` to `px + nx` of the line `py` that the overlay does not hide.
-    pub check: fn(PopupId, u32, u32, u32, &mut visible_ranges),
-    /// The mode of the screen that sets the mode of the terminal, and the place of the cursor.
-    pub mode: fn(PopupId) -> Option<(mode_flag, u32, u32)>,
-    /// Run a function on the screen of the overlay (no call if the overlay is gone). The function
-    /// calls no server code.
-    pub with_screen: fn(PopupId, &mut OnScreen<'_>),
-    /// Draw the overlay on the client.
-    pub draw: fn(ClientId, PopupId),
-    /// Handle a key or a mouse event. It gives true when the overlay is to be cleared.
-    pub key: fn(ClientId, PopupId, &key_event) -> bool,
-    /// Free the data of the overlay.
-    pub free: fn(ClientId, PopupId),
-    /// The client has a new size.
-    pub resize: fn(PopupId),
-}
-
 /// What the mouse does on each move while a client drags (set by the command or the mode that
 /// begins the drag). `Off` is zero, so a client made from zero bytes has no drag.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -95,94 +72,6 @@ impl MouseDragRelease {
             Self::CopyMode => window_copy_drag_release(Some(c), m),
         }
     }
-}
-
-/// Set an overlay on client.
-pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: PopupId) {
-    if with_client(c, |cl| cl.tty.overlay.is_some()).unwrap_or(false) {
-        server_client_clear_overlay(c);
-    }
-
-    with_state(|st| {
-        st.clients.with_mut_any(c, |cl| {
-            cl.tty.overlay = Some((ops, id));
-            cl.tty.overlay_clip = true;
-        })
-    });
-
-    if let Some(w) = client_window(c) {
-        window_update_focus_id(w);
-    }
-    server_redraw_client_id(c);
-}
-
-/// Clear overlay mode on client.
-pub fn server_client_clear_overlay(c: ClientId) {
-    let Some((ops, id)) = with_client(c, |cl| cl.tty.overlay).flatten() else {
-        return;
-    };
-
-    (ops.free)(c, id);
-
-    with_state(|st| {
-        st.clients.with_mut_any(c, |cl| {
-            cl.tty.overlay = None;
-            cl.tty.overlay_clip = false;
-            cl.tty.flags &= !(tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
-        })
-    });
-    if let Some(w) = client_window(c) {
-        window_update_focus_id(w);
-    }
-    server_redraw_client_id(c);
-}
-
-/// Are these ranges empty? That is, nothing is visible.
-pub fn server_client_ranges_is_empty(r: &visible_ranges) -> bool {
-    r.ranges.iter().all(|rr| rr.nx == 0)
-}
-
-/// Given overlay position and dimensions, return parts of the input range which are visible. The
-/// result is one range, or two (left and right of the overlay) of which one or both may be empty.
-pub fn server_client_overlay_range(
-    x: u32,
-    y: u32,
-    sx: u32,
-    sy: u32,
-    px: u32,
-    py: u32,
-    nx: u32,
-    r: &mut visible_ranges,
-) {
-    r.ranges.clear();
-
-    // Trivial case of no overlap in the y direction.
-    if py < y || py >= y.saturating_add(sy) {
-        r.ranges.push(visible_range { px, nx });
-        return;
-    }
-
-    // Visible bit to the left of the popup.
-    r.ranges.push(if px < x {
-        visible_range {
-            px,
-            nx: cmp::min(x - px, nx),
-        }
-    } else {
-        visible_range { px: 0, nx: 0 }
-    });
-
-    // Visible bit to the right of the popup.
-    let ox = cmp::max(x.saturating_add(sx), px);
-    let onx = px.saturating_add(nx);
-    r.ranges.push(if onx > ox {
-        visible_range {
-            px: ox,
-            nx: onx - ox,
-        }
-    } else {
-        visible_range { px: 0, nx: 0 }
-    });
 }
 
 /// Set client key table: the table with this name, or the default key table of the client if
@@ -296,7 +185,7 @@ impl client {
     /// and the box does not move, so old code can keep the pointer.
     ///
     /// Each field that is not set below has the value that all zero bytes had: 0, off, or none (an
-    /// empty timer, no string, no peer, no session, a hidden progress bar, no overlay).
+    /// empty timer, no string, no peer, no session, a hidden progress bar).
     pub(crate) fn new(id: u64) -> Box<client> {
         let Some(creation_time) = now() else {
             fatal("gettimeofday failed");
@@ -633,7 +522,6 @@ pub fn server_client_lost_id(id: ClientId) {
     cfg_client_lost(id);
     client_update(id, |c| c.flags |= client_flag::DEAD);
 
-    server_client_clear_overlay(id);
     status_prompt_clear_id(id);
     status_message_clear_id(id);
 
@@ -2283,7 +2171,7 @@ fn server_client_handle_pane_prompt_key(c: ClientId, s: SessionId, event: &key_e
 /// Handle a key event. With `after`, the key is run after that queue item (and the new item is
 /// given back in `next`) instead of at the end of the queue of the client. The queued callback
 /// owns the event. A key that is not queued (the client is gone, has no session or cannot take
-/// input, or a prompt or an overlay took the key) gives the event back.
+/// input, or a prompt or a pane took the key) gives the event back.
 fn server_client_handle_key0(
     id: ClientId,
     mut event: Box<key_event>,
@@ -2299,7 +2187,6 @@ fn server_client_handle_key0(
     if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
         return Err(event);
     }
-    // Handle theme reporting keys before overlays so they work even when a popup is open.
     if ev.key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
         server_client_report_theme(id, client_theme::THEME_LIGHT);
         return Err(event);
@@ -2309,10 +2196,9 @@ fn server_client_handle_key0(
         return Err(event);
     }
 
-    // Key presses in overlay mode, dead panes waiting for a key, modal cancel
-    // keys, panes capturing all keys and the command prompt are special cases.
-    // The queue might be blocked so they need to be processed immediately
-    // rather than queued.
+    // Dead panes waiting for a key, modal cancel keys, panes capturing all keys
+    // and the command prompt are special cases. The queue might be blocked so
+    // they need to be processed immediately rather than queued.
     if !flags.intersects(client_flag::READONLY) {
         let message = with_client(id, |c| {
             c.message_string.is_some().then_some(c.message_ignore_keys)
@@ -2323,14 +2209,6 @@ fn server_client_handle_key0(
             }
             status_message_clear_id(id);
         }
-        if let Some((ops, popup)) = with_client(id, |c| c.tty.overlay).flatten() {
-            let close = (ops.key)(id, popup, ev);
-            if close {
-                server_client_clear_overlay(id);
-            }
-            return Err(event);
-        }
-
         // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
         // captures all keys get them at once, not through the queue.
         if server_client_handle_capture_key(id, s, ev) {
@@ -2776,9 +2654,8 @@ fn server_client_prompt_cursor(
 /// Where the screen comes from that sets the mode of the terminal.
 #[derive(Clone, Copy)]
 enum ModeScreen {
-    /// There is no screen (the overlay or the menu is gone).
+    /// There is no screen (the menu or the pane is gone).
     None,
-    Overlay(&'static overlay_ops, PopupId),
     Menu(MenuId),
     /// The screen that a pane shows.
     Pane(PaneId),
@@ -2805,7 +2682,6 @@ fn with_pane_screen<R>(id: PaneId, f: impl FnOnce(&screen) -> R) -> Option<R> {
 fn mode_of_screen(c: ClientId, src: ModeScreen) -> Option<mode_flag> {
     match src {
         ModeScreen::None => None,
-        ModeScreen::Overlay(..) => None,
         ModeScreen::Menu(id) => menu_with_screen(id, |s| s.mode),
         ModeScreen::Pane(id) => with_pane_screen(id, |s| s.mode),
         ModeScreen::Status => with_client(c, |cl| cl.status.active().mode),
@@ -2840,14 +2716,6 @@ fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, fla
                 tty_update_mode(tty, mode, Some(cl.status.active()));
                 true
             }
-            ModeScreen::Overlay(ops, id) => {
-                let mut found = false;
-                (ops.with_screen)(id, &mut |s| {
-                    tty_update_mode(tty, mode, Some(s));
-                    found = true;
-                });
-                found
-            }
             ModeScreen::Menu(id) => {
                 menu_with_screen(id, |s| tty_update_mode(tty, mode, Some(s))).is_some()
             }
@@ -2880,13 +2748,8 @@ fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, fla
 /// `tty_region/tty_reset/tty_update_mode` already take care of not resetting
 /// things that are already in their default state.
 pub fn server_client_reset_state(c: ClientId) {
-    let Some((client_flags, overlay, has_prompt, session)) = with_client(c, |cl| {
-        (
-            cl.flags,
-            cl.tty.overlay,
-            cl.prompt_id.is_some(),
-            client_session_id(cl),
-        )
+    let Some((client_flags, has_prompt, session)) = with_client(c, |cl| {
+        (cl.flags, cl.prompt_id.is_some(), client_session_id(cl))
     }) else {
         return;
     };
@@ -2917,31 +2780,23 @@ pub fn server_client_reset_state(c: ClientId) {
     })
     .unwrap_or(tty_flags::empty());
 
-    // Get mode from overlay if any, else from screen.
+    // Get mode from the menu if any, else from the screen.
     let menu = with_state(|st| st.windows.with_any(w, |win| win.menu)).flatten();
-    let mut src = ModeScreen::None;
-    if let Some((ops, id)) = overlay {
-        if let Some((overlay_mode, overlay_cx, overlay_cy)) = (ops.mode)(id) {
-            (mode, cx, cy) = (overlay_mode, overlay_cx, overlay_cy);
-            src = ModeScreen::Overlay(ops, id);
+    let mut src = if let Some(menu) = menu {
+        if let Some(cursor) = menu_get_cursor(menu) {
+            (cx, cy) = cursor;
         }
+        ModeScreen::Menu(menu)
+    } else if let Some(wp) = wp
+        && !has_prompt
+    {
+        ModeScreen::Pane(wp)
     } else {
-        src = if let Some(menu) = menu {
-            if let Some(cursor) = menu_get_cursor(menu) {
-                (cx, cy) = cursor;
-            }
-            ModeScreen::Menu(menu)
-        } else if let Some(wp) = wp
-            && !has_prompt
-        {
-            ModeScreen::Pane(wp)
-        } else {
-            ModeScreen::Status
-        };
-        match mode_of_screen(c, src) {
-            Some(screen_mode) => mode = screen_mode,
-            None => src = ModeScreen::None,
-        }
+        ModeScreen::Status
+    };
+    match mode_of_screen(c, src) {
+        Some(screen_mode) => mode = screen_mode,
+        None => src = ModeScreen::None,
     }
 
     // Reset region and margin.
@@ -2954,9 +2809,7 @@ pub fn server_client_reset_state(c: ClientId) {
     if has_prompt {
         prompt = true;
         (cx, cy) = status_prompt_cursor(c);
-    } else if let Some(wp) = wp
-        && overlay.is_none()
-    {
+    } else if let Some(wp) = wp {
         let offset = || {
             with_client(c, |cl| (tty_window_offset(&cl.tty), sidebar_width(cl))).unwrap_or_default()
         };
@@ -3026,7 +2879,7 @@ pub fn server_client_reset_state(c: ClientId) {
                 mode &= !mode_flag::MODE_CURSOR;
             }
         }
-    } else if overlay.is_none() || matches!(src, ModeScreen::None) {
+    } else if matches!(src, ModeScreen::None) {
         mode &= !mode_flag::MODE_CURSOR;
     }
     if !pane_mode.intersects(mode_flag::MODE_SYNC) {
@@ -3043,7 +2896,7 @@ pub fn server_client_reset_state(c: ClientId) {
     // For focus-follows-mouse, we need all-motion mode to receive
     // movement events.
     if session_number_option(s, "mouse").unwrap_or(0) != 0 {
-        if overlay.is_none() && menu.is_none() {
+        if menu.is_none() {
             mode &= !ALL_MOUSE_MODES;
             if window_has_mouse_all_pane(w) {
                 mode |= mode_flag::MODE_MOUSE_ALL;
@@ -3061,7 +2914,7 @@ pub fn server_client_reset_state(c: ClientId) {
     }
 
     // Clear bracketed paste mode if at the prompt.
-    if overlay.is_none() && prompt {
+    if prompt {
         mode &= !mode_flag::MODE_BRACKETPASTE;
     }
 
@@ -3304,7 +3157,7 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
         log_client_redraw(
             id,
             format_args!(
-                "redraw{}{}{}{}{}",
+                "redraw{}{}{}{}",
                 if flags.intersects(client_flag::REDRAWWINDOW) {
                     " window"
                 } else {
@@ -3317,11 +3170,6 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
                 },
                 if flags.intersects(client_flag::REDRAWBORDERS) {
                     " borders"
-                } else {
-                    ""
-                },
-                if flags.intersects(client_flag::REDRAWOVERLAY) {
-                    " overlay"
                 } else {
                     ""
                 },
@@ -3633,9 +3481,6 @@ fn server_client_dispatch_resize(id: ClientId) {
         return;
     };
     recalculate_sizes();
-    if let Some((ops, popup)) = with_client(id, |c| c.tty.overlay).flatten() {
-        (ops.resize)(popup);
-    }
     server_redraw_client_id(id);
     if with_client(id, |c| c.session.is_some()).unwrap_or(false) {
         server_client_fire_resized(id, old_sx, old_sy);
@@ -4217,14 +4062,6 @@ mod tests {
     use super::*;
     use crate::compat::imsg::{IMSG_HEADER_SIZE, ImsgHdr};
 
-    /// The ranges of the line `py`, from `px` for `nx` cells, outside of an overlay at 10,5 of
-    /// 20x3 cells, as (start, length) pairs.
-    fn overlay_range(px: u32, py: u32, nx: u32) -> Vec<(u32, u32)> {
-        let mut r = visible_ranges::default();
-        server_client_overlay_range(10, 5, 20, 3, px, py, nx, &mut r);
-        r.ranges.iter().map(|rr| (rr.px, rr.nx)).collect()
-    }
-
     /// The position (x, y) of a mouse event after `mouse_to_window` with the status lines at
     /// `statusat` (`statuslines` of them) and the window scrolled by (ox, oy).
     fn to_window(x: u32, y: u32, statusat: i32, statuslines: u32, ox: u32, oy: u32) -> (u32, u32) {
@@ -4329,54 +4166,6 @@ mod tests {
         (m.x, m.y, m.sidebar) = (25, 6, 26);
         mouse_to_window(&mut m, 2, 3);
         assert_eq!((m.x, m.y), (u32::MAX, u32::MAX));
-    }
-
-    #[test]
-    fn overlay_range_other_line_is_all_visible() {
-        assert_eq!(overlay_range(0, 4, 80), [(0, 80)]);
-        assert_eq!(overlay_range(0, 8, 80), [(0, 80)]);
-    }
-
-    #[test]
-    fn overlay_range_splits_in_two_around_the_overlay() {
-        assert_eq!(overlay_range(0, 5, 80), [(0, 10), (30, 50)]);
-        assert_eq!(overlay_range(0, 7, 80), [(0, 10), (30, 50)]);
-        // Next to the overlay on each side.
-        assert_eq!(overlay_range(5, 6, 30), [(5, 5), (30, 5)]);
-    }
-
-    #[test]
-    fn overlay_range_keeps_empty_ranges() {
-        // Entirely left of the overlay: nothing on the right.
-        assert_eq!(overlay_range(2, 5, 6), [(2, 6), (0, 0)]);
-        // Entirely right of the overlay: nothing on the left.
-        assert_eq!(overlay_range(40, 5, 6), [(0, 0), (40, 6)]);
-        // Entirely under the overlay.
-        assert_eq!(overlay_range(12, 5, 6), [(0, 0), (0, 0)]);
-        // Ends where the overlay starts, starts where it ends.
-        assert_eq!(overlay_range(4, 5, 6), [(4, 6), (0, 0)]);
-        assert_eq!(overlay_range(30, 5, 4), [(0, 0), (30, 4)]);
-    }
-
-    #[test]
-    fn overlay_range_does_not_overflow() {
-        assert_eq!(
-            overlay_range(0, 5, u32::MAX),
-            [(0, 10), (30, u32::MAX - 30)]
-        );
-        let mut r = visible_ranges::default();
-        server_client_overlay_range(u32::MAX, 0, u32::MAX, 0, 1, 1, 1, &mut r);
-        assert_eq!(r.ranges.len(), 1);
-    }
-
-    #[test]
-    fn ranges_is_empty_when_no_range_has_cells() {
-        let mut r = visible_ranges::default();
-        assert!(server_client_ranges_is_empty(&r));
-        server_client_overlay_range(10, 5, 20, 3, 12, 5, 6, &mut r);
-        assert!(server_client_ranges_is_empty(&r));
-        server_client_overlay_range(10, 5, 20, 3, 8, 5, 6, &mut r);
-        assert!(!server_client_ranges_is_empty(&r));
     }
 
     /// A message with `data`.

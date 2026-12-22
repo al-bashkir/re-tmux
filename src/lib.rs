@@ -109,7 +109,6 @@ cfg_pub_mods! {
     mod persist;
     mod persist_saves;
     mod persist_state;
-    mod popup;
     mod proc;
     mod prompt_;
     mod prompt_history;
@@ -234,7 +233,6 @@ use crate::{
     osdep::*,
     paste::*,
     persist::*,
-    popup::*,
     proc::*,
     prompt_::*,
     prompt_history::*,
@@ -1215,8 +1213,6 @@ enum WriteTarget {
     None,
     /// The terminals that show the pane of the context.
     Pane,
-    /// The terminals that show a popup (the screen is the screen of the popup).
-    Popup(PopupId),
     /// The backing screen of a view mode: the writes do not reach a terminal.
     Copy,
 }
@@ -2027,7 +2023,6 @@ const MOUSE_MASK_SHIFT: u32 = 4;
 const MOUSE_MASK_META: u32 = 8;
 const MOUSE_MASK_CTRL: u32 = 16;
 const MOUSE_MASK_DRAG: u32 = 32;
-const MOUSE_MASK_MODIFIERS: u32 = MOUSE_MASK_SHIFT | MOUSE_MASK_META | MOUSE_MASK_CTRL;
 
 // Mouse wheel type.
 const MOUSE_WHEEL_UP: u32 = 64;
@@ -2196,12 +2191,6 @@ struct tty {
     /// and when the features of the terminal turn it on, and nothing else sets the flag after the
     /// client is identified.
     utf8: bool,
-    /// The overlay that the client shows: what it does and the ID of its popup. Zero bytes are
-    /// none.
-    overlay: Option<(&'static overlay_ops, PopupId)>,
-    /// True while the overlay hides cells: the tty asks it which cells it may draw. The popup
-    /// turns it off while it draws its own cells, and while it parses the output of its job.
-    overlay_clip: bool,
     /// The theme that the terminal of the client reported.
     theme: client_theme,
     /// The terminal colour for each theme colour, 8 (default) if none.
@@ -2254,10 +2243,6 @@ struct tty {
     written: usize,
 
     tio: termios,
-    /// The ranges of `tty_check_overlay_range` when there is no overlay, made when first used.
-    /// Boxed so that a zeroed tty is valid.
-    r: Option<Box<visible_ranges>>,
-
     cell: grid_cell,
     last_cell: grid_cell,
 
@@ -2298,8 +2283,6 @@ enum TtyTarget {
     /// A pane, for the image commands: they have no redraw.
     #[cfg(feature = "sixel")]
     PaneImage(PaneId),
-    /// A popup.
-    Popup(PopupId),
 }
 
 bitflags::bitflags! {
@@ -2315,7 +2298,6 @@ bitflags::bitflags! {
         /// The window is bigger than the client.
         const TTY_CTX_WINDOW_BIGGER = 0x4;
         const TTY_CTX_SYNC = 0x8;
-        const TTY_CTX_OVERLAY_SYNC = 0x10;
         /// Reset the cached cursor position after the cell.
         const TTY_CTX_CELL_INVALIDATE = 0x20;
         /// A floating pane overlaps the pane.
@@ -2753,7 +2735,6 @@ bitflags::bitflags! {
         const SIZECHANGED        = 0x0000400000u64;
         const STATUSOFF          = 0x0000800000u64;
         const REDRAWSTATUSALWAYS = 0x0001000000u64;
-        const REDRAWOVERLAY      = 0x0002000000u64;
         const CONTROL_NOOUTPUT   = 0x0004000000u64;
         const DEFAULTSOCKET      = 0x0008000000u64;
         const STARTSERVER        = 0x0010000000u64;
@@ -2776,7 +2757,6 @@ const CLIENT_ALLREDRAWFLAGS: client_flag = client_flag::REDRAWWINDOW
     .union(client_flag::REDRAWSTATUS)
     .union(client_flag::REDRAWSTATUSALWAYS)
     .union(client_flag::REDRAWBORDERS)
-    .union(client_flag::REDRAWOVERLAY)
     .union(client_flag::REDRAWMENU);
 const CLIENT_UNATTACHEDFLAGS: client_flag = client_flag::DEAD
     .union(client_flag::SUSPENDED)

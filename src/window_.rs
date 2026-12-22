@@ -1077,8 +1077,8 @@ pub fn window_update_focus_id(w: WindowId) {
 }
 
 /// Is the pane `wp` the active pane of its window `w`, and does a client that has focus show that
-/// window with no overlay and no menu over it? The client has an attached session, and the window
-/// is the current window of the session.
+/// window with no menu over it? The client has an attached session, and the window is the current
+/// window of the session.
 fn window_pane_has_focus_id(wp: PaneId, w: WindowId) -> bool {
     let active = with_state(|st| {
         st.windows
@@ -1089,15 +1089,10 @@ fn window_pane_has_focus_id(wp: PaneId, w: WindowId) -> bool {
     }
     all_client_ids().any(|c| {
         let shown = with_state(|st| {
-            st.clients.with(c, |c| {
-                (
-                    c.session,
-                    c.flags.intersects(client_flag::FOCUSED),
-                    c.tty.overlay.is_none(),
-                )
-            })
+            st.clients
+                .with(c, |c| (c.session, c.flags.intersects(client_flag::FOCUSED)))
         });
-        let Some((Some(s), true, true)) = shown else {
+        let Some((Some(s), true)) = shown else {
             return false;
         };
         with_state(|st| st.sessions.with_any(s, |s| s.attached != 0)) == Some(true)

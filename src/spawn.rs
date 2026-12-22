@@ -1095,8 +1095,7 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
         return None;
     };
 
-    // The command is the editor and the file, the same text as for the popup editor. The
-    // file name has only letters and digits.
+    // The command is the editor and the file. The file name has only letters and digits.
     let cmd = format!("{} {}", String::from_utf8_lossy(&editor), es.path);
     // A C string ends at its first NUL.
     let cmd = CString::new(until_nul(cmd.as_bytes())).unwrap_or_default();

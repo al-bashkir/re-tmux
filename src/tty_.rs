@@ -16,8 +16,8 @@
 //! life of the tty (open, start, stop, close, the events of the descriptor).
 //!
 //! The file has no unsafe code. The tty is a field of its client, and has no pointer to it: the
-//! overlay, the theme, the count of lost bytes, the name and the UTF-8 flag of the client are
-//! fields of the tty itself, and the tty owns its terminal (`tty.term()` gives a reference to it).
+//! theme, the count of lost bytes, the name and the UTF-8 flag of the client are fields of the tty
+//! itself, and the tty owns its terminal (`tty.term()` gives a reference to it).
 //! The functions of the output, the commands (`tty_cmd_*`, which read a `tty_ctx` and a `tty_src`)
 //! and the functions that write codes (`tty_send_requests`, `tty_repeat_requests`) take
 //! `&mut tty`. The functions that need the descriptor of the client (`tty_init`, `tty_open`,
@@ -94,14 +94,12 @@ pub fn tty_init(c: &mut client) -> Result<(), ()> {
         return Err(());
     }
 
-    // The fields that the client had before the tty took them (the overlay, the theme and the
-    // count of lost bytes) are not a part of the set-up: they stay as they are. The tty is new
-    // here (a client is identified once), so the old value has nothing to drop.
+    // The fields that the client had before the tty took them (the theme and the count of lost
+    // bytes) are not a part of the set-up: they stay as they are. The tty is new here (a client
+    // is identified once), so the old value has nothing to drop.
     let old = &c.tty;
     c.tty = tty {
         name: c.name.clone(),
-        overlay: old.overlay,
-        overlay_clip: old.overlay_clip,
         theme: old.theme,
         theme_colours: old.theme_colours,
         total_discarded: old.total_discarded,
@@ -175,15 +173,13 @@ pub fn tty_set_size(tty: &mut tty, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
 
 impl tty {
     /// A tty that is not set up and not open: every number is 0, every flag is off, and nothing is
-    /// set (no name, overlay, terminal, event, buffer or timer). The theme is unknown and has no
+    /// set (no name, terminal, event, buffer or timer). The theme is unknown and has no
     /// colours. `client::new` sets the size and the colours of a client that has just connected, and
     /// `tty_init` the rest.
     pub fn new() -> Self {
         tty {
             name: None,
             utf8: false,
-            overlay: None,
-            overlay_clip: false,
             theme: client_theme::THEME_UNKNOWN,
             theme_colours: [0; COLOUR_THEME_COUNT],
             total_discarded: 0,
@@ -218,7 +214,6 @@ impl tty {
             discarded: 0,
             written: 0,
             tio: sys::termios_zeroed(),
-            r: None,
             cell: grid_cell::ZERO,
             last_cell: grid_cell::ZERO,
             flags: tty_flags::empty(),
@@ -245,11 +240,6 @@ impl tty {
         self.out.as_ref().map_or(0, EvBuffer::len)
     }
 
-    /// The visible ranges that the last `tty_check_overlay_range` made.
-    pub fn ranges(&self) -> &[visible_range] {
-        self.r.as_ref().map_or(&[], |r| &r.ranges)
-    }
-
     /// The terminal of an open tty. A tty that is not open has none: C reads a null pointer
     /// there, and so the program stops here.
     pub fn term(&self) -> &tty_term {
@@ -269,16 +259,6 @@ impl tty {
     /// The number capability of the terminal.
     pub fn number(&self, code: tty_code_code) -> i32 {
         self.term().number(code)
-    }
-
-    /// Does the client of the tty clip its drawing to the overlay?
-    pub fn client_overlay_clip(&self) -> bool {
-        self.overlay_clip
-    }
-
-    /// The overlay of the client, if it clips.
-    pub fn client_overlay(&self) -> Option<(&'static overlay_ops, PopupId)> {
-        self.overlay.filter(|_| self.overlay_clip)
     }
 
     /// Does the client show UTF-8?
@@ -840,7 +820,7 @@ pub fn tty_close(c: &mut client) {
     }
 }
 
-/// Close the tty of a client, and drop its timers and its ranges.
+/// Close the tty of a client, and drop its timers.
 pub fn tty_free(c: &mut client) {
     tty_close(c);
 
@@ -850,7 +830,6 @@ pub fn tty_free(c: &mut client) {
     tty.start_timer = Timer::new();
     tty.clipboard_timer = Timer::new();
     tty.timer = Timer::new();
-    tty.r = None;
 }
 
 /// Apply the features of a client to its terminal, and redraw the client. The client is in the table
@@ -1524,7 +1503,7 @@ pub fn tty_redraw_region(c: &mut client, ctx: &tty_ctx, s: &screen) {
             "tty_redraw_region: {} large region redraw",
             c.tty.client_name()
         );
-        ctx.target.redraw_for(c);
+        ctx.target.redraw();
         return;
     }
 
@@ -1619,7 +1598,7 @@ pub fn tty_clear_line(tty: &mut tty, defaults: &grid_cell, py: u32, px: u32, nx:
     }
 
     // If genuine BCE is available, can try escape sequences.
-    if !tty.client_overlay_clip() && !tty_fake_bce(tty, defaults, bg) {
+    if !tty_fake_bce(tty, defaults, bg) {
         // Off the end of the line, use EL if available.
         if px + nx >= tty.sx && tty.has(tty_code_code::TTYC_EL) {
             tty_cursor(tty, px, py);
@@ -1642,16 +1621,9 @@ pub fn tty_clear_line(tty: &mut tty, defaults: &grid_cell, py: u32, px: u32, nx:
         }
     }
 
-    // Couldn't use an escape sequence, use spaces. Clear only the visible
-    // bit if there is an overlay.
-    let n = tty_check_overlay_range(tty, px, py, nx);
-    for i in 0..n {
-        let rr = tty.ranges()[i];
-        if rr.nx != 0 {
-            tty_cursor(tty, rr.px, py);
-            tty_repeat_space(tty, rr.nx);
-        }
-    }
+    // Couldn't use an escape sequence, use spaces.
+    tty_cursor(tty, px, py);
+    tty_repeat_space(tty, nx);
 }
 
 /// Clear a line, adjusting to visible part of pane.
@@ -1769,8 +1741,8 @@ pub fn tty_clear_area(tty: &mut tty, ctx: &tty_ctx, py: u32, ny: u32, px: u32, n
         return;
     }
 
-    // If genuine BCE is available, can try escape sequences.
-    if !tty.client_overlay_clip() && !tty_fake_bce(tty, defaults, bg) {
+    // If BCE is available, can try to clear as a region.
+    if !tty_fake_bce(tty, defaults, bg) {
         // Use ED if clearing off the bottom of the terminal.
         if px == 0 && px + nx >= tty.sx && py + ny >= tty.sy && tty.has(tty_code_code::TTYC_ED) {
             tty_cursor(tty, 0, py);
@@ -1864,7 +1836,7 @@ pub fn tty_draw_pane(tty: &mut tty, ctx: &tty_ctx, s: &screen, py: u32) {
     // log_debug("%s: %s %u", __func__, (*tty.client).name, py);
 
     if !ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
-        tty_draw_line_visible(
+        tty_draw_line(
             tty,
             s,
             0,
@@ -1877,7 +1849,7 @@ pub fn tty_draw_pane(tty: &mut tty, ctx: &tty_ctx, s: &screen, py: u32) {
         return;
     }
     if tty_clamp_line(tty, ctx, 0, py, nx, &mut i, &mut x, &mut rx, &mut ry) {
-        tty_draw_line_visible(tty, s, i, py, rx, x, ry, Some(&ctx.style_ctx));
+        tty_draw_line(tty, s, i, py, rx, x, ry, Some(&ctx.style_ctx));
     }
 }
 
@@ -1918,35 +1890,6 @@ pub fn tty_check_codeset<'a>(
     }
     new.data.data[..new.data.size as usize].fill(b'_');
     new
-}
-
-/// Check if a single character is covered by the overlay.
-pub fn tty_check_overlay(tty: &mut tty, px: u32, py: u32) -> bool {
-    // No overlay clips the client: the range is the character itself, and nothing reads the
-    // ranges of the tty after this call without making them again. This runs for each cell.
-    if tty.client_overlay().is_none() {
-        return true;
-    }
-    // With a single character, if there is anything visible (that is, the range is not
-    // empty), it must be that character.
-    tty_check_overlay_range(tty, px, py, 1);
-    tty.r
-        .as_deref()
-        .is_some_and(|r| !server_client_ranges_is_empty(r))
-}
-
-/// Make the parts of the input range which are visible (the ranges of the tty, `tty.ranges()`),
-/// and give their number.
-pub fn tty_check_overlay_range(tty: &mut tty, px: u32, py: u32, nx: u32) -> usize {
-    let overlay = tty.client_overlay();
-    let r = &mut **tty.r.get_or_insert_default();
-    if let Some((ops, id)) = overlay {
-        (ops.check)(id, px, py, nx, r);
-    } else {
-        r.ranges.clear();
-        r.ranges.push(visible_range { px, nx });
-    }
-    r.ranges.len()
 }
 
 /// Update context for client (the image commands of a pane). The pane is read in the table of
@@ -2113,10 +2056,8 @@ pub fn tty_client_ready(ctx: &tty_ctx, c: &client) -> bool {
 
 impl TtyTarget {
     /// Mark the object for a full redraw (what a command does when it cannot draw only a part).
-    /// An object that is gone is not marked. The pane is marked in the table of panes, and the
-    /// client of a popup is found in the table of clients: so no pane (and, for a popup, no client)
-    /// may be in a scope of its table when this runs. A command of a tty has its client borrowed,
-    /// and it calls `redraw_for`.
+    /// An object that is gone is not marked. The pane is marked in the table of panes, so no pane
+    /// may be in a scope of its table when this runs.
     pub fn redraw(self) {
         match self {
             TtyTarget::None => {}
@@ -2128,16 +2069,6 @@ impl TtyTarget {
             }
             #[cfg(feature = "sixel")]
             TtyTarget::PaneImage(_) => {}
-            TtyTarget::Popup(id) => popup_redraw(id),
-        }
-    }
-
-    /// Mark the object for a full redraw, for a command that draws to the client `c` (the command
-    /// of a tty has its client borrowed, so the popup of `c` is marked through it).
-    pub fn redraw_for(self, c: &mut client) {
-        match self {
-            TtyTarget::Popup(id) => popup_redraw_in(id, c),
-            target => target.redraw(),
         }
     }
 
@@ -2150,7 +2081,6 @@ impl TtyTarget {
             TtyTarget::Pane(id) => screen_write_set_client(id, ctx, c),
             #[cfg(feature = "sixel")]
             TtyTarget::PaneImage(id) => tty_image_set_client(id, ctx, c),
-            TtyTarget::Popup(id) => popup_set_client(id, ctx, c),
         }
     }
 }
@@ -2165,11 +2095,7 @@ impl TtyTarget {
 /// - `screen_write_set_client` and `tty_image_set_client`: the client that they get, the tables of
 ///   sessions, winlinks, windows and panes (so no pane may be in a scope of its table when a write
 ///   runs);
-/// - `popup_set_client`: the table of popups, and the client that it gets (it compares the ID);
-/// - `TtyTarget::redraw_for`: the pane in the table of panes, or the client that it gets (a popup
-///   is not looked up through the table of clients);
-/// - the overlay check of `tty_check_overlay_range`: the table of popups, and the overlay that the
-///   tty holds;
+/// - `TtyTarget::redraw`: the pane in the table of panes;
 /// - the commands (`tty_cmd_*`): the client that they get, the options, and the stores of
 ///   hyperlinks and images.
 pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
@@ -2210,7 +2136,6 @@ pub fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>)
         || !tty_full_width(tty, ctx)
         || tty_fake_bce(tty, &ctx.style_ctx.defaults, ctx.bg)
         || (!tty.has(tty_code_code::TTYC_ICH) && !tty.has(tty_code_code::TTYC_ICH1))
-        || tty.overlay_clip
     {
         tty_draw_pane(tty, ctx, src.screen(), ctx.ocy);
         return;
@@ -2235,7 +2160,6 @@ pub fn tty_cmd_deletecharacter(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>)
         || !tty_full_width(tty, ctx)
         || tty_fake_bce(tty, &ctx.style_ctx.defaults, ctx.bg)
         || (!tty.has(tty_code_code::TTYC_DCH) && !tty.has(tty_code_code::TTYC_DCH1))
-        || tty.overlay_clip
     {
         tty_draw_pane(tty, ctx, src.screen(), ctx.ocy);
         return;
@@ -2270,7 +2194,6 @@ pub fn tty_cmd_insertline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || !tty.has(tty_code_code::TTYC_IL1)
         || ctx.sx == 1
         || ctx.sy == 1
-        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2302,7 +2225,6 @@ pub fn tty_cmd_deleteline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || !tty.has(tty_code_code::TTYC_DL1)
         || ctx.sx == 1
         || ctx.sy == 1
-        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2338,7 +2260,6 @@ pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || (!tty.has(tty_code_code::TTYC_RI) && !tty.has(tty_code_code::TTYC_RIN))
         || ctx.sx == 1
         || ctx.sy == 1
-        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2366,7 +2287,6 @@ pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || !tty.has(tty_code_code::TTYC_CSR)
         || ctx.sx == 1
         || ctx.sy == 1
-        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2406,7 +2326,6 @@ pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || (!tty.has(tty_code_code::TTYC_RI) && !tty.has(tty_code_code::TTYC_RIN))
         || ctx.sx == 1
         || ctx.sy == 1
-        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2487,8 +2406,8 @@ pub fn tty_cmd_clearscreen(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
 pub fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
-    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) || tty.overlay_clip {
-        ctx.target.redraw_for(c);
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
+        ctx.target.redraw();
         return;
     }
 
@@ -2508,37 +2427,9 @@ pub fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) 
 pub fn tty_cmd_cell(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
     let gcp = src.cell();
-    let s = src.screen();
-    let mut vis: u32 = 0;
 
-    // u_int sums as in C: they wrap for a cell outside the view, which returns below.
-    let px = ctx.xoff.wrapping_add(ctx.ocx).wrapping_sub(ctx.wox);
-    let py = ctx.yoff.wrapping_add(ctx.ocy).wrapping_sub(ctx.woy);
-    if !tty_is_visible(tty, ctx, ctx.ocx, ctx.ocy, 1, 1)
-        || (gcp.data.width == 1 && !tty_check_overlay(tty, px, py))
-    {
+    if !tty_is_visible(tty, ctx, ctx.ocx, ctx.ocy, 1, 1) {
         return;
-    }
-
-    // Handle partially obstructed wide characters.
-    if gcp.data.width > 1 {
-        tty_check_overlay_range(tty, px, py, gcp.data.width as u32);
-        for rr in tty.ranges() {
-            vis += rr.nx;
-        }
-        if vis < gcp.data.width as u32 {
-            tty_draw_line_visible(
-                tty,
-                s,
-                s.cx,
-                s.cy,
-                gcp.data.width as u32,
-                px,
-                py,
-                Some(&ctx.style_ctx),
-            );
-            return;
-        }
     }
 
     if ctx.xoff + ctx.ocx - ctx.wox > tty.sx - 1
@@ -2584,7 +2475,7 @@ pub fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         {
             tty_draw_pane(tty, ctx, src.screen(), ctx.ocy);
         } else {
-            ctx.target.redraw_for(c);
+            ctx.target.redraw();
         }
         return;
     }
@@ -2592,26 +2483,11 @@ pub fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     tty_margin_off(tty);
     tty_cursor_pane_unless_wrap(tty, ctx, ctx.ocx, ctx.ocy);
     tty_attributes(tty, src.cell(), Some(&ctx.style_ctx));
-
-    // Get tty position from pane position for overlay check.
-    let px = ctx.xoff + ctx.ocx - ctx.wox;
-    let py = ctx.yoff + ctx.ocy - ctx.woy;
-
-    let ranges = tty_check_overlay_range(tty, px, py, n);
-    for i in 0..ranges {
-        let rr = tty.ranges()[i];
-        if rr.nx != 0 {
-            // Convert back to pane position for printing.
-            let cx = rr.px - ctx.xoff + ctx.wox;
-            tty_cursor_pane_unless_wrap(tty, ctx, cx, ctx.ocy);
-            let from = rr.px as usize - px as usize;
-            tty_putn(tty, &cells[from..from + rr.nx as usize], rr.nx);
-        }
-    }
+    tty_putn(tty, cells, n);
 }
 
 /// Redraw a line of `ctx.data.n()` cells of the pane from `ocx,ocy` as a line, the cells that are
-/// on the client and not under an overlay.
+/// on the client.
 pub fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
     let (mut i, mut x, mut rx, mut ry) = (0, 0, 0, 0);
@@ -2627,7 +2503,7 @@ pub fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         &mut rx,
         &mut ry,
     ) {
-        tty_draw_line_visible(
+        tty_draw_line(
             tty,
             src.screen(),
             ctx.ocx + i,
@@ -2743,18 +2619,8 @@ pub fn tty_cmd_sixelimage(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
 }
 
 pub fn tty_cmd_syncstart(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
-    let tty = &mut c.tty;
-    let flags = ctx.flags;
-
-    if flags.contains(tty_ctx_flags::TTY_CTX_OVERLAY_SYNC | tty_ctx_flags::TTY_CTX_SYNC) {
-        // This is an overlay and a command that moves the cursor so start synchronized
-        // updates.
-        tty_sync_start(tty);
-    } else if !flags.intersects(tty_ctx_flags::TTY_CTX_OVERLAY_SYNC) {
-        // This is a pane. If there is an overlay, always start; otherwise, only if requested.
-        if flags.intersects(tty_ctx_flags::TTY_CTX_SYNC) || tty.overlay.is_some() {
-            tty_sync_start(tty);
-        }
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_SYNC) {
+        tty_sync_start(&mut c.tty);
     }
 }
 
@@ -2769,11 +2635,6 @@ pub fn tty_cell(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_style_ctx>
 
     // If this is a padding character, do nothing.
     if gc.flags.intersects(grid_flag::PADDING) {
-        return;
-    }
-
-    // Check if character is covered by overlay or floating pane.
-    if !tty_check_overlay(tty, tty.cx, tty.cy) {
         return;
     }
 
@@ -3928,15 +3789,6 @@ mod tests {
         assert_eq!(tty_term_unvis(b"x\\^Zy").as_deref(), Some(&b"x\x1ay"[..]));
     }
 
-    #[test]
-    fn a_client_with_no_overlay_sees_every_cell() {
-        let mut t = tty::new();
-        assert!(tty_check_overlay(&mut t, 3, 4));
-        assert_eq!(tty_check_overlay_range(&mut t, 3, 4, 5), 1);
-        assert_eq!(t.ranges().len(), 1);
-        assert_eq!((t.ranges()[0].px, t.ranges()[0].nx), (3, 5));
-    }
-
     /// Colour of `tty_check_fg` for a 256-colour `fg` on `bg`, on a terminal with `colours` colours.
     fn check_fg(colours: i32, fg: i32, bg: i32) -> i32 {
         let mut term = tty_term::blank();
@@ -4027,10 +3879,10 @@ mod tests {
     #[test]
     fn a_new_tty_is_blank() {
         let t = tty::new();
-        assert!(t.name.is_none() && t.overlay.is_none() && t.r.is_none() && t.term.is_none());
+        assert!(t.name.is_none() && t.term.is_none());
         assert!(t.event_in.is_none() && t.in_.is_none() && t.event_out.is_none());
         assert!(t.out.is_none() && t.key_tree.is_none());
-        assert!(!t.utf8 && !t.overlay_clip);
+        assert!(!t.utf8);
         assert!(t.theme == client_theme::THEME_UNKNOWN);
         assert_eq!(t.theme_colours, [0; COLOUR_THEME_COUNT]);
         assert_eq!((t.total_discarded, t.discarded, t.written), (0, 0, 0));
@@ -4064,9 +3916,8 @@ mod tests {
     }
 
     /// The set-up of the tty of a client whose descriptor is a terminal (the slave side of a new
-    /// pseudo terminal, as a client has; it needs no process): the tty is reset, but the overlay,
-    /// the theme, the theme colours and the count of lost bytes stay, and the tty takes a copy of
-    /// the name.
+    /// pseudo terminal, as a client has; it needs no process): the tty is reset, but the theme,
+    /// the theme colours and the count of lost bytes stay, and the tty takes a copy of the name.
     #[test]
     fn the_set_up_of_a_tty_keeps_the_fields_that_the_client_had_before() {
         // macOS does not take the master side of a pseudo terminal as a terminal.
@@ -4078,7 +3929,6 @@ mod tests {
         assert_eq!((c.tty.sx, c.tty.sy), (80, 24));
         assert!(c.tty.theme == client_theme::THEME_UNKNOWN);
         assert_eq!(c.tty.theme_colours, [8; COLOUR_THEME_COUNT]);
-        c.tty.overlay_clip = true;
         c.tty.theme = client_theme::THEME_DARK;
         c.tty.theme_colours[3] = 5;
         c.tty.total_discarded = 7;
@@ -4087,8 +3937,6 @@ mod tests {
 
         assert!(tty_init(&mut c).is_ok());
 
-        assert!(c.tty.overlay_clip);
-        assert!(c.tty.overlay.is_none());
         assert!(c.tty.theme == client_theme::THEME_DARK);
         assert_eq!(c.tty.theme_colours[3], 5);
         assert_eq!(c.tty.total_discarded, 7);
@@ -4178,7 +4026,7 @@ mod tests {
     /// has it) and a terminal. `drop_all` takes it out.
     fn ready_client(id: u64) -> ClientId {
         let mut c = client::new(id);
-        // The reference of the server: a popup that drops its reference does not free the client.
+        // The reference of the server.
         c.references = 1;
         c.session = Some(SessionId(900));
         c.tty.term = Some(Box::new(tty_term::blank()));
@@ -4192,48 +4040,8 @@ mod tests {
         options_ensure_global_defaults();
     }
 
-    /// A popup of the client `cid`, at 3,2 and with no border.
-    fn popup_of(cid: ClientId) -> PopupId {
-        server_options();
-        let id = take_next_popup_id();
-        let pd = Box::new(crate::popup::popup_data {
-            c: Held::new(cid, "test"),
-            item: None,
-            flags: popup_flag::empty(),
-            title: None,
-            style: None,
-            border_style: None,
-            border_cell: GRID_DEFAULT_CELL,
-            border_lines: box_lines::BOX_LINES_NONE,
-            s: screen_new(10, 5, 0),
-            defaults: GRID_DEFAULT_CELL,
-            palette: colour_palette_init(),
-            job: None,
-            ictx: None,
-            status: 0,
-            cb: None,
-            px: 3,
-            py: 2,
-            sx: 10,
-            sy: 5,
-            ppx: 3,
-            ppy: 2,
-            psx: 10,
-            psy: 5,
-            dragging: dragging_state::Off,
-            dx: 0,
-            dy: 0,
-        });
-        with_state(|st| st.popups.insert(id, pd, 0));
-        id
-    }
-
-    /// Take the popups and the clients of the test out of the tables (a popup drops its reference
-    /// to its client).
-    fn drop_all(popups: &[PopupId], clients: &[ClientId]) {
-        for &id in popups {
-            drop(with_state(|st| st.popups.remove(id)));
-        }
+    /// Take the clients of the test out of the table.
+    fn drop_all(clients: &[ClientId]) {
         for &id in clients {
             drop(with_state(|st| st.clients.remove(id)));
         }
@@ -4272,90 +4080,13 @@ mod tests {
     }
 
     #[test]
-    fn a_write_to_a_popup_reaches_the_client_of_the_popup_only() {
-        let (a, b) = (ready_client(1), ready_client(2));
-        let popup = popup_of(b);
-        let mut ctx = ctx_for(TtyTarget::Popup(popup));
-        WROTE.with_borrow_mut(Vec::clear);
-        tty_write(note_cmd, &mut ctx, &NO_SRC);
-        assert_eq!(wrote(), [2]);
-        // The context is fitted to the popup (its place, no border).
-        assert_eq!((ctx.xoff, ctx.yoff), (3, 2));
-        drop_all(&[popup], &[a, b]);
-    }
-
-    #[test]
-    fn a_write_to_a_popup_that_is_gone_reaches_no_client() {
-        let (a, b) = (ready_client(1), ready_client(2));
-        let mut ctx = ctx_for(TtyTarget::Popup(PopupId(77)));
-        WROTE.with_borrow_mut(Vec::clear);
-        tty_write(note_cmd, &mut ctx, &NO_SRC);
-        assert!(wrote().is_empty());
-        drop_all(&[], &[a, b]);
-    }
-
-    #[test]
     fn a_write_to_a_pane_that_is_gone_reaches_no_client() {
         let (a, b) = (ready_client(1), ready_client(2));
         let mut ctx = ctx_for(TtyTarget::Pane(PaneId(77)));
         WROTE.with_borrow_mut(Vec::clear);
         tty_write(note_cmd, &mut ctx, &NO_SRC);
         assert!(wrote().is_empty());
-        drop_all(&[], &[a, b]);
-    }
-
-    #[test]
-    fn a_write_skips_a_client_that_has_no_terminal() {
-        let (a, b) = (ready_client(1), ready_client(2));
-        let popup = popup_of(b);
-        with_state(|st| st.clients.with_mut(b, |c| c.tty.term = None));
-        let mut ctx = ctx_for(TtyTarget::Popup(popup));
-        WROTE.with_borrow_mut(Vec::clear);
-        tty_write(note_cmd, &mut ctx, &NO_SRC);
-        assert!(wrote().is_empty());
-        drop_all(&[popup], &[a, b]);
-    }
-
-    #[test]
-    fn a_popup_marks_the_client_that_a_command_gives() {
-        let (a, b) = (ready_client(1), ready_client(2));
-        let popup = popup_of(b);
-        // In the walk each client is borrowed: `redraw_for` marks the one it gets, and only if it
-        // is the client of the popup.
-        for_each_client_mut(|c| {
-            TtyTarget::Popup(popup).redraw_for(c);
-            ControlFlow::Continue(())
-        });
-        let marked = |id| with_client(id, |c| c.flags.intersects(client_flag::REDRAWOVERLAY));
-        assert_eq!(marked(a), Some(false));
-        assert_eq!(marked(b), Some(true));
-        drop_all(&[popup], &[a, b]);
-    }
-
-    #[test]
-    fn a_popup_redraw_by_id_in_the_walk_panics_on_the_borrowed_client() {
-        let a = ready_client(1);
-        let popup = popup_of(a);
-        // The ID form looks the client of the popup up in the table: in the walk it is the one
-        // that the walk has borrowed, so a command must use `redraw_for`.
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            for_each_client_mut(|_| {
-                TtyTarget::Popup(popup).redraw();
-                ControlFlow::Continue(())
-            });
-        }));
-        assert!(r.is_err());
-        // The panic left the walk: the borrows are free again.
-        assert_eq!(
-            with_client(a, |c| c.flags.intersects(client_flag::REDRAWOVERLAY)),
-            Some(false)
-        );
-        TtyTarget::Popup(popup).redraw();
-        assert_eq!(
-            with_client(a, |c| c.flags.intersects(client_flag::REDRAWOVERLAY)),
-            Some(true)
-        );
-        drop_all(&[popup], &[a]);
+        drop_all(&[a, b]);
     }
 
     /// A pane in the table of this thread: it is in a window that has no other pane, and it has no
@@ -4466,7 +4197,7 @@ mod tests {
             )),
             Some((0, false))
         );
-        drop_all(&[], &[a]);
+        drop_all(&[a]);
     }
 
     #[test]
@@ -4491,7 +4222,7 @@ mod tests {
         tty_draw_images(a, pane);
         assert!(pane_image(pane, 0).is_none());
         assert!(pane_image(PaneId(77), 0).is_none());
-        drop_all(&[], &[a]);
+        drop_all(&[a]);
         drop(with_state(|st| st.panes.remove(pane)));
     }
 
@@ -4512,7 +4243,7 @@ mod tests {
         WROTE.with_borrow_mut(Vec::clear);
         tty_write_one_for_test(&mut ctx, a);
         assert!(wrote().is_empty());
-        drop_all(&[], &[a]);
+        drop_all(&[a]);
         drop(with_state(|st| st.panes.remove(pane)));
     }
 
@@ -4541,8 +4272,8 @@ mod tests {
         };
         assert!(!marked());
         // In the walk the client is borrowed and the pane is in another table.
-        for_each_client_mut(|c| {
-            TtyTarget::Pane(pane).redraw_for(c);
+        for_each_client_mut(|_| {
+            TtyTarget::Pane(pane).redraw();
             ControlFlow::Continue(())
         });
         assert!(marked());
@@ -4555,7 +4286,7 @@ mod tests {
         assert!(marked());
         // A pane that is gone is not marked, and there is no panic.
         TtyTarget::Pane(PaneId(99)).redraw();
-        drop_all(&[], &[a]);
+        drop_all(&[a]);
         drop(with_state(|st| st.panes.remove(pane)));
     }
 }

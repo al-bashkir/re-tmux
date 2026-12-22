@@ -51,7 +51,7 @@ static OPTIONS_TABLE_PANE_BORDER_INDICATORS_LIST: [&str; 4] = ["off", "colour", 
 static OPTIONS_TABLE_PANE_BORDER_LINES_LIST: [&str; 8] = [
     "single", "double", "heavy", "simple", "number", "spaces", "none", "rounded",
 ];
-static OPTIONS_TABLE_POPUP_BORDER_LINES_LIST: [&str; 7] = [
+static OPTIONS_TABLE_MENU_BORDER_LINES_LIST: [&str; 7] = [
     "single", "double", "heavy", "simple", "rounded", "padded", "none",
 ];
 static OPTIONS_TABLE_SET_CLIPBOARD_LIST: [&str; 3] = ["off", "external", "on"];
@@ -269,7 +269,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 272] = [
+pub static OPTIONS_TABLE: [options_table_entry; 269] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -494,7 +494,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         name: "menu-border-lines",
         type_: options_table_type::OPTIONS_TABLE_CHOICE,
         scope: OPTIONS_TABLE_WINDOW,
-        choices: &OPTIONS_TABLE_POPUP_BORDER_LINES_LIST,
+        choices: &OPTIONS_TABLE_MENU_BORDER_LINES_LIST,
         default_num: box_lines::BOX_LINES_SINGLE as i64,
         text: Some(
             "Type of characters used to draw menu border lines. Some of these are only supported on terminals with UTF-8 support.",
@@ -1767,37 +1767,6 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         choices: &OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST,
         default_num: PANE_SCROLLBARS_RIGHT as i64,
         text: Some("Pane scrollbar position."),
-        ..options_table_entry::const_default()
-    },
-    options_table_entry {
-        name: "popup-style",
-        type_: options_table_type::OPTIONS_TABLE_STRING,
-        scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("bg=themedarkgrey,fg=themewhite"),
-        flags: OPTIONS_TABLE_IS_STYLE,
-        separator: Some(","),
-        text: Some("Default style of popups."),
-        ..options_table_entry::const_default()
-    },
-    options_table_entry {
-        name: "popup-border-style",
-        type_: options_table_type::OPTIONS_TABLE_STRING,
-        scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("bg=themedarkgrey,fg=themelightgrey"),
-        flags: OPTIONS_TABLE_IS_STYLE,
-        separator: Some(","),
-        text: Some("Default style of popup borders."),
-        ..options_table_entry::const_default()
-    },
-    options_table_entry {
-        name: "popup-border-lines",
-        type_: options_table_type::OPTIONS_TABLE_CHOICE,
-        scope: OPTIONS_TABLE_WINDOW,
-        choices: &OPTIONS_TABLE_POPUP_BORDER_LINES_LIST,
-        default_num: box_lines::BOX_LINES_SINGLE as i64,
-        text: Some(
-            "Type of characters used to draw popup border lines. Some of these are only supported on terminals with UTF-8 support.",
-        ),
         ..options_table_entry::const_default()
     },
     options_table_entry {

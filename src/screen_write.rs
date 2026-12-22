@@ -535,11 +535,6 @@ impl screen_write_ctx<'_> {
         // The pane is read once for the whole set-up: this runs for each line of output and for
         // each cell that is not plain ASCII.
         let needs_sync = match self.target {
-            WriteTarget::Popup(id) => {
-                Self::popup_init(id, ttyctx);
-                Self::palette_defaults(ttyctx);
-                false
-            }
             WriteTarget::Copy => {
                 Self::palette_defaults(ttyctx);
                 false
@@ -548,20 +543,11 @@ impl screen_write_ctx<'_> {
         };
 
         if self.flags & SCREEN_WRITE_SYNC == 0 {
-            // For the active pane showing its base screen or for an
-            // overlay (no pane), only use synchronized updates if
-            // requested (commands that move the cursor); for other panes
-            // or a pane in a mode, always use it, since the cursor will
-            // have to move.
-            if needs_sync {
+            // For the active pane showing its base screen, only use synchronized updates if
+            // requested (commands that move the cursor); for other panes or a pane in a mode,
+            // always use it, since the cursor will have to move.
+            if needs_sync || is_sync != 0 {
                 ttyctx.flags |= tty_ctx_flags::TTY_CTX_SYNC;
-            } else {
-                if !self.has_pane() {
-                    ttyctx.flags |= tty_ctx_flags::TTY_CTX_OVERLAY_SYNC;
-                }
-                if is_sync != 0 {
-                    ttyctx.flags |= tty_ctx_flags::TTY_CTX_SYNC;
-                }
             }
             self.tty_send(tty_cmd_syncstart, ttyctx);
             self.flags |= SCREEN_WRITE_SYNC;
@@ -1152,11 +1138,6 @@ impl screen_write_ctx<'_> {
                 style_ctx.defaults.bg = palette.bg;
             }
         }
-    }
-
-    /// The defaults, the palette and the target of the popup `id` go in `ttyctx`.
-    fn popup_init(id: PopupId, ttyctx: &mut tty_ctx) {
-        popup_init_ttyctx(id, ttyctx);
     }
 
     /// Is there a floating window pane in front of this pane that overlaps it? The answer is kept
@@ -2677,8 +2658,7 @@ impl screen_write_ctx<'_> {
                 }
                 grid_view_set_cell(self.screen_mut().grid_mut(), scx, scy, &gc);
                 if visible.iter().any(|&(c, n)| scx >= c && scx - c < n) {
-                    ttyctx.flags &=
-                        tty_ctx_flags::TTY_CTX_OVERLAY_SYNC | tty_ctx_flags::TTY_CTX_SYNC;
+                    ttyctx.flags &= tty_ctx_flags::TTY_CTX_SYNC;
                     self.tty_send_cell(tty_cmd_cell, &mut ttyctx, &gc);
                 }
                 ttyctx.ocx += 1;
@@ -4086,7 +4066,7 @@ mod tests {
     #[test]
     fn tty_ctx_reset_is_a_new_tty_ctx() {
         let mut ttyctx = tty_ctx {
-            target: TtyTarget::Popup(PopupId(77)),
+            target: TtyTarget::Pane(PaneId(77)),
             flags: tty_ctx_flags::TTY_CTX_PANE_OBSCURED,
             data: tty_ctx_data::N(5),
             ocx: 1,
