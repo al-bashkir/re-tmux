@@ -324,7 +324,12 @@ impl grid_line {
         // One expression, so the cell is built in the caller's place: a copy of a cell built with
         // narrow stores waits for the stores (this is a hot path for pane output).
         grid_cell::new(
-            utf8_data::new([gce.data()], 1, 1, 1),
+            // A compact padding cell has no width.
+            if gce.flags.contains(grid_flag::PADDING) {
+                GRID_PADDING_CELL.data
+            } else {
+                utf8_data::new([gce.data()], 1, 1, 1)
+            },
             grid_attr::from_bits_retain(gce.attr() as u16),
             gce.flags & !(grid_flag::FG256 | grid_flag::BG256),
             fg,
