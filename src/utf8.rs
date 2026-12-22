@@ -493,6 +493,10 @@ pub fn utf8_has_whitespace(ud: &utf8_data) -> bool {
 }
 
 pub fn utf8_fromwc(wc: wchar_t, ud: &mut utf8_data) -> utf8_state {
+    // Not a Unicode scalar value (wctomb of glibc takes some of these).
+    if char::from_u32(wc as u32).is_none() {
+        return utf8_state::UTF8_ERROR;
+    }
     let size = match wcrtomb(wc, &mut ud.data) {
         Err(errno) => {
             log_debug!("UTF-8 {}, wctomb() {}", wc, errno);

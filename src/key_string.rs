@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::libc::{sscanf_hex, sscanf_user, wcrtomb};
+use crate::libc::{sscanf_hex, sscanf_user};
 use crate::*;
 
 #[repr(C)]
@@ -405,7 +405,6 @@ pub fn key_string_get_modifiers(string: &mut &[u8]) -> Option<key_code> {
 }
 
 // TODO
-const MB_LEN_MAX: usize = 16;
 
 /// Lookup a string and convert to a key value. The string ends at the first NUL, as a C string.
 pub fn key_string_lookup_string(string: &[u8]) -> key_code {
@@ -432,19 +431,11 @@ pub fn key_string_lookup_string(string: &[u8]) -> key_code {
         if u < 32 {
             return u as u64;
         }
-        let mut m = [0u8; MB_LEN_MAX];
-        let Ok(mlen) = wcrtomb(u as i32, &mut m) else {
+        let mut ud = utf8_data::default();
+        if utf8_fromwc(u as i32, &mut ud) != utf8_state::UTF8_DONE {
             return KEYC_UNKNOWN;
-        };
-        let Some(bytes) = m.get(..mlen).filter(|b| !b.is_empty()) else {
-            return KEYC_UNKNOWN;
-        };
-
-        let chars = utf8_from_bytes(bytes);
-        let [ud] = chars.as_slice() else {
-            return KEYC_UNKNOWN;
-        };
-        let (state, uc) = utf8_from_data(ud);
+        }
+        let (state, uc) = utf8_from_data(&ud);
         if state != utf8_state::UTF8_DONE {
             return KEYC_UNKNOWN;
         }
@@ -885,13 +876,9 @@ mod tests {
         assert_eq!(lookup(b"0xe9"), lookup("\u{e9}".as_bytes()));
         assert_eq!(lookup(b"0x1f600"), lookup("\u{1f600}".as_bytes()));
         assert!(KEYC_IS_UNICODE(lookup(b"0x1f600")));
-        // wctomb of glibc writes a value above U+10FFFF; the C library of macOS refuses it.
-        if cfg!(target_env = "gnu") {
-            assert!(KEYC_IS_UNICODE(lookup(b"0x110000")));
-        } else {
-            assert_eq!(lookup(b"0x110000"), KEYC_UNKNOWN);
-        }
         for s in [
+            // Above U+10FFFF, also when wctomb of the C library takes it.
+            &b"0x110000"[..],
             &b"0x"[..],
             b"0xzz",
             b"0x-1",
