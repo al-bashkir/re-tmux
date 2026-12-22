@@ -1204,8 +1204,7 @@ struct screen {
 
     /// The lines that a screen write context collects (none until the first context; one line
     /// for each row). The Box makes the field one pointer, null for none (see `titles`).
-    #[expect(clippy::box_collection)]
-    write_list: Option<Box<Vec<screen_write_cline>>>,
+    write_list: Option<Box<screen_write_list>>,
 
     hyperlinks: Option<HyperlinksId>,
     progress_bar: progress_bar,

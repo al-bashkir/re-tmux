@@ -203,6 +203,35 @@ impl screen_write_cline {
     }
 }
 
+/// The collected output of a screen: one line for each row, and the rows `start` to `end` (not
+/// included) that may have items (none if the two are equal).
+#[derive(Default)]
+pub struct screen_write_list {
+    lines: Vec<screen_write_cline>,
+    start: u32,
+    end: u32,
+}
+
+impl screen_write_list {
+    /// The rows `from` to `to` (not included) may have items now.
+    fn mark_lines(&mut self, from: u32, to: u32) {
+        if self.start == self.end {
+            (self.start, self.end) = (from, to);
+        } else {
+            self.start = self.start.min(from);
+            self.end = self.end.max(to);
+        }
+    }
+
+    /// The lines that may have items.
+    fn marked(&mut self) -> &mut [screen_write_cline] {
+        let end = (self.end as usize).min(self.lines.len());
+        self.lines
+            .get_mut(self.start as usize..end)
+            .unwrap_or_default()
+    }
+}
+
 /// A `tty_ctx` with all fields zero: no target, no flag, no data (a count of 0), no palette, no
 /// hyperlinks, and a default cell of zero bytes (colour 0, not the default colour).
 impl Default for tty_ctx {
@@ -666,7 +695,10 @@ pub fn screen_write_make_list(s: &mut screen) {
     let lines = (0..s.grid().sy)
         .map(|_| screen_write_cline::default())
         .collect();
-    s.write_list = Some(Box::new(lines));
+    s.write_list = Some(Box::new(screen_write_list {
+        lines,
+        ..screen_write_list::default()
+    }));
 }
 
 /// A screen of a mode, for a write context: the pointer of a screen that a mode keeps in its data
@@ -876,8 +908,15 @@ impl screen_write_ctx<'_> {
     /// use the list while the result lives.
     fn lines_mut(&mut self) -> &mut [screen_write_cline] {
         match self.screen_mut().write_list.as_deref_mut() {
-            Some(lines) => lines.as_mut_slice(),
+            Some(list) => list.lines.as_mut_slice(),
             None => &mut [],
+        }
+    }
+
+    /// See `screen_write_list::mark_lines`.
+    fn mark_lines(&mut self, from: u32, to: u32) {
+        if let Some(list) = self.screen_mut().write_list.as_deref_mut() {
+            list.mark_lines(from, to);
         }
     }
 
@@ -1831,6 +1870,7 @@ impl screen_write_ctx<'_> {
         if let Some(cl) = self.lines_mut().get_mut(cy as usize) {
             cl.items.push(ci);
         }
+        self.mark_lines(cy, cy + 1);
         self.item = screen_write_citem::default();
     }
 
@@ -3092,13 +3132,19 @@ impl screen_write_ctx<'_> {
                 last.items.push(item);
             }
         }
+        let s = self.screen();
+        let (rupper, rlower) = (s.rupper, s.rlower);
+        self.mark_lines(rupper, rlower + 1);
     }
 
     /// Throw away the collected cells and the collected scrolling: they are not written, or the
     /// pane was redrawn instead.
     fn collect_discard(&mut self) {
-        for cl in self.lines_mut() {
-            cl.items.clear();
+        if let Some(list) = self.screen_mut().write_list.as_deref_mut() {
+            for cl in list.marked() {
+                cl.items.clear();
+            }
+            (list.start, list.end) = (0, 0);
         }
         self.scrolled = 0;
         self.bg = 8;
@@ -3289,8 +3335,8 @@ impl screen_write_ctx<'_> {
                 items += 1;
             }
 
-            // An item that is not visible is not kept (C keeps it in the list): the pane is
-            // redrawn when a floating pane moves.
+            // An item that is not visible is not kept: the pane is redrawn when a floating pane
+            // moves.
             last = ci.x;
         }
 
@@ -3301,6 +3347,12 @@ impl screen_write_ctx<'_> {
             cl.data = data;
         }
         items
+    }
+
+    /// The rows that may have collected items.
+    fn marked_rows(&self) -> (u32, u32) {
+        let list = self.screen().write_list.as_deref();
+        list.map_or((0, 0), |list| (list.start, list.end))
     }
 
     /// Flush collected lines.
@@ -3318,7 +3370,8 @@ impl screen_write_ctx<'_> {
             if self.scrolled != 0 {
                 self.sync_scroll_dirty();
             }
-            for y in 0..sy {
+            let (start, end) = self.marked_rows();
+            for y in start..end.min(sy) {
                 let has_items = self
                     .lines_mut()
                     .get(y as usize)
@@ -3346,10 +3399,14 @@ impl screen_write_ctx<'_> {
 
         let (cx, cy) = self.cursor();
         let (_, sy) = self.size();
-        for y in 0..sy {
+        let (start, end) = self.marked_rows();
+        for y in start..end.min(sy) {
             items += self.collect_flush_line(y);
         }
         let s = self.screen_mut();
+        if let Some(list) = s.write_list.as_deref_mut() {
+            (list.start, list.end) = (0, 0);
+        }
         s.cx = cx;
         s.cy = cy;
 
@@ -3363,6 +3420,7 @@ impl screen_write_ctx<'_> {
         if let Some(cl) = self.lines_mut().get_mut(cy as usize) {
             cl.insert(ci);
         }
+        self.mark_lines(cy, cy + 1);
         self.item = screen_write_citem::default();
     }
 
@@ -3477,7 +3535,7 @@ fn screen_write_insert_clears(cl: &mut screen_write_cline, gd: &grid, y: u32, px
 /// list), to change together.
 fn screen_write_grid_and_lines(s: &mut screen) -> (&mut grid, &mut [screen_write_cline]) {
     let lines = match s.write_list.as_deref_mut() {
-        Some(lines) => lines.as_mut_slice(),
+        Some(list) => list.lines.as_mut_slice(),
         None => &mut [],
     };
     (
@@ -3553,6 +3611,7 @@ impl screen_write_ctx<'_> {
         if let Some(bytes) = cl.data.get(ci.x as usize..(ci.x + ci.used) as usize) {
             grid_view_set_cells(gd, cx, cy, &ci.gc, bytes);
         }
+        self.mark_lines(cy, cy + 1);
         self.set_cursor(end as i32, -1);
     }
 
