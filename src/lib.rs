@@ -1345,6 +1345,7 @@ enum pane_lines {
     PANE_LINES_NUMBER,
     PANE_LINES_SPACES,
     PANE_LINES_NONE,
+    PANE_LINES_ROUNDED,
 }
 
 #[repr(i32)]

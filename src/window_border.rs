@@ -125,6 +125,10 @@ fn window_set_border_cell(
             gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
             utf8_copy(&mut gc.data, tty_acs_heavy_borders(cell_type));
         }
+        pane_lines::PANE_LINES_ROUNDED => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_copy(&mut gc.data, tty_acs_rounded_borders(cell_type));
+        }
         pane_lines::PANE_LINES_SIMPLE => {
             gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
             utf8_set(&mut gc.data, SIMPLE_BORDERS[cell_type as usize]);
