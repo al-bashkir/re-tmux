@@ -214,6 +214,13 @@ impl screen_write_cline {
         }
     }
 
+    /// Is the whole line of `sx` cells drawn again already?
+    fn is_full_redraw(&self, sx: u32) -> bool {
+        self.items.first().is_some_and(|ci| {
+            ci.type_ == screen_write_citem_type::Redraw && ci.x == 0 && ci.used == sx
+        })
+    }
+
     /// Insert a clear (or a redraw) for `nx` cells from `px` (nothing for no cells).
     fn insert_clear(&mut self, px: u32, nx: u32, bg: u32, type_: screen_write_citem_type) {
         if nx != 0 {
@@ -279,7 +286,13 @@ impl screen_write_list {
             ..screen_write_citem::default()
         };
         for y in py..py + ny.min(sy - py) {
-            self.insert(y, item);
+            if !self
+                .lines
+                .get(y as usize)
+                .is_some_and(|cl| cl.is_full_redraw(sx))
+            {
+                self.insert(y, item);
+            }
         }
     }
 
@@ -2041,7 +2054,7 @@ impl screen_write_ctx<'_> {
         screen_write_clear_padding(gd, cx, cy);
         grid_view_clear(gd, cx, cy, sx - cx, 1, bg);
 
-        self.collect_insert_clear(cx, cy, sx - cx, bg);
+        self.collect_line_clear(cx, cy, sx - cx, bg);
     }
 
     /// Clear to start of line from cursor.
@@ -2070,7 +2083,7 @@ impl screen_write_ctx<'_> {
             grid_view_clear(gd, 0, cy, cx + 1, 1, bg);
         }
 
-        self.collect_insert_clear(0, cy, cx + 1, bg);
+        self.collect_line_clear(0, cy, cx + 1, bg);
     }
 }
 
@@ -3591,9 +3604,22 @@ impl screen_write_ctx<'_> {
         self.item = screen_write_citem::default();
     }
 
+    /// `collect_line_clear` for a clear of more than a part of a line: a line that is drawn again
+    /// in full does not get it.
+    fn collect_insert_clear(&mut self, px: u32, y: u32, nx: u32, bg: u32) {
+        let (sx, _) = self.size();
+        let full = self
+            .lines_mut()
+            .get_mut(y as usize)
+            .is_some_and(|cl| cl.is_full_redraw(sx));
+        if !full {
+            self.collect_line_clear(px, y, nx, bg);
+        }
+    }
+
     /// Insert a clear for part of line `y`. The flush cuts it to the visible cells (not covered
     /// by a floating pane).
-    fn collect_insert_clear(&mut self, px: u32, y: u32, nx: u32, bg: u32) {
+    fn collect_line_clear(&mut self, px: u32, y: u32, nx: u32, bg: u32) {
         if nx != 0 {
             let item = screen_write_citem {
                 x: px,
@@ -3673,6 +3699,10 @@ fn screen_write_insert_clears(
     nx: u32,
     type_: screen_write_citem_type,
 ) {
+    // A line that is drawn again in full needs no clears.
+    if cl.is_full_redraw(gd.sx) {
+        return;
+    }
     let mut start = px;
     let mut bg: i32 = 8;
 
@@ -3750,6 +3780,9 @@ impl screen_write_ctx<'_> {
             return;
         };
 
+        // A line that is drawn again in full takes the cells in the grid only.
+        let redraw = cl.is_full_redraw(gd.sx);
+
         // Break up the tabs and wide characters that either end of the cells cuts, and clear
         // the parts of a wide character that are outside the cells.
         let end = cx + ci.used;
@@ -3794,7 +3827,7 @@ impl screen_write_ctx<'_> {
                 None => changed = false,
             }
         }
-        if changed {
+        if changed && !redraw {
             // The item goes in after the grid has its cells: it may take in the items next to
             // it.
             if pending {
