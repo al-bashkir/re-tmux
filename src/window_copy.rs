@@ -3589,6 +3589,7 @@ fn window_copy_cmd_search_forward_text(cs: &mut window_copy_cmd_state) -> window
 fn window_copy_cmd_search_incremental(
     cs: &mut window_copy_cmd_state,
     forward: bool,
+    regex: i32,
 ) -> window_copy_cmd_action {
     let id = cs.id;
     let arg = cs.wargs.string(0).map_or(&b""[..], CStr::to_bytes);
@@ -3642,13 +3643,13 @@ fn window_copy_cmd_search_incremental(
         } else {
             window_copy::WINDOW_COPY_SEARCHDOWN
         };
-        data.searchregex = 0;
+        data.searchregex = regex;
         data.set_searchstr_bytes(rest);
     });
     let found = if up {
-        window_copy_search_up(id, 0)
+        window_copy_search_up(id, regex)
     } else {
-        window_copy_search_down(id, 0)
+        window_copy_search_down(id, regex)
     };
     if !found {
         return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
@@ -3659,13 +3660,25 @@ fn window_copy_cmd_search_incremental(
 fn window_copy_cmd_search_backward_incremental(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    window_copy_cmd_search_incremental(cs, false)
+    window_copy_cmd_search_incremental(cs, false, 0)
 }
 
 fn window_copy_cmd_search_forward_incremental(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    window_copy_cmd_search_incremental(cs, true)
+    window_copy_cmd_search_incremental(cs, true, 0)
+}
+
+fn window_copy_cmd_search_backward_incremental_regex(
+    cs: &mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    window_copy_cmd_search_incremental(cs, false, 1)
+}
+
+fn window_copy_cmd_search_forward_incremental_regex(
+    cs: &mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    window_copy_cmd_search_incremental(cs, true, 1)
 }
 
 /// Reconcile the backing screen with the live pane, incrementally if possible and otherwise by
@@ -3922,7 +3935,7 @@ struct window_copy_cmd_table_entry {
 
 /// The commands a read-only client may not use (C 3.8 has a flag for the others in its table):
 /// copying, pipes, selections, jumps, searches and the scroll exit switches.
-const WINDOW_COPY_CMD_NOT_READONLY: [&str; 53] = [
+const WINDOW_COPY_CMD_NOT_READONLY: [&str; 55] = [
     "append-selection",
     "append-selection-and-cancel",
     "copy-output",
@@ -3968,9 +3981,11 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 53] = [
     "search-backward",
     "search-backward-text",
     "search-backward-incremental",
+    "search-backward-incremental-regex",
     "search-forward",
     "search-forward-text",
     "search-forward-incremental",
+    "search-forward-incremental-regex",
     "search-reverse",
     "select-line",
     "select-word",
@@ -3978,7 +3993,7 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 53] = [
     "stop-selection",
 ];
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 106] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 108] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -4538,6 +4553,12 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 106] = [
         f: window_copy_cmd_search_backward_incremental,
     },
     window_copy_cmd_table_entry {
+        command: "search-backward-incremental-regex",
+        args: args_parse::new("", 1, 1, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_search_backward_incremental_regex,
+    },
+    window_copy_cmd_table_entry {
         command: "search-forward",
         args: args_parse::new("", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
@@ -4554,6 +4575,12 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 106] = [
         args: args_parse::new("", 1, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_forward_incremental,
+    },
+    window_copy_cmd_table_entry {
+        command: "search-forward-incremental-regex",
+        args: args_parse::new("", 1, 1, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_search_forward_incremental_regex,
     },
     window_copy_cmd_table_entry {
         command: "search-reverse",
