@@ -369,11 +369,11 @@ pub fn layout_add_horizontal_border(
     read_tree(w, |t| t.add_horizontal_border(root, lc, status)) == Some(true)
 }
 
-/// Update pane offsets and sizes based on their cells.
-pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) {
+/// Update pane offsets and sizes based on their cells. True if a pane moved or changed size.
+pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) -> bool {
     assert_no_scope("layout_fix_panes");
     if !window_exists_any(wid) {
-        return;
+        return false;
     }
     let root = layout_root(wid);
     let mut changed = false;
@@ -458,6 +458,7 @@ pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) {
     if changed {
         redraw_invalidate_scene_id(wid);
     }
+    changed
 }
 
 /// Calculate how much size is available to be removed from a cell.

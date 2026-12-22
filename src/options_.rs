@@ -2157,7 +2157,9 @@ pub fn options_changed(name: impl ByteName) {
                     })
                 });
             }
-            layout_fix_panes(w, None);
+            if layout_fix_panes(w, None) {
+                events_fire_window("window-layout-changed", w);
+            }
         }
     }
 
@@ -2181,7 +2183,9 @@ pub fn options_changed(name: impl ByteName) {
             }
         }
         for w in all_window_ids() {
-            layout_fix_panes(w, None);
+            if layout_fix_panes(w, None) {
+                events_fire_window("window-layout-changed", w);
+            }
         }
     }
 
