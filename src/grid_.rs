@@ -137,6 +137,21 @@ impl grid_line {
 
     /// Set the cell at `px` as extended.
     fn extended_cell(&mut self, px: usize, gc: &grid_cell) -> &mut grid_extd_entry {
+        let uc = if gc.flags.intersects(grid_flag::TAB) {
+            gc.data.width as utf8_char
+        } else {
+            utf8_from_data(&gc.data).1
+        };
+        self.store_extended_cell(px, gc, uc)
+    }
+
+    /// Set the cell at `px` as extended, with the encoded character `uc`.
+    fn store_extended_cell(
+        &mut self,
+        px: usize,
+        gc: &grid_cell,
+        uc: utf8_char,
+    ) -> &mut grid_extd_entry {
         let flags = gc.flags & !grid_flag::CLEARED;
 
         if !self.cells[px].flags.contains(grid_flag::EXTENDED) {
@@ -148,12 +163,6 @@ impl grid_line {
         if gc.link != 0 {
             self.flags |= grid_line_flag::HYPERLINK;
         }
-
-        let uc = if gc.flags.intersects(grid_flag::TAB) {
-            gc.data.width as utf8_char
-        } else {
-            utf8_from_data(&gc.data).1
-        };
 
         let offset = self.cells[px].offset() as usize;
         let gee = &mut self.extd[offset];
@@ -819,8 +828,7 @@ pub fn grid_set_cells(gd: &mut grid, px: u32, py: u32, gc: &grid_cell, s: &[u8])
     for (i, &byte) in s.iter().enumerate() {
         let cx = (px + i as c_uint) as usize;
         if gl.need_extended_cell(cx, gc) {
-            let gee = gl.extended_cell(cx, gc);
-            gee.data = utf8_build_one(byte);
+            gl.store_extended_cell(cx, gc, utf8_build_one(byte));
         } else {
             gl.store_cell(cx, gc, byte);
         }
