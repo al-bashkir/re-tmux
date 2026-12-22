@@ -431,7 +431,7 @@ fn layout_parse_apply(
     with_tree(w, |t| {
         loop {
             let Some(root) = pctx.root else {
-                return Err("empty/missing layout parse context".to_string());
+                return Err("layout has no cells".to_string());
             };
             let ncells = t.count_cells(root, with_floating);
             if npanes > ncells {
