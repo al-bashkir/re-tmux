@@ -1147,7 +1147,7 @@ pub fn tty_set_program_status(tty: &mut tty, status: Option<&program_status>) {
     frame.extend_from_slice(b"\x1b\\");
 
     if tty.program_status_last.as_ref() != Some(&frame) {
-        tty_puts_(tty, &frame);
+        tty_puts_(tty, &without_c1(&frame));
         tty.program_status_last = Some(frame);
     }
 }
