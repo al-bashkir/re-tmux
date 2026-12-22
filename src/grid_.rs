@@ -1300,6 +1300,8 @@ pub fn grid_string_cells(
 
     if has_link {
         grid_string_cells_add_hyperlink(&mut code, b"", b"", flags);
+        // The next line opens the link again.
+        last.link = 0;
         buf.extend_from_slice(&code);
     }
 

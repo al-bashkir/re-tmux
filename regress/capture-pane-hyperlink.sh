@@ -27,4 +27,13 @@ do_test '\033]8;;https://github.com/tmux/tmux\033\\test1\033]8;;\033\\\n' '\033]
 
 $TMUX has 2>/dev/null && exit 1
 
+# A link that goes on to the next line is opened again on that line.
+$TMUX new -d -x4 -y5 "printf '\033]8;;u\033\\\\abcdefgh\033]8;;\033\\\\'; sleep 10" ||
+	exit 1
+sleep 1
+$TMUX capturep -peS0 -E1 >$TMP
+printf '\033]8;;u\033\\abcd\033]8;;\033\\\n\033]8;;u\033\\efgh\033]8;;\033\\\n' >$TMP2
+$TMUX kill-server 2>/dev/null
+cmp $TMP $TMP2 || exit 1
+
 exit 0
