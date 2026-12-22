@@ -124,7 +124,7 @@ pub fn utf8_cellwidth(items: &[utf8_data]) -> (usize, u32) {
         }
         match utf8_join(&cell, next) {
             Some(joined) => width = joined,
-            None if next.width != 0 && !utf8_is_vs(next) => break,
+            None if next.width != 0 || utf8_is_vs(next) => break,
             None => (),
         }
         cell.data[start..start + size].copy_from_slice(next.initialized_slice());
@@ -149,7 +149,7 @@ pub fn utf8_join_cluster(ud: &mut utf8_data, s: &[u8]) -> usize {
         let joined = utf8_join(ud, &next);
         let width = match joined {
             Some(width) => width,
-            None if next.width != 0 && !utf8_is_vs(&next) => break,
+            None if next.width != 0 || utf8_is_vs(&next) => break,
             None => ud.width,
         };
         let (start, size) = (usize::from(ud.size), usize::from(next.size));
@@ -516,6 +516,29 @@ mod tests {
             hanguljamo_check_state(&cho, &a),
             HANGULJAMO_STATE_NOT_HANGULJAMO
         );
+    }
+
+    /// A variation selector ends the cluster in a text and in a prompt, whatever its width is.
+    /// Another character of no width joins.
+    #[test]
+    fn a_variation_selector_does_not_join_a_cluster() {
+        crate::libc::set_utf8_locale();
+        crate::utf8_update_width_cache(&[], false, unicode_cluster_width::UNICODE_CLUSTER_WIDE);
+        let ka = utf8_data::new(*"\u{915}".as_bytes().first_chunk::<3>().unwrap(), 3, 3, 1);
+        let nukta = utf8_data::new(*"\u{93c}".as_bytes().first_chunk::<3>().unwrap(), 3, 3, 0);
+        for width in [0, 1] {
+            let vs = utf8_data::new(*b"\xef\xb8\x8f", 3, 3, width);
+            assert_eq!(utf8_cellwidth(&[ka, vs]), (1, 1), "width {width}");
+            assert_eq!(utf8_cellwidth(&[ka, nukta, vs]), (2, 1), "width {width}");
+        }
+        let mut cell = ka;
+        assert_eq!(utf8_join_cluster(&mut cell, "\u{fe0f}".as_bytes()), 0);
+        let mut cell = ka;
+        assert_eq!(
+            utf8_join_cluster(&mut cell, "\u{93c}\u{fe0f}".as_bytes()),
+            3
+        );
+        assert_eq!(cell.initialized_slice(), "\u{915}\u{93c}".as_bytes());
     }
 
     #[test]
