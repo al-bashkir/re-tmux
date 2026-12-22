@@ -1560,6 +1560,20 @@ pub fn grid_string_cells(
         }
     }
 
+    // With empty cells and no trim, the line has its full width: spaces with the default codes.
+    if flags.intersects(grid_string_flags::GRID_STRING_EMPTY_CELLS)
+        && !flags.intersects(grid_string_flags::GRID_STRING_TRIM_SPACES)
+        && end < px + nx
+    {
+        if flags.intersects(grid_string_flags::GRID_STRING_WITH_SEQUENCES) {
+            let gc = GRID_DEFAULT_CELL;
+            grid_string_cells_code(last, &gc, &mut code, flags, links, &mut has_link);
+            buf.extend_from_slice(&code);
+            *last = gc;
+        }
+        buf.resize(buf.len() + (px + nx - end.max(px)) as usize, b' ');
+    }
+
     if has_link {
         code.clear();
         grid_string_cells_add_hyperlink(&mut code, b"", b"", flags);
@@ -3027,7 +3041,8 @@ mod tests {
         let (used, empty) = (none, grid_string_flags::GRID_STRING_EMPTY_CELLS);
         let trim = grid_string_flags::GRID_STRING_TRIM_SPACES;
         assert_eq!(string_cells(&gd, 1, used, &mut last, None), b"ab  ");
-        assert_eq!(string_cells(&gd, 1, empty, &mut last, None), b"ab    ");
+        // With empty cells and no trim, the text has the full width.
+        assert_eq!(string_cells(&gd, 1, empty, &mut last, None), b"ab          ");
         assert_eq!(string_cells(&gd, 1, empty | trim, &mut last, None), b"ab");
         assert_eq!(string_cells(&gd, 1, used | trim, &mut last, None), b"ab");
         // A line that is not in the grid has no text.
