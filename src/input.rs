@@ -1506,11 +1506,11 @@ pub fn input_get(ictx: &input_ctx, validx: u32, minval: i32, defval: i32) -> i32
     }
 }
 
-/// Reply to a terminal query: after the requests that are open (`add`, the
-/// usual case), so that the replies are in the order of the queries.
+/// Reply to a terminal query: after the requests that are open, so that the
+/// replies are in the order of the queries.
 macro_rules! input_reply {
     ($ictx:expr, $($args:expr),* $(,)?) => {
-        crate::input::input_reply_($ictx, true, format_args!($($args),*))
+        crate::input::input_reply_($ictx, format_args!($($args),*))
     };
 }
 
@@ -1520,16 +1520,19 @@ fn input_send_reply(ictx: &input_ctx, reply: &[u8]) {
     input_write(ictx.owner, reply);
 }
 
-/// Reply to terminal query.
-fn input_reply_(ictx: &mut input_ctx, add: bool, args: std::fmt::Arguments) {
-    let reply = args.to_string().into_bytes();
-
-    if add && !ictx.requests.is_empty() {
+/// Send a reply now, or queue it behind the requests that are open.
+fn input_queue_reply(ictx: &mut input_ctx, reply: Vec<u8>) {
+    if ictx.requests.is_empty() {
+        input_send_reply(ictx, &reply);
+    } else {
         let type_ = input_request_type::INPUT_REQUEST_QUEUE;
         input_make_request(ictx, type_, None, 0, Some(reply));
-    } else {
-        input_send_reply(ictx, &reply);
     }
+}
+
+/// Reply to terminal query.
+fn input_reply_(ictx: &mut input_ctx, args: std::fmt::Arguments) {
+    input_queue_reply(ictx, args.to_string().into_bytes());
 }
 
 /// Clear saved state.
@@ -3086,62 +3089,39 @@ fn input_top_bit_set(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i
     0
 }
 
-/// Reply to a colour request.
-fn input_osc_colour_reply(
-    ictx: &mut input_ctx,
-    add: bool,
-    n: u32,
-    idx: i32,
-    mut c: i32,
-    end_type: input_end_type,
-) {
-    if c != -1 {
-        c = colour_force_rgb(c);
-    }
+/// The reply with the colour `c` to the query OSC `n` (`idx` is the palette entry of OSC 4). None
+/// if `c` is no colour.
+fn input_osc_colour_format(n: u32, idx: i32, c: i32, end: input_end_type) -> Option<Vec<u8>> {
+    let c = if c == -1 { c } else { colour_force_rgb(c) };
     if c == -1 {
-        return;
+        return None;
     }
     let (r, g, b) = colour_split_rgb(c);
+    let end = _b(input_end_string(end));
+    let entry = if n == 4 {
+        format!("{idx};")
+    } else {
+        String::new()
+    };
 
-    let end: &[u8] = if end_type == input_end_type::INPUT_END_BEL {
+    let reply =
+        format!("\x1b]{n};{entry}rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{end}");
+    Some(reply.into_bytes())
+}
+
+/// The end of a reply to a query that ended with `end`.
+fn input_end_string(end: input_end_type) -> &'static [u8] {
+    if end == input_end_type::INPUT_END_BEL {
         b"\x07"
     } else {
         b"\x1b\\"
-    };
+    }
+}
 
-    if n == 4 {
-        input_reply_(
-            ictx,
-            add,
-            format_args!(
-                "\x1b]{};{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                n,
-                idx,
-                r,
-                r,
-                g,
-                g,
-                b,
-                b,
-                _b(end),
-            ),
-        );
-    } else {
-        input_reply_(
-            ictx,
-            add,
-            format_args!(
-                "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                n,
-                r,
-                r,
-                g,
-                g,
-                b,
-                b,
-                _b(end),
-            ),
-        );
+/// Reply to a colour request.
+fn input_osc_colour_reply(ictx: &mut input_ctx, n: u32, idx: i32, c: i32) {
+    if let Some(reply) = input_osc_colour_format(n, idx, c, ictx.input_end) {
+        input_queue_reply(ictx, reply);
     }
 }
 
@@ -3177,7 +3157,7 @@ fn input_osc_4(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) 
                 colour_palette_get(palette.as_deref(), idx as i32 | COLOUR_FLAG_256)
             });
             if c != -1 {
-                input_osc_colour_reply(ictx, true, 4, idx as i32, c, ictx.input_end);
+                input_osc_colour_reply(ictx, 4, idx as i32, c);
                 continue;
             }
             input_add_request(ictx, input_request_type::INPUT_REQUEST_PALETTE, idx as i32);
@@ -3389,7 +3369,7 @@ fn input_osc_10(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8])
                 c = defaults;
             }
         }
-        input_osc_colour_reply(ictx, true, 10, 0, c, ictx.input_end);
+        input_osc_colour_reply(ictx, 10, 0, c);
         return;
     }
 
@@ -3437,14 +3417,7 @@ fn input_osc_11(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8])
         let Some(pane) = ictx.pane() else {
             return;
         };
-        input_osc_colour_reply(
-            ictx,
-            true,
-            11,
-            0,
-            window_pane_get_bg_id(pane),
-            ictx.input_end,
-        );
+        input_osc_colour_reply(ictx, 11, 0, window_pane_get_bg_id(pane));
         return;
     }
 
@@ -3474,7 +3447,7 @@ fn input_osc_12(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8])
             if c == -1 {
                 c = sctx.screen().default_ccolour;
             }
-            input_osc_colour_reply(ictx, true, 12, 0, c, ictx.input_end);
+            input_osc_colour_reply(ictx, 12, 0, c);
         }
         return;
     }
@@ -3722,12 +3695,7 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
 /// and all three kinds). Else the program reports its state to the agents of the pane.
 fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
     if payload == b"?" {
-        let end: &[u8] = if ictx.input_end == input_end_type::INPUT_END_BEL {
-            b"\x07"
-        } else {
-            b"\x1b\\"
-        };
-        input_reply_(ictx, true, format_args!("\x1b]7501;?{}", _b(end)));
+        input_reply!(ictx, "\x1b]7501;?{}", _b(input_end_string(ictx.input_end)));
     } else if let Some(pane) = ictx.pane() {
         agents_program_status(pane, payload);
         input_program_status(pane, payload);
@@ -3828,10 +3796,8 @@ fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
         let Some(buf) = paste_top_data() else {
             return;
         };
-        if ictx.input_end == input_end_type::INPUT_END_BEL {
-            input_reply_clipboard(ictx.owner, &buf, b"\x07", clip);
-        } else {
-            input_reply_clipboard(ictx.owner, &buf, b"\x1b\\", clip);
+        if let Some(reply) = input_clipboard_format(&buf, ictx.input_end, clip) {
+            input_queue_reply(ictx, reply);
         }
         return;
     }
@@ -3913,14 +3879,15 @@ fn input_osc_104(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]
     }
 }
 
-/// Reply to a clipboard query: the clipboard `buf` as OSC 52 data, with the end that the query had.
-pub fn input_reply_clipboard(owner: InputOwner, buf: &[u8], end: &[u8], clip: u8) {
+/// The reply to a clipboard query: the clipboard `buf` as OSC 52 data, with the end that the query
+/// had. None if `buf` is too large.
+fn input_clipboard_format(buf: &[u8], end: input_end_type, clip: u8) -> Option<Vec<u8>> {
     let mut reply = b"\x1b]52;".to_vec();
 
     let mut encoded = Vec::new();
     if !buf.is_empty() {
-        if buf.len() >= (i32::MAX as usize * 3 / 4) - 1 {
-            return;
+        if buf.len() > (i32::MAX as usize / 4 - 4) * 3 {
+            return None;
         }
         encoded = b64_ntop(buf);
     }
@@ -3930,8 +3897,8 @@ pub fn input_reply_clipboard(owner: InputOwner, buf: &[u8], end: &[u8], clip: u8
     }
     reply.push(b';');
     reply.extend_from_slice(&encoded);
-    reply.extend_from_slice(end);
-    input_write(owner, &reply);
+    reply.extend_from_slice(input_end_string(end));
+    Some(reply)
 }
 
 /// Write a reply to what the owner of the parser reads from: the pty of a pane. A view mode has no program to write to, and an owner that is gone gets nothing.
@@ -3960,13 +3927,15 @@ extern "C-unwind" fn input_request_timer_pane(_fd: c_int, _events: c_short, arg:
     );
 }
 
-/// Request timer. Remove any requests that are too old.
+/// Request timer. Remove any requests that are too old, and send the replies that waited for them.
 fn input_request_timer_callback(ictx: &mut input_ctx) {
     let t = monotonic_ms();
 
-    // The oldest request is the first one, so the first that is not too old ends the walk.
-    let too_old = |ir: &input_request| ir.t < t.saturating_sub(INPUT_REQUEST_TIMEOUT);
-    while let Some(ir) = input_take_first_request(ictx, too_old) {
+    // The oldest request is the first one, so the first that still waits ends the walk.
+    let done = |ir: &input_request| {
+        ir.data.is_some() || t.saturating_sub(ir.t) >= INPUT_REQUEST_TIMEOUT
+    };
+    while let Some(ir) = input_take_first_request(ictx, done) {
         if let Some(data) = ir.data {
             input_send_reply(ictx, &data);
         }
@@ -4009,6 +3978,16 @@ impl RequestStore {
         Some(ir)
     }
 
+    /// A request has its reply: no client is asked any more, and the reply waits for its turn.
+    fn answer(&mut self, id: RequestId, data: Vec<u8>) {
+        if let Some(ir) = self.requests.get_mut(&id) {
+            if let Some(c) = ir.c.take() {
+                self.clients.remove(&(c, id));
+            }
+            ir.data = Some(data);
+        }
+    }
+
     /// The oldest request that waits for a reply of a client.
     fn first_of_client(&self, c: ClientId) -> Option<(RequestId, &input_request)> {
         let first = (c, RequestId(0));
@@ -4029,6 +4008,9 @@ fn input_take_first_request(
         take.then(|| store.remove(id)).flatten()
     })?;
     ictx.requests.remove(&id);
+    if ictx.requests.is_empty() {
+        ictx.request_timer.del();
+    }
     Some(ir)
 }
 
@@ -4039,8 +4021,9 @@ fn input_start_request_timer(ictx: &input_ctx) {
         tv_usec: 100000,
     };
 
-    ictx.request_timer.del();
-    ictx.request_timer.add(Some(&tv));
+    if !ictx.request_timer.pending() {
+        ictx.request_timer.add(Some(&tv));
+    }
 }
 
 /// Create a request to the client `c`, or a reply (`data`) that waits for the requests before it.
@@ -4051,20 +4034,22 @@ fn input_make_request(
     idx: i32,
     data: Option<Vec<u8>>,
 ) {
+    // A queued reply does not time out: it waits for the requests before it.
+    let waits = type_ != input_request_type::INPUT_REQUEST_QUEUE;
     let id = take_next_request_id();
     let ir = input_request {
         c,
         owner: ictx.owner,
         type_,
         idx,
-        t: monotonic_ms(),
+        t: if waits { monotonic_ms() } else { 0 },
         end: ictx.input_end,
         data,
     };
     with_requests_mut(|store| store.insert(id, ir));
 
     ictx.requests.insert(id);
-    if ictx.requests.len() == 1 {
+    if waits {
         input_start_request_timer(ictx);
     }
 }
@@ -4074,11 +4059,16 @@ pub fn input_client_has_requests(cid: ClientId) -> bool {
     with_requests(|store| store.first_of_client(cid).is_some())
 }
 
-/// Free a request. The caller has no reference to the parser.
+/// Free a request and send the replies that waited for it. The caller has no reference to the
+/// parser.
 fn input_free_request(id: RequestId) {
     if let Some(ir) = with_requests_mut(|store| store.remove(id)) {
         input_with_owner(ir.owner, |ictx| {
             ictx.requests.remove(&id);
+            if ictx.requests.is_empty() {
+                ictx.request_timer.del();
+            }
+            input_flush_queue(ictx);
         });
     }
 }
@@ -4138,26 +4128,17 @@ fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) 
     0
 }
 
-/// Handle a palette reply.
-fn input_request_palette_reply(ictx: &mut input_ctx, ir: &input_request, idx: i32, c: i32) {
-    input_osc_colour_reply(ictx, false, 4, idx, c, ir.end);
-}
-
-/// Handle a clipboard reply.
-fn input_request_clipboard_reply(ir: &input_request, buf: &[u8], clip: u8) {
+/// The reply for the pane to a clipboard reply of a client, none if the option stops it.
+fn input_request_clipboard_reply(end: input_end_type, buf: &[u8], clip: u8) -> Option<Vec<u8>> {
     let state = options_global_number("get-clipboard");
     if state == 0 || state == 1 {
-        return;
+        return None;
     }
     if state == 3 {
         paste_add_bytes(b"buffer", buf);
     }
 
-    if ir.end == input_end_type::INPUT_END_BEL {
-        input_reply_clipboard(ir.owner, buf, b"\x07", clip);
-    } else {
-        input_reply_clipboard(ir.owner, buf, b"\x1b\\", clip);
-    }
+    input_clipboard_format(buf, end, clip)
 }
 
 /// The reply of a client to a request that a pane made.
@@ -4176,50 +4157,45 @@ pub fn input_request_reply(c: ClientId, reply: InputReply<'_>) {
     };
 
     // Requests of the client before the one that is answered are dropped.
-    let (found, owner) = loop {
-        let Some((id, owner, answered)) = with_requests(|store| {
+    let (id, owner, end) = loop {
+        let Some((id, owner, end, answered)) = with_requests(|store| {
             let (id, ir) = store.first_of_client(c)?;
             let answered = ir.type_ == type_
                 && match reply {
                     InputReply::Palette { idx, .. } => idx == ir.idx,
                     InputReply::Clipboard { .. } => true,
                 };
-            Some((id, ir.owner, answered))
+            Some((id, ir.owner, ir.end, answered))
         }) else {
             return;
         };
         if answered {
-            break (id, owner);
+            break (id, owner, end);
         }
         input_free_request(id);
     };
-    // The parser that holds a request is alive: it frees its requests when it goes. The caller runs
-    // no code of a parser, and the store is not open.
-    input_with_owner(owner, |ictx| {
-        // Send the queued replies before it, then its own reply and the queued
-        // replies that follow it.
-        let mut complete = false;
-        while let Some(&id) = ictx.requests.first() {
-            let Some(ir) = input_take_first_request(ictx, |ir| {
-                !complete || ir.type_ == input_request_type::INPUT_REQUEST_QUEUE
-            }) else {
-                break;
-            };
-            if let Some(data) = ir.data {
-                input_send_reply(ictx, &data);
-            } else if id == found {
-                match reply {
-                    InputReply::Palette { idx, c } => {
-                        input_request_palette_reply(ictx, &ir, idx, c);
-                    }
-                    InputReply::Clipboard { buf, clip } => {
-                        input_request_clipboard_reply(&ir, buf, clip);
-                    }
-                }
-                complete = true;
-            }
+    let data = match reply {
+        InputReply::Palette { idx, c } => input_osc_colour_format(4, idx, c, end),
+        InputReply::Clipboard { buf, clip } => input_request_clipboard_reply(end, buf, clip),
+    };
+    let Some(data) = data else {
+        input_free_request(id);
+        return;
+    };
+    // The reply waits for the requests before it. The parser that holds a request is alive: it
+    // frees its requests when it goes.
+    with_requests_mut(|store| store.answer(id, data));
+    input_with_owner(owner, input_flush_queue);
+}
+
+/// Send the replies at the head of the queue of a parser: up to the first request that still
+/// waits for a client.
+fn input_flush_queue(ictx: &mut input_ctx) {
+    while let Some(ir) = input_take_first_request(ictx, |ir| ir.data.is_some()) {
+        if let Some(data) = ir.data {
+            input_send_reply(ictx, &data);
         }
-    });
+    }
 }
 
 /// Cancel pending requests for client.
@@ -4237,11 +4213,11 @@ fn input_report_current_theme(ictx: &mut input_ctx) {
     match input_update_last_theme(pane) {
         client_theme::THEME_DARK => {
             log_debug!("input_report_current_theme: %{} dark theme", pane.0);
-            input_reply_(ictx, false, format_args!("\x1b[?997;1n"));
+            input_reply!(ictx, "\x1b[?997;1n");
         }
         client_theme::THEME_LIGHT => {
             log_debug!("input_report_current_theme: %{} light theme", pane.0);
-            input_reply_(ictx, false, format_args!("\x1b[?997;2n"));
+            input_reply!(ictx, "\x1b[?997;2n");
         }
         client_theme::THEME_UNKNOWN => {
             log_debug!("input_report_current_theme: %{} unknown theme", pane.0);
