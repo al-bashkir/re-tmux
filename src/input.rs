@@ -316,6 +316,7 @@ static INPUT_ESC_TABLE: [input_table_entry; 15] = [
 #[repr(i32)]
 enum input_csi_type {
     INPUT_CSI_CBT,
+    INPUT_CSI_CHT,
     INPUT_CSI_CNL,
     INPUT_CSI_CPL,
     INPUT_CSI_CUB,
@@ -359,7 +360,7 @@ enum input_csi_type {
 }
 
 /// control (csi) command table.
-static INPUT_CSI_TABLE: [input_table_entry; 43] = [
+static INPUT_CSI_TABLE: [input_table_entry; 44] = [
     input_table_entry::new_csi('@', c"", input_csi_type::INPUT_CSI_ICH),
     input_table_entry::new_csi('A', c"", input_csi_type::INPUT_CSI_CUU),
     input_table_entry::new_csi('B', c"", input_csi_type::INPUT_CSI_CUD),
@@ -369,6 +370,7 @@ static INPUT_CSI_TABLE: [input_table_entry; 43] = [
     input_table_entry::new_csi('F', c"", input_csi_type::INPUT_CSI_CPL),
     input_table_entry::new_csi('G', c"", input_csi_type::INPUT_CSI_HPA),
     input_table_entry::new_csi('H', c"", input_csi_type::INPUT_CSI_CUP),
+    input_table_entry::new_csi('I', c"", input_csi_type::INPUT_CSI_CHT),
     input_table_entry::new_csi('J', c"", input_csi_type::INPUT_CSI_ED),
     input_table_entry::new_csi('K', c"", input_csi_type::INPUT_CSI_EL),
     input_table_entry::new_csi('L', c"", input_csi_type::INPUT_CSI_IL),
@@ -1827,6 +1829,25 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
                     loop {
                         cx -= 1;
                         if cx == 0 || s.tabs.as_ref().unwrap().bit_test(cx) {
+                            break;
+                        }
+                    }
+                }
+                s.cx = cx;
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_CHT) => {
+            // Find the next tab point, n times (the last column stops it).
+            let s = sctx.screen_mut();
+            let last = s.grid().sx - 1;
+            let mut cx = s.cx.min(last);
+            let mut n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                while cx < last && n > 0 {
+                    n -= 1;
+                    loop {
+                        cx += 1;
+                        if cx >= last || s.tabs.as_ref().is_some_and(|tabs| tabs.bit_test(cx)) {
                             break;
                         }
                     }
