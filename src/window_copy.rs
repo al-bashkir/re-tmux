@@ -6835,21 +6835,20 @@ pub fn window_copy_set_selection(id: ModeId, may_redraw: i32, no_reset: i32) -> 
 }
 
 /// The text that a copy takes: the text of the selection, or the search match at the cursor if
-/// there is no selection. It is none if there is no text. Behave according to mode-keys. If it is
+/// there is no selection. It is none if there is neither. Behave according to mode-keys. If it is
 /// emacs, copy like emacs, keeping the top-left-most character, and dropping the bottom-right-most,
 /// regardless of copy direction. If it is vi, also keep bottom-right-most character.
 ///
-/// The text is none if it is empty.
+/// The text of a selection can be empty: a copy then still runs its command and sets the clipboard.
 pub fn window_copy_get_selection(id: ModeId) -> Option<Vec<u8>> {
     let emacs = window_copy_emacs(id);
     window_copy_with(id, |data, gd| {
         if !data.selection_active() {
-            return data.match_at_cursor(gd);
+            return data.match_at_cursor(gd).filter(|t| !t.is_empty());
         }
         data.selection_text(gd, emacs)
     })
     .flatten()
-    .filter(|t| !t.is_empty())
 }
 
 /// Copy text to the clipboard of the terminal (if `set_clip` and the option set-clipboard allow it)
