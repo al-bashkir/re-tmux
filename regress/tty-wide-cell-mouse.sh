@@ -47,12 +47,14 @@ $OUTER set-option -g status off || exit 1
 $OUTER respawn-pane -k -t outer:0.0 \
     "env TERM=xterm-256color $TEST_TMUX -Li$$ -f/dev/null -u attach" || exit 1
 wait_for_clients 1 $INNER || exit 1
-sleep 1
+# The client has set the mouse modes.
+wait_for_output 1 $OUTER display-message -p -t outer:0.0 '#{mouse_any_flag}' ||
+    exit 1
 
 $OUTER pipe-pane -O -t outer:0.0 "cat >'$DIR/stream'" || exit 1
 : >"$DIR/go"
+# The reset around the wide cell comes before the next cell.
 wait_for_text z cat "$DIR/stream" || exit 1
-sleep 0.5
 $OUTER pipe-pane -t outer:0.0 || exit 1
 
 if grep -Fq -e "$(printf '\033[?1006l')" -e "$(printf '\033[?1000l')" \
