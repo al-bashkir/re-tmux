@@ -124,12 +124,16 @@ impl PlaceView {
 }
 
 /// Read the view for a client and a target. It is none if the client or the target is gone.
-fn place_view(tc: ClientId, target: &cmd_find_state) -> Option<PlaceView> {
+fn place_view(
+    tc: ClientId,
+    target: &cmd_find_state,
+    window: Option<WindowId>,
+) -> Option<PlaceView> {
     let (wl_idx, win) = with_state(|st| {
         let idx = st.winlinks.with_any(target.wl?, |wl| wl.idx)?;
         let win = st
             .windows
-            .with_any(target.w?, |w| (w.sx, w.sy, w.menu_last_px, w.menu_last_py))?;
+            .with_any(window?, |w| (w.sx, w.sy, w.menu_last_px, w.menu_last_py))?;
         Some((idx, win))
     })?;
     let (wp_xoff, wp_yoff, wp_sx, wp_sy) = with_state(|st| {
@@ -264,7 +268,9 @@ fn cmd_display_menu_get_menu_pos(
 ) -> Option<(u32, u32)> {
     let target = cmdq_get_target_id(item);
     let m = cmdq_get_event_id(item).map_or_else(mouse_event::default, |event| event.m);
-    let view = place_view(tc, &target)?;
+    // The mouse opens a menu on the current window of the client (see `menu_open`).
+    let window = m.valid.then(|| client_window(tc)).flatten().or(target.w);
+    let view = place_view(tc, &target, window)?;
     let (mut mouse_x, mut mouse_y) = (0i64, 0i64);
 
     let max_x = if view.win_sx > w {

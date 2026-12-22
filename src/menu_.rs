@@ -219,7 +219,7 @@ fn menu_reapply_styles(id: MenuId) {
     };
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(None, s, wl, wp);
-    let source = OptionsSource::Window(w);
+    let source = OptionsSource::Window(fs.w.filter(|_| fs.is_valid()).unwrap_or(w));
     let style_gc = menu_style_cell(source, &mut ft, style.as_deref(), c"menu-style");
     let selected_style_gc = menu_style_cell(
         source,
@@ -767,15 +767,24 @@ pub fn menu_open(
     fs: Option<&cmd_find_state>,
     cb: Option<MenuChoiceCb>,
 ) {
-    let Some(w) = fs.map_or_else(|| client_window(c), |fs| fs.w) else {
+    // A menu that the mouse opens is on the current window, so that it is seen also when its
+    // target is another window. The options are those of the target.
+    let mouse = item
+        .and_then(cmdq_get_event_id)
+        .is_some_and(|event| event.m.valid);
+    let Some(w) = fs
+        .filter(|_| !mouse)
+        .map_or_else(|| client_window(c), |fs| fs.w)
+    else {
         return;
     };
+    let options_window = fs.and_then(|fs| fs.w).unwrap_or(w);
     let Some((wsx, wsy)) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy))) else {
         return;
     };
 
     if lines == box_lines::BOX_LINES_DEFAULT {
-        lines = OptionsSource::Window(w)
+        lines = OptionsSource::Window(options_window)
             .number("menu-border-lines")
             .and_then(|n| box_lines::try_from(n as i32).ok())
             .unwrap_or(box_lines::BOX_LINES_SINGLE);
