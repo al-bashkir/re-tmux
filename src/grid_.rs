@@ -1766,7 +1766,11 @@ fn grid_reflow_join(
         from.cellsize = left as u16;
         from.cellused = left as u16;
         lines -= 1;
-    } else if !wrapped {
+    } else if !gd.linedata[from as usize]
+        .flags
+        .intersects(grid_line_flag::WRAPPED)
+    {
+        // Not `wrapped`: that is also false when the next character did not fit.
         target.linedata[to as usize].flags &= !grid_line_flag::WRAPPED;
     }
 
