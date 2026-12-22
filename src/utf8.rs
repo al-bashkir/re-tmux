@@ -356,6 +356,11 @@ pub fn utf8_build_one(ch: c_uchar) -> u32 {
     utf8_set_size(1) | utf8_set_width(1) | ch as u32
 }
 
+/// The byte of a character of one byte and one column, else none.
+pub fn utf8_get_one(uc: utf8_char) -> Option<u8> {
+    (utf8_get_size(uc) == 1 && utf8_get_width(uc) == 1).then_some(uc as u8)
+}
+
 /// Make `ud` the one byte character `ch` (width 1).
 pub fn utf8_set(ud: &mut utf8_data, ch: c_uchar) {
     ud.data = [0; UTF8_SIZE];

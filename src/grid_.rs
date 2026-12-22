@@ -255,6 +255,124 @@ impl grid_line {
         false
     }
 
+    /// Put into `buf` the printable ASCII of the cells from `px` to `end` (not included) that
+    /// have the style of the cell at `px - 1`, which is itself one such character. A space with
+    /// no attribute ends the run. Returns the number of bytes.
+    pub(crate) fn collect_ascii(&self, px: usize, end: usize, buf: &mut [u8]) -> usize {
+        let Some([first, rest @ ..]) = self.cells.get(px - 1..end) else {
+            return 0;
+        };
+        if first.flags.intersects(grid_flag::EXTENDED) {
+            return self.collect_extended(*first, rest, buf);
+        }
+        let palette_flags = grid_flag::FG256 | grid_flag::BG256 | grid_flag::NOPALETTE;
+        if !(first.flags - palette_flags).is_empty()
+            || u16::from(first.attr()) & grid_attr::GRID_ATTR_CHARSET.bits() != 0
+            || !(0x20..=0x7e).contains(&first.data())
+        {
+            return 0;
+        }
+        let mut n = 0;
+        for (next, slot) in rest.iter().zip(buf) {
+            if next.flags != first.flags
+                || next.attr() != first.attr()
+                || next.fg() != first.fg()
+                || next.bg() != first.bg()
+            {
+                break;
+            }
+            let ch = next.data();
+            if !(0x20..=0x7e).contains(&ch) || (ch == b' ' && first.attr() == 0) {
+                break;
+            }
+            *slot = ch;
+            n += 1;
+        }
+        n
+    }
+
+    /// `collect_ascii` for a first cell with an extended entry.
+    fn collect_extended(
+        &self,
+        first: grid_cell_entry,
+        rest: &[grid_cell_entry],
+        buf: &mut [u8],
+    ) -> usize {
+        let Some(gee) = self.extd.get(first.offset() as usize) else {
+            return 0;
+        };
+        if gee.flags & !grid_flag::NOPALETTE.bits() != 0
+            || gee.attr & grid_attr::GRID_ATTR_CHARSET.bits() != 0
+            || !utf8_get_one(gee.data).is_some_and(|ch| (0x20..=0x7e).contains(&ch))
+        {
+            return 0;
+        }
+        let mut n = 0;
+        for (gce, slot) in rest.iter().zip(buf) {
+            if !gce.flags.intersects(grid_flag::EXTENDED) {
+                break;
+            }
+            let Some(next) = self.extd.get(gce.offset() as usize) else {
+                break;
+            };
+            if next.flags != gee.flags
+                || next.attr != gee.attr
+                || next.fg != gee.fg
+                || next.bg != gee.bg
+                || next.us != gee.us
+                || next.link != gee.link
+            {
+                break;
+            }
+            let Some(ch) = utf8_get_one(next.data).filter(|ch| (0x20..=0x7e).contains(ch)) else {
+                break;
+            };
+            if ch == b' ' && gee.attr == 0 && gee.link == 0 {
+                break;
+            }
+            *slot = ch;
+            n += 1;
+        }
+        n
+    }
+
+    /// The number of blank cells from `px` to `end` (not included) that look as the blank cell
+    /// `gc`, without making a cell of each.
+    pub(crate) fn count_blanks(&self, px: usize, end: usize, gc: &grid_cell) -> usize {
+        let own = grid_flag::NOPALETTE | grid_flag::CLEARED;
+        if !gc.attr.is_empty() || gc.link != 0 || !(gc.flags - own).is_empty() {
+            return 0;
+        }
+        let nopalette = gc.flags & grid_flag::NOPALETTE;
+        let Some(cells) = self.cells.get(px..end) else {
+            return 0;
+        };
+        cells
+            .iter()
+            .take_while(|gce| {
+                if gce.flags.intersects(grid_flag::EXTENDED) {
+                    return self.extd.get(gce.offset() as usize).is_some_and(|gee| {
+                        gee.flags == nopalette.bits()
+                            && gee.attr == 0
+                            && gee.link == 0
+                            && gee.bg == gc.bg
+                            && utf8_get_one(gee.data) == Some(b' ')
+                    });
+                }
+                let compact = own | grid_flag::FG256 | grid_flag::BG256;
+                let mut bg = i32::from(gce.bg());
+                if gce.flags.intersects(grid_flag::BG256) {
+                    bg |= COLOUR_FLAG_256;
+                }
+                (gce.flags - compact).is_empty()
+                    && gce.attr() == 0
+                    && gce.flags & grid_flag::NOPALETTE == nopalette
+                    && bg == gc.bg
+                    && (gce.flags.intersects(grid_flag::CLEARED) || gce.data() == b' ')
+            })
+            .count()
+    }
+
     /// Copy default into the cell at `px`.
     fn clear_cell(&mut self, px: usize, bg: c_uint, moved: bool) {
         let gce = &mut self.cells[px];

@@ -167,6 +167,7 @@ pub fn tty_draw_line(
     let y = gd.hsize + py;
     let cellsize = gd.linedata[y as usize].cellsize as u32;
     let ex = if gd.sx > cellsize { cellsize } else { gd.sx };
+    let gl = &gd.linedata[y as usize];
 
     // Turn off cursor while redrawing and reset region and margins.
     let flags = tty.flags & tty_flags::TTY_NOCURSOR;
@@ -242,6 +243,7 @@ pub fn tty_draw_line(
         }
 
         // Loop over each character in the range.
+        let end = (px + nx).min(ex) as usize;
         let mut last_i = 0u32;
         let mut i = 0u32;
         let mut len = 0usize;
@@ -358,8 +360,25 @@ pub fn tty_draw_line(
             last = *gcp;
             if empty != 0 {
                 i += empty;
+                // Take the blanks that follow with no cell made of each.
+                let n = gl.count_blanks((px + i) as usize, end, gcp) as u32;
+                if n != 0 {
+                    i += n;
+                    last = grid_view_get_cell(gd, px + i - 1, py);
+                }
             } else {
                 i += gcp.data.width as u32;
+                // Take the run of ASCII of the same style that follows this character.
+                if gcp.data.size == 1 && gcp.data.width == 1 {
+                    let n = gl.collect_ascii((px + i) as usize, end, &mut buf[len..]);
+                    if n != 0 {
+                        len += n;
+                        width += n as u32;
+                        i += n as u32;
+                        last.data.data[0] = buf[len - 1];
+                        current_state = tty_draw_line_state::Same;
+                    }
+                }
             }
         }
     }
