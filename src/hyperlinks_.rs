@@ -51,7 +51,6 @@ struct StoredLink {
 }
 
 struct LinkSet {
-    next_inner: u32,
     by_inner: BTreeMap<u32, StoredLink>,
     /// The number of a link by its internal ID and its URI. A link with no internal ID is never
     /// found, so it is not here: each anonymous URI is a link of its own.
@@ -67,7 +66,8 @@ pub struct HyperlinkStore {
     /// All the links of all the sets, the oldest first, by `seq`: the number of the adding.
     all: BTreeMap<u64, (HyperlinksId, u32)>,
     next_seq: u64,
-    next_external_id: u64,
+    /// The number of the next link: one for all sets, not used again (0: none is left).
+    next_inner: u32,
 }
 
 fn escape(bytes: &[u8]) -> Vec<u8> {
@@ -88,7 +88,7 @@ impl HyperlinkStore {
             next_set: 1,
             all: BTreeMap::new(),
             next_seq: 0,
-            next_external_id: 1,
+            next_inner: 1,
         }
     }
 
@@ -99,7 +99,6 @@ impl HyperlinkStore {
         self.sets.insert(
             id,
             LinkSet {
-                next_inner: 1,
                 by_inner: BTreeMap::new(),
                 by_uri: BTreeMap::new(),
                 references: 1,
@@ -171,11 +170,12 @@ impl HyperlinkStore {
             return inner;
         }
 
-        let external_id = format!("tmux{:X}", self.next_external_id);
-        self.next_external_id = self.next_external_id.wrapping_add(1);
-
-        let inner = set.next_inner;
-        set.next_inner = inner.wrapping_add(1);
+        let inner = self.next_inner;
+        if inner == 0 {
+            return 0;
+        }
+        self.next_inner = inner.wrapping_add(1);
+        let external_id = format!("tmux{inner:X}");
         let seq = self.next_seq;
         self.next_seq = seq.wrapping_add(1);
         let (internal_id, uri) = key;
@@ -317,13 +317,13 @@ mod tests {
     }
 
     #[test]
-    fn two_sets_have_their_own_numbers_and_external_ids_go_up() {
+    fn the_numbers_of_two_sets_are_of_one_count() {
         let a = hyperlinks_init();
         let b = hyperlinks_init();
         assert_eq!(hyperlinks_put(a, b"x", Some(b"1")), 1);
-        assert_eq!(hyperlinks_put(b, b"x", Some(b"1")), 1);
-        assert_eq!(hyperlinks_put(a, b"y", Some(b"2")), 2);
-        let ids: Vec<CString> = [(a, 1), (b, 1), (a, 2)]
+        assert_eq!(hyperlinks_put(b, b"x", Some(b"1")), 2);
+        assert_eq!(hyperlinks_put(a, b"y", Some(b"2")), 3);
+        let ids: Vec<CString> = [(a, 1), (b, 2), (a, 3)]
             .iter()
             .map(|&(set, inner)| hyperlinks_get(set, inner).unwrap().external_id.clone())
             .collect();
@@ -383,7 +383,7 @@ mod tests {
             let uri = format!("b{i}");
             assert_eq!(
                 hyperlinks_put(b, uri.as_bytes(), Some(uri.as_bytes())),
-                i as u32 + 1
+                i as u32 + 2
             );
         }
         assert!(uri_of(a, 1).is_some());
@@ -392,15 +392,15 @@ mod tests {
         let last = format!("b{}", MAX_HYPERLINKS - 2);
         hyperlinks_put(b, last.as_bytes(), Some(last.as_bytes()));
         assert!(uri_of(a, 1).is_none());
-        assert_eq!(uri_of(b, 1), Some(b"b0".to_vec()));
+        assert_eq!(uri_of(b, 2), Some(b"b0".to_vec()));
         with_hyperlinks(|store| assert_eq!(store.all.len(), MAX_HYPERLINKS - 1));
         // The next one removes the oldest of b.
         hyperlinks_put(b, b"more", Some(b"more"));
-        assert!(uri_of(b, 1).is_none());
-        assert_eq!(uri_of(b, 2), Some(b"b1".to_vec()));
+        assert!(uri_of(b, 2).is_none());
+        assert_eq!(uri_of(b, 3), Some(b"b1".to_vec()));
         // The link that went is not found by its URI any more: it is added again.
         let again = hyperlinks_put(a, b"first", Some(b"a"));
-        assert_eq!(again, 2);
+        assert_eq!(again, MAX_HYPERLINKS as u32 + 2);
         hyperlinks_free(a);
         hyperlinks_free(b);
         with_hyperlinks(|store| assert!(store.all.is_empty()));
