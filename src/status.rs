@@ -725,7 +725,8 @@ pub fn status_message_set_id(
     no_freeze: bool,
     text: &[u8],
 ) {
-    let Some(c) = c else {
+    // A client with no session has no status line.
+    let Some(c) = c.filter(|&c| with_client(c, client_session_id).flatten().is_some()) else {
         server_add_message_bytes(&[b"message: ", text].concat());
         return;
     };
