@@ -1374,6 +1374,13 @@ pub fn tty_repeat_space(tty: &mut tty, mut n: u32) {
     const SIZEOF_S: usize = 500;
     const S: [u8; SIZEOF_S] = [b' '; SIZEOF_S];
 
+    // One space goes as a character: at the last cell of a terminal without automargin, the
+    // cursor then stays where the terminal has it.
+    if n == 1 {
+        tty_putc(tty, b' ');
+        return;
+    }
+
     while n > SIZEOF_S as u32 {
         tty_putn(tty, &S, SIZEOF_S as u32);
         n -= SIZEOF_S as u32;
