@@ -145,7 +145,9 @@ pub fn tty_resize(c: &mut client) {
             ypixel = 0;
         }
 
-        if (xpixel == 0 || ypixel == 0)
+        // Only images need the size of a cell in pixels.
+        if cfg!(feature = "sixel")
+            && (xpixel == 0 || ypixel == 0)
             && tty.flags.intersects(tty_flags::TTY_STARTED)
             && !tty.flags.intersects(TTY_WINSIZE_FLAGS)
             && tty.term().flags.intersects(term_flags::TERM_VT100LIKE)
