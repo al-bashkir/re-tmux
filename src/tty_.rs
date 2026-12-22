@@ -3150,7 +3150,15 @@ pub fn tty_attributes(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_styl
         if gc2.bg == 8 {
             gc2.bg = style_ctx.defaults.bg;
         }
-        let mut changed = colour_palette_get(palette, gc2.fg);
+        // With bold as bright, the palette gives the bright entry, before the dimming.
+        let mut fg = gc2.fg;
+        if fg < 8
+            && gc2.attr.intersects(grid_attr::GRID_ATTR_BRIGHT)
+            && !tty.has(tty_code_code::TTYC_NOBR)
+        {
+            fg += 90;
+        }
+        let mut changed = colour_palette_get(palette, fg);
         if changed != -1 {
             gc2.fg = changed;
         }

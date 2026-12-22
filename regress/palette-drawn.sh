@@ -113,5 +113,15 @@ check 1 '\033[38;2;255;0;0m' "popup OSC 4" contains
 check 2 '\033[31m' "popup option" contains
 
 $INNER display-popup -C
+
+# A bold colour of the first 8 takes the bright entry of the palette.
+$INNER new-window -d "exec sleep 100" || fail "new-window 4 failed"
+$INNER set-option -p -t inner:4 'pane-colours[1]' colour200 || fail "set 4a failed"
+$INNER set-option -p -t inner:4 'pane-colours[9]' colour201 || fail "set 4b failed"
+$INNER respawn-pane -k -t inner:4 "printf '\\033[1;31mB'; exec sleep 100" ||
+	fail "respawn-pane 4 failed"
+$INNER select-window -t inner:4 || fail "select-window 4 failed"
+check 1 '\033[1m\033[38;5;201mB' "bold with a palette" contains
+
 wait
 exit 0
