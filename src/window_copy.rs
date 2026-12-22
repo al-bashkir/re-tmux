@@ -1749,7 +1749,8 @@ impl window_copy_mode_data {
         if py >= gd.hsize - self.oy && py < gd.hsize - self.oy + gd.sy {
             self.cy = py - (gd.hsize - self.oy);
         } else {
-            let gap = gd.sy / 4;
+            // At least one row, also in a pane of fewer than four rows.
+            let gap = (gd.sy / 4).max(1);
             let offset;
             if py < gd.sy {
                 offset = 0;
