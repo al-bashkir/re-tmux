@@ -146,12 +146,10 @@ pub fn tty_resize(c: &mut client) {
 
         if (xpixel == 0 || ypixel == 0)
             && tty.flags.intersects(tty_flags::TTY_STARTED)
-            && !tty.flags.intersects(tty_flags::TTY_WINSIZEQUERY)
+            && !tty.flags.intersects(TTY_WINSIZE_FLAGS)
             && tty.term().flags.intersects(term_flags::TERM_VT100LIKE)
         {
-            tty_puts_(tty, b"\x1b[18t\x1b[14t");
-            tty.flags |= tty_flags::TTY_WINSIZEQUERY;
-            tty_start_start_timer(tty);
+            tty_send_size_query(tty, false);
         }
     } else {
         sx = 80;
@@ -165,12 +163,44 @@ pub fn tty_resize(c: &mut client) {
 }
 
 /// Set the size of the terminal in cells and in pixels per cell.
-pub fn tty_set_size(tty: &mut tty, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
+/// Set the size of the terminal. Gives true if it changed.
+pub fn tty_set_size(tty: &mut tty, sx: u32, sy: u32, xpixel: u32, ypixel: u32) -> bool {
+    let changed = (tty.sx, tty.sy, tty.xpixel, tty.ypixel) != (sx, sy, xpixel, ypixel);
     tty.sx = sx;
     tty.sy = sy;
     tty.xpixel = xpixel;
     tty.ypixel = ypixel;
+    changed
 }
+
+/// Ask the terminal for its size in cells and pixels. With `apply` the reply resizes the client.
+fn tty_send_size_query(tty: &mut tty, apply: bool) {
+    tty_puts_(tty, b"\x1b[18t\x1b[14t");
+    tty.flags |= tty_flags::TTY_WINSIZEQUERY | tty_flags::TTY_WINSZPIXELS;
+    if apply {
+        tty.flags |= tty_flags::TTY_WINSZAPPLY;
+    }
+    tty_start_start_timer(tty);
+}
+
+/// The query of `refresh-client -q`: the reply resizes the client.
+pub fn tty_size_query(c: &mut client) {
+    let control = c.flags.intersects(client_flag::CONTROL);
+    let tty = &mut c.tty;
+    if !tty.flags.intersects(tty_flags::TTY_STARTED)
+        || tty.out.is_none()
+        || control
+        || !tty.term().flags.intersects(term_flags::TERM_VT100LIKE)
+        || tty.flags.intersects(TTY_WINSIZE_FLAGS)
+    {
+        return;
+    }
+    log_debug!("{}: querying terminal size", tty.client_name());
+    tty_send_size_query(tty, true);
+}
+
+/// The flags of a window size query that has not been answered in full.
+const TTY_WINSIZE_FLAGS: tty_flags = tty_flags::TTY_WINSIZEQUERY.union(tty_flags::TTY_WINSZPIXELS);
 
 impl tty {
     /// A tty that is not set up and not open: every number is 0, every flag is off, and nothing is
@@ -533,8 +563,8 @@ fn tty_start_timer_fired(c: &mut client) {
     }
     c.tty.flags |= TTY_ALL_REQUEST_FLAGS;
 
-    c.tty.flags &=
-        !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG | tty_flags::TTY_WINSIZEQUERY);
+    c.tty.flags &= !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG);
+    c.tty.flags &= !(TTY_WINSIZE_FLAGS | tty_flags::TTY_WINSZAPPLY);
 }
 
 fn tty_start_start_timer(tty: &tty) {
@@ -717,7 +747,7 @@ pub fn tty_stop_tty(c: &mut client) {
 
     tty.start_timer.del();
     tty.clipboard_timer.del();
-    tty.flags &= !tty_flags::TTY_WINSIZEQUERY;
+    tty.flags &= !(TTY_WINSIZE_FLAGS | tty_flags::TTY_WINSZAPPLY);
 
     tty.timer.del();
     tty.flags &= !tty_flags::TTY_BLOCK;

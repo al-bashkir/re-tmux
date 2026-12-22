@@ -3480,11 +3480,38 @@ fn server_client_dispatch_resize(id: ClientId) {
     }) else {
         return;
     };
+    server_client_apply_resize(id, old_sx, old_sy);
+}
+
+/// Recalculate sizes and notify a resized client.
+fn server_client_apply_resize(id: ClientId, old_sx: u32, old_sy: u32) {
+    if !with_client(id, |c| c.session.is_some()).unwrap_or(false) {
+        return;
+    }
     recalculate_sizes();
     server_redraw_client_id(id);
-    if with_client(id, |c| c.session.is_some()).unwrap_or(false) {
-        server_client_fire_resized(id, old_sx, old_sy);
+    server_client_fire_resized(id, old_sx, old_sy);
+}
+
+/// Apply a size that the terminal reported.
+pub fn server_client_size_changed(id: ClientId, sx: u32, sy: u32) {
+    let Some((control, old_sx, old_sy)) = with_client(id, |c| {
+        (c.flags.intersects(client_flag::CONTROL), c.tty.sx, c.tty.sy)
+    }) else {
+        return;
+    };
+    if control || sx == 0 || sy == 0 || (sx, sy) == (old_sx, old_sy) {
+        return;
     }
+
+    log_debug!("reported size {sx}x{sy} (was {old_sx}x{old_sy})");
+    server_client_update_latest(id);
+    client_update(id, |c| {
+        let (xpixel, ypixel) = (c.tty.xpixel, c.tty.ypixel);
+        tty_set_size(&mut c.tty, sx, sy, xpixel, ypixel);
+        tty_invalidate(&mut c.tty);
+    });
+    server_client_apply_resize(id, old_sx, old_sy);
 }
 
 /// The client is exiting: it leaves its session, its terminal is closed, and it is told.

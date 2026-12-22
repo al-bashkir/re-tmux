@@ -1608,18 +1608,39 @@ fn tty_keys_clipboard_parse(buf: &[u8]) -> Reply<ClipboardReply> {
     })
 }
 
+/// The largest size that a terminal can report.
+const CLIENT_MAX_TERM_SIZE: u32 = 10000;
+
 /// Process window size change escape sequences.
-fn tty_keys_winsz(tty: &mut tty, buf: &[u8]) -> Reply<usize> {
+fn tty_keys_winsz(tty: &mut tty, buf: &[u8], effects: &mut Vec<Effect>) -> Reply<usize> {
     // If we did not request this, ignore it.
-    if !tty.flags.intersects(tty_flags::TTY_WINSIZEQUERY) {
+    if !tty
+        .flags
+        .intersects(tty_flags::TTY_WINSIZEQUERY | tty_flags::TTY_WINSZPIXELS)
+    {
         return Err(Stop::No);
     }
 
     match tty_keys_winsz_parse(buf)? {
         WinszReply::Chars { size, sx, sy } => {
+            if !tty.flags.intersects(tty_flags::TTY_WINSIZEQUERY) {
+                return Err(Stop::No);
+            }
+            let resize = tty.flags.intersects(tty_flags::TTY_WINSZAPPLY);
+            tty.flags &= !(tty_flags::TTY_WINSIZEQUERY | tty_flags::TTY_WINSZAPPLY);
+
             // Window size in characters.
+            let range = 1..=CLIENT_MAX_TERM_SIZE;
+            if !range.contains(&sx) || !range.contains(&sy) {
+                log_debug!("ignoring reported size {sx}x{sy}");
+                return Ok(size);
+            }
             let (xpixel, ypixel) = (tty.xpixel, tty.ypixel);
-            tty_set_size(tty, sx, sy, xpixel, ypixel);
+            if resize {
+                effects.push(Effect::Size { sx, sy });
+            } else if tty_set_size(tty, sx, sy, xpixel, ypixel) {
+                effects.push(Effect::Redraw);
+            }
             Ok(size)
         }
         WinszReply::Pixels {
@@ -1627,6 +1648,11 @@ fn tty_keys_winsz(tty: &mut tty, buf: &[u8]) -> Reply<usize> {
             xpixel,
             ypixel,
         } => {
+            if !tty.flags.intersects(tty_flags::TTY_WINSZPIXELS) {
+                return Err(Stop::No);
+            }
+            tty.flags &= !tty_flags::TTY_WINSZPIXELS;
+
             // Window size in pixels.
             let char_x = if xpixel != 0 && tty.sx != 0 {
                 xpixel / tty.sx
@@ -1639,10 +1665,11 @@ fn tty_keys_winsz(tty: &mut tty, buf: &[u8]) -> Reply<usize> {
                 0
             };
             let (sx, sy) = (tty.sx, tty.sy);
-            tty_set_size(tty, sx, sy, char_x, char_y);
+            if tty_set_size(tty, sx, sy, char_x, char_y) {
+                effects.push(Effect::Redraw);
+            }
             tty_invalidate(tty);
-
-            tty.flags &= !tty_flags::TTY_WINSIZEQUERY;
+            effects.push(Effect::Sizes);
             Ok(size)
         }
         WinszReply::Unknown(text) => {
@@ -1718,11 +1745,15 @@ impl ReplyKind {
                 palette_parse::Yes { size, .. } => Ok(size),
             },
             ReplyKind::WindowSize => {
-                if !tty.flags.intersects(tty_flags::TTY_WINSIZEQUERY) {
+                let chars = tty.flags.intersects(tty_flags::TTY_WINSIZEQUERY);
+                let pixels = tty.flags.intersects(tty_flags::TTY_WINSZPIXELS);
+                if !chars && !pixels {
                     return Err(Stop::No);
                 }
                 match tty_keys_winsz_parse(buf)? {
-                    WinszReply::Chars { size, .. } | WinszReply::Pixels { size, .. } => Ok(size),
+                    WinszReply::Chars { size, .. } if chars => Ok(size),
+                    WinszReply::Pixels { size, .. } if pixels => Ok(size),
+                    WinszReply::Chars { .. } | WinszReply::Pixels { .. } => Err(Stop::No),
                     WinszReply::Unknown(text) => {
                         log_debug!(
                             "{}: unrecognized window size sequence: {}",
@@ -1757,7 +1788,7 @@ impl ReplyKind {
                 reply
             }
             ReplyKind::Palette => tty_keys_palette(buf, effects),
-            ReplyKind::WindowSize => tty_keys_winsz(&mut c.tty, buf),
+            ReplyKind::WindowSize => tty_keys_winsz(&mut c.tty, buf, effects),
         };
     }
 }
@@ -1955,9 +1986,9 @@ fn tty_keys_start_timer(c: &mut client, input: &[u8]) {
     if tty
         .flags
         .intersects(tty_flags::TTY_WAITFG | tty_flags::TTY_WAITBG)
-        || tty
-            .flags
-            .intersects(tty_flags::TTY_OSC52QUERY | tty_flags::TTY_WINSIZEQUERY)
+        || tty.flags.intersects(
+            tty_flags::TTY_OSC52QUERY | tty_flags::TTY_WINSIZEQUERY | tty_flags::TTY_WINSZPIXELS,
+        )
         || !tty.flags.contains(TTY_ALL_REQUEST_FLAGS)
         || input_client_has_requests(id)
     {
@@ -1996,6 +2027,12 @@ enum Effect {
         session: Option<SessionId>,
         colours: bool,
     },
+    /// The size that `refresh-client -q` asked for: the client takes it.
+    Size { sx: u32, sy: u32 },
+    /// The size of the terminal changed: draw the client again.
+    Redraw,
+    /// The pixel size arrived: work out the window sizes again.
+    Sizes,
 }
 
 /// A key of the input of a terminal: the key, its mouse event and the bytes it came from.
@@ -2144,6 +2181,9 @@ pub fn tty_keys_next(id: ClientId) -> i32 {
             Effect::Palette { idx, colour } => {
                 input_request_reply(id, InputReply::Palette { idx, c: colour });
             }
+            Effect::Size { sx, sy } => server_client_size_changed(id, sx, sy),
+            Effect::Redraw => server_redraw_client_id(id),
+            Effect::Sizes => recalculate_sizes(),
             Effect::Theme { session, colours } => {
                 if colours {
                     server_client_update_theme_colours(id);
@@ -2695,9 +2735,9 @@ mod tests {
         c.tty.sx = 80;
         c.tty.sy = 24;
         if query {
-            c.tty.flags |= tty_flags::TTY_WINSIZEQUERY;
+            c.tty.flags |= tty_flags::TTY_WINSIZEQUERY | tty_flags::TTY_WINSZPIXELS;
         }
-        let (rc, size) = code(tty_keys_winsz(&mut c.tty, input));
+        let (rc, size) = code(tty_keys_winsz(&mut c.tty, input, &mut Vec::new()));
         (rc, size, c.tty)
     }
 
@@ -2768,15 +2808,33 @@ mod tests {
     fn winsz_chars() {
         let (rc, size, t) = winsz(b"\x1b[8;30;100t", true);
         assert_eq!((rc, size, t.sx, t.sy), (0, 11, 100, 30));
-        // Still waiting for the pixel reply.
-        assert!(t.flags.intersects(tty_flags::TTY_WINSIZEQUERY));
+        // Only the pixel reply is still waited for.
+        assert!(!t.flags.intersects(tty_flags::TTY_WINSIZEQUERY));
+        assert!(t.flags.intersects(tty_flags::TTY_WINSZPIXELS));
+    }
+
+    #[test]
+    fn winsz_chars_outside_the_limit_are_ignored() {
+        let (rc, _, t) = winsz(b"\x1b[8;10000;10000t", true);
+        assert_eq!((rc, t.sx, t.sy), (0, 10000, 10000));
+        for reply in [
+            &b"\x1b[8;24;10001t"[..],
+            b"\x1b[8;10001;80t",
+            b"\x1b[8;0;80t",
+            b"\x1b[8;24;0t",
+            b"\x1b[8;4294967295;4294967295t",
+        ] {
+            let (rc, size, t) = winsz(reply, true);
+            assert_eq!((rc, size, t.sx, t.sy), (0, reply.len(), 80, 24));
+        }
     }
 
     #[test]
     fn winsz_pixels_clear_the_query() {
         let (rc, size, t) = winsz(b"\x1b[4;480;800t", true);
         assert_eq!((rc, size, t.xpixel, t.ypixel), (0, 12, 10, 20));
-        assert!(!t.flags.intersects(tty_flags::TTY_WINSIZEQUERY));
+        assert!(!t.flags.intersects(tty_flags::TTY_WINSZPIXELS));
+        assert!(t.flags.intersects(tty_flags::TTY_WINSIZEQUERY));
     }
 
     #[test]
