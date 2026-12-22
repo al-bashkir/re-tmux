@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: it now scrolls the terminal after a synchronized update.
 
 . ./regress-common.inc
 
