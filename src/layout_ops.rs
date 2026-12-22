@@ -784,7 +784,7 @@ impl LayoutTree {
         let number = cell
             .cells
             .iter()
-            .filter(|child| self.is_tiled(child.id))
+            .filter(|child| self.is_tiled(child.id) || self.has_tiled_child(child.id))
             .count() as u32;
         if number <= 1 {
             return false;
@@ -820,7 +820,7 @@ impl LayoutTree {
             let Some(lc) = self.child_at(parent, i) else {
                 break;
             };
-            if !self.is_tiled(lc) {
+            if !self.is_tiled(lc) && !self.has_tiled_child(lc) {
                 continue;
             }
             let Some(lcg) = self.get(lc).map(|c| c.g) else {
