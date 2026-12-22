@@ -1617,14 +1617,15 @@ pub fn tty_redraw_region(c: &mut client, ctx: &tty_ctx, s: &screen) {
 /// Is this position visible in the pane?
 #[expect(clippy::needless_bool)]
 pub fn tty_is_visible(_tty: &tty, ctx: &tty_ctx, px: u32, py: u32, nx: u32, ny: u32) -> bool {
-    let xoff = ctx.rxoff + px;
-    let yoff = ctx.ryoff + py;
+    // A pane can start left of or above the window: the sums wrap, as the u_int of C.
+    let xoff = ctx.rxoff.wrapping_add(px);
+    let yoff = ctx.ryoff.wrapping_add(py);
 
     if !ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
         true
-    } else if xoff + nx <= ctx.wox
+    } else if xoff.wrapping_add(nx) <= ctx.wox
         || xoff >= ctx.wox + ctx.wsx
-        || yoff + ny <= ctx.woy
+        || yoff.wrapping_add(ny) <= ctx.woy
         || yoff >= ctx.woy + ctx.wsy
     {
         false
@@ -1652,14 +1653,14 @@ pub fn tty_clamp_line(
     if !tty_is_visible(tty, ctx, px, py, nx, 1) {
         return false;
     }
-    *ry = ctx.yoff + py - ctx.woy;
+    *ry = ctx.yoff.wrapping_add(py).wrapping_sub(ctx.woy);
     // The columns of the sidebar: xoff is a column of the terminal, rxoff one of the window.
     let left = ctx.xoff.wrapping_sub(ctx.rxoff);
 
     if xoff >= ctx.wox as i32 && xend <= ctx.wox + ctx.wsx {
         // All visible.
         *i = 0;
-        *x = ctx.xoff + px - ctx.wox;
+        *x = ctx.xoff.wrapping_add(px).wrapping_sub(ctx.wox);
         *rx = nx;
     } else if xoff < ctx.wox as i32 && xend > ctx.wox + ctx.wsx {
         // Both left and right not visible. xoff is signed: the difference wraps as in C.
@@ -1668,14 +1669,14 @@ pub fn tty_clamp_line(
         *rx = ctx.wsx;
     } else if xoff < ctx.wox as i32 {
         // Left not visible.
-        *i = ctx.wox - (ctx.rxoff + px);
+        *i = ctx.wox.wrapping_sub(xoff as u32);
         *x = left;
-        *rx = nx - *i;
+        *rx = nx.wrapping_sub(*i);
     } else {
         // Right not visible.
         *i = 0;
-        *x = (ctx.xoff + px) - ctx.wox;
-        *rx = ctx.wsx - (*x - left);
+        *x = ctx.xoff.wrapping_add(px).wrapping_sub(ctx.wox);
+        *rx = ctx.wsx.wrapping_sub((*x).wrapping_sub(left));
     }
     if *rx > nx {
         panic!("tty_clamp_line: x too big, {} > {}", *rx, nx);
@@ -4081,6 +4082,27 @@ mod tests {
         assert_eq!((c.tty.ccolour, c.tty.fg, c.tty.bg), (-1, -1, -1));
         assert_eq!(c.tty.mouse_last_pane, -1);
         assert!(c.tty.cstyle == screen_cursor_style::SCREEN_CURSOR_DEFAULT);
+    }
+
+    /// A pane that starts 5 cells left of a window that is bigger than the client: the sums wrap
+    /// as in C. A run that starts left of the window is not drawn, one from column 0 is.
+    #[test]
+    fn a_line_of_a_pane_left_of_the_window_is_clamped() {
+        let ctx = tty_ctx {
+            flags: tty_ctx_flags::TTY_CTX_WINDOW_BIGGER,
+            rxoff: -5_i32 as u32,
+            xoff: -5_i32 as u32,
+            wsx: 40,
+            wsy: 10,
+            ..tty_ctx::default()
+        };
+        let (mut i, mut x, mut rx, mut ry) = (0, 0, 0, 0);
+        let c = client::new(1);
+        let mut clamp =
+            |px, n| tty_clamp_line(&c.tty, &ctx, px, 0, n, &mut i, &mut x, &mut rx, &mut ry);
+        assert!(!clamp(0, 20));
+        assert!(clamp(5, 15));
+        assert_eq!((i, x, rx, ry), (0, 0, 15, 0));
     }
 
     /// A tty that stops while a synchronized update is open (a redraw is deferred) ends the update:
