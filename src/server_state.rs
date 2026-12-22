@@ -21,11 +21,12 @@ use crate::hooks::HookMonitors;
 use crate::hyperlinks_::HyperlinkStore;
 #[cfg(feature = "sixel")]
 use crate::image_::ImageStore;
+use crate::input::RequestStore;
 use crate::job_::job;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
-    client, client_flag, cmd_find_state, cmdq_item, cmdq_list, input_request, key_table, menu_data,
+    client, client_flag, cmd_find_state, cmdq_item, cmdq_list, key_table, menu_data,
     mode_tree_data, options, prompt, session, session_group, tmuxpeer, tmuxproc, window,
     window_mode_entry, window_pane, winlink,
 };
@@ -907,10 +908,8 @@ pub struct ServerState {
     /// The number of the next terminal description (see `next_term_seq`). It is 64-bit, so it does
     /// not wrap in practice.
     pub next_term: Cell<u64>,
-    /// The input requests (see `input.rs`). The parser that holds a request lists its ID, and so
-    /// does the client that is asked, each in the order the requests were made. A request stays in
-    /// the table until `input_free_request` removes it.
-    pub requests: Table<RequestId, input_request>,
+    /// The input requests of all the parsers. Use `with_requests` and `with_requests_mut`.
+    requests: RefCell<RequestStore>,
     /// The ID of the next input request. It is 64-bit, so it does not wrap in practice.
     pub next_request: Cell<u64>,
 }
@@ -966,7 +965,7 @@ impl ServerState {
             #[cfg(feature = "sixel")]
             images: RefCell::new(ImageStore::new()),
             next_term: Cell::new(0),
-            requests: Table::new(),
+            requests: RefCell::new(RequestStore::new()),
             next_request: Cell::new(0),
         }
     }
@@ -1053,6 +1052,17 @@ pub fn with_images<R>(f: impl FnOnce(&ImageStore) -> R) -> R {
 #[cfg(feature = "sixel")]
 pub fn with_images_mut<R>(f: impl FnOnce(&mut ImageStore) -> R) -> R {
     with_state(|st| f(&mut st.images.borrow_mut()))
+}
+
+/// Run `f` on the input requests. Inside `f`, call no other server code and no other
+/// `with_requests` or `with_requests_mut`: copy out what you need first.
+pub fn with_requests<R>(f: impl FnOnce(&RequestStore) -> R) -> R {
+    with_state(|st| f(&st.requests.borrow()))
+}
+
+/// Run `f` on the input requests, with a mutable reference. The same rules as `with_requests`.
+pub fn with_requests_mut<R>(f: impl FnOnce(&mut RequestStore) -> R) -> R {
+    with_state(|st| f(&mut st.requests.borrow_mut()))
 }
 
 /// The number of a new terminal description, from a counter that never repeats (never shown to a

@@ -3396,6 +3396,15 @@ fn format_create_add_item(ft: &mut format_tree, item: CmdqItemId) {
     if let Some(event) = cmdq_get_event_id(item) {
         ft.m = event.m;
     }
+
+    // A read-only client can give formats to its commands, but it starts no jobs. The commands of
+    // a hook are of the owner, also when a read-only client fires it.
+    let read_only = cmdq_get_client_id(item)
+        .and_then(client_flags_and_session)
+        .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY));
+    if read_only && !cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS) {
+        ft.flags |= format_flags::FORMAT_NOJOBS;
+    }
 }
 
 /// Make a tree that holds a reference of a client, for the item of a command (`format_create`).

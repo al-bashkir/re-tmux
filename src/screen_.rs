@@ -845,7 +845,8 @@ pub fn screen_alternate_off(s: &mut screen, gc: Option<&mut grid_cell>, cursor: 
     // currently in the alternate screen.
     if cursor && s.saved_cx != u32::MAX && s.saved_cy != u32::MAX {
         s.cx = s.saved_cx;
-        s.cy = s.saved_cy;
+        // A resize since the save can have made the grid lower.
+        s.cy = s.saved_cy.min(s.grid().sy - 1);
         if let Some(gc) = gc {
             *gc = s.saved_cell;
         }

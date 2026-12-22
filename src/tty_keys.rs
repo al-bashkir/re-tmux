@@ -2013,7 +2013,7 @@ fn tty_keys_start_timer(c: &mut client, input: &[u8]) {
     // active.
     let id = ClientId(c.id);
     let tty = &mut c.tty;
-    // The table of requests is not the table of clients: this reads no client by its ID.
+    // The store of requests is not the table of clients: this reads no client by its ID.
     if tty
         .flags
         .intersects(tty_flags::TTY_WAITFG | tty_flags::TTY_WAITBG)

@@ -684,7 +684,13 @@ extern "C-unwind" fn control_error_callback(
 
 /// Queue the command line of a control client.
 fn control_run_line(id: ClientId, text: &[u8]) {
-    match cmd_parse_bytes(text, None) {
+    let read_only = with_client(id, |c| c.flags.intersects(client_flag::READONLY)) == Some(true);
+    let input = cmd_parse_input::default();
+    if read_only {
+        // The parser sets NAME=value itself, before the commands are checked.
+        input.add_flags(cmd_parse_input_flags::CMD_PARSE_PARSEONLY);
+    }
+    match cmd_parse_bytes(text, Some(&input)) {
         Err(err) => {
             // The callback owns the text of the error.
             let item = cmdq_new_callback("control_error", move |item| control_error(item, &err));
@@ -692,8 +698,7 @@ fn control_run_line(id: ClientId, text: &[u8]) {
         }
         Ok(cmdlist) => {
             // A read-only client runs only read-only commands, as on the command line.
-            let read_only = with_client(id, |c| c.flags.intersects(client_flag::READONLY));
-            if read_only == Some(true) && !cmdlist.all_have(cmd_flag::CMD_READONLY) {
+            if read_only && !cmdlist.all_have(cmd_flag::CMD_READONLY) {
                 let item = cmdq_new_callback("control_read_only", control_read_only);
                 cmdq_append_id(Some(id), item);
             } else {

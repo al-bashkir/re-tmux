@@ -104,6 +104,25 @@ probe rep 'x\033[3by' 'xxxxy| 5,0 0-4 0001010000000'
 probe rep-none '\033[3by' 'y| 1,0 0-4 0001010000000'
 probe rep-wrap 'ab\033[99b' 'abbbbbbbbb|bbbbbbbbbb| 10,1 0-4 0001010000000'
 
+# The alternate screen keeps the cursor column when the pane becomes narrower:
+# at column 15 of 10, REP has 5 columns to the end of the next line.
+$TMUX new-session -d -s rep-past -x20 -y$H \
+    "stty raw -echo; printf '\\033[?1049h\\033[1;15Ha'; head -c1 >/dev/null; printf '\\033[1000b'; exec cat" || exit 1
+# wait_cursor WANT: wait until the cursor of the pane is at WANT.
+wait_cursor() {
+	n=0
+	while [ "$($TMUX display-message -p -t rep-past: '#{cursor_x},#{cursor_y}')" != "$1" ]; do
+		n=$((n + 1))
+		[ $n -gt 100 ] && { echo "FAIL rep-past: cursor is not at $1"; exit_status=1; break; }
+		sleep 0.1
+	done
+}
+wait_cursor 15,0
+$TMUX resize-window -t rep-past: -x$W -y$H || exit 1
+$TMUX send-keys -t rep-past: x
+wait_cursor 5,1
+$TMUX kill-session -t rep-past
+
 # Tab stops and the scroll region.
 probe tbc0 'a\tb\033[0g\r\t\tc' 'a~bc| 10,0 0-4 0001010000000'
 probe tbc3 '\033[3g\tx' '~x| 10,0 0-4 0001010000000'

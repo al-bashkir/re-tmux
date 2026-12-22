@@ -39,6 +39,7 @@
 //! it takes out of its owner for the parse.
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::compat::b64::{b64_ntop, b64_pton};
@@ -57,8 +58,8 @@ pub enum input_request_type {
     INPUT_REQUEST_QUEUE,
 }
 
-/// Request sent by a pane. It is in the table of requests (see `ServerState.requests`), in the list
-/// of its parser and, if a client is asked, in the list of that client.
+/// Request sent by a pane. It is in the store of requests (see `RequestStore`), and its parser
+/// lists its ID.
 pub struct input_request {
     /// The client that is asked (none for a reply that waits).
     c: Option<ClientId>,
@@ -174,7 +175,7 @@ pub struct input_ctx {
     ground_timer: Timer,
 
     /// The requests of the parser, the oldest first.
-    requests: Vec<RequestId>,
+    requests: BTreeSet<RequestId>,
     request_timer: Timer,
 
     /// All input received since we were last in the ground state. Sent to control clients on connection.
@@ -1121,7 +1122,7 @@ pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
         state: &INPUT_STATE_GROUND,
         owner,
         ground_timer: Timer::new(),
-        requests: Vec::new(),
+        requests: BTreeSet::new(),
         request_timer: Timer::new(),
         since_ground: Vec::new(),
     });
@@ -1147,7 +1148,7 @@ impl Drop for input_ctx {
     fn drop(&mut self) {
         // The requests of the parser go: out of the table and out of the list of their client.
         for id in std::mem::take(&mut self.requests) {
-            input_remove_request(id);
+            with_requests_mut(|store| store.remove(id));
         }
         // The timers delete their events when they are dropped with the parser.
 
@@ -1456,8 +1457,8 @@ fn input_reply_(ictx: &mut input_ctx, add: bool, args: std::fmt::Arguments) {
     let reply = args.to_string().into_bytes();
 
     if add && !ictx.requests.is_empty() {
-        let id = input_make_request(ictx, input_request_type::INPUT_REQUEST_QUEUE);
-        with_state(|st| st.requests.with_mut(id, |ir| ir.data = Some(reply)));
+        let type_ = input_request_type::INPUT_REQUEST_QUEUE;
+        input_make_request(ictx, type_, None, 0, Some(reply));
     } else {
         input_send_reply(ictx, &reply);
     }
@@ -2029,11 +2030,12 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
         Ok(input_csi_type::INPUT_CSI_REP) => {
             let mut n = input_get(ictx, 0, 1, 1);
             if n != -1 {
-                let sx = sctx.screen().grid().sx;
-                let mut m = sx - sctx.screen().cx;
+                let mut end = sctx.screen().grid().sx;
                 if sctx.screen().mode.intersects(mode_flag::MODE_WRAP) {
-                    m += sx;
+                    end *= 2;
                 }
+                // After a resize in the alternate screen the cursor can be past the last column.
+                let m = end.saturating_sub(sctx.screen().cx);
                 if n as u32 > m {
                     n = m as i32;
                 }
@@ -3825,51 +3827,72 @@ extern "C-unwind" fn input_request_timer_pane(_fd: c_int, _events: c_short, arg:
 fn input_request_timer_callback(ictx: &mut input_ctx) {
     let t = monotonic_ms();
 
-    for id in ictx.requests.clone() {
-        let Some(ir) = input_request_fields(id) else {
-            continue;
-        };
-        if ir.t >= t.saturating_sub(INPUT_REQUEST_TIMEOUT) {
-            continue;
+    // The oldest request is the first one, so the first that is not too old ends the walk.
+    let too_old = |ir: &input_request| ir.t < t.saturating_sub(INPUT_REQUEST_TIMEOUT);
+    while let Some(ir) = input_take_first_request(ictx, too_old) {
+        if let Some(data) = ir.data {
+            input_send_reply(ictx, &data);
         }
-        if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
-            input_send_queued_reply(ictx, id);
-        }
-        input_free_request_in(ictx, id);
     }
     if !ictx.requests.is_empty() {
         input_start_request_timer(ictx);
     }
 }
 
-/// The fields of a request that a reader needs (a copy: the request is not borrowed).
-#[derive(Clone, Copy)]
-struct InputRequestFields {
-    type_: input_request_type,
-    idx: i32,
-    t: u64,
-    end: input_end_type,
-    owner: InputOwner,
+/// The input requests of all the parsers, with an index of those that wait for a client. A
+/// request comes and goes in a time that does not grow with the number of requests: a pane can
+/// make thousands of them at once.
+pub struct RequestStore {
+    requests: BTreeMap<RequestId, input_request>,
+    /// The requests that ask a client. The IDs only grow, so those of one client are in the order
+    /// in which they were made.
+    clients: BTreeSet<(ClientId, RequestId)>,
 }
 
-fn input_request_fields(id: RequestId) -> Option<InputRequestFields> {
-    with_state(|st| {
-        st.requests.with(id, |ir| InputRequestFields {
-            type_: ir.type_,
-            idx: ir.idx,
-            t: ir.t,
-            end: ir.end,
-            owner: ir.owner,
-        })
-    })
-}
-
-/// Send the reply that the request `id` holds (type `INPUT_REQUEST_QUEUE`).
-fn input_send_queued_reply(ictx: &input_ctx, id: RequestId) {
-    let data = with_state(|st| st.requests.with_mut(id, |ir| ir.data.take())).flatten();
-    if let Some(data) = data {
-        input_send_reply(ictx, &data);
+impl RequestStore {
+    pub const fn new() -> Self {
+        Self {
+            requests: BTreeMap::new(),
+            clients: BTreeSet::new(),
+        }
     }
+
+    fn insert(&mut self, id: RequestId, ir: input_request) {
+        if let Some(c) = ir.c {
+            self.clients.insert((c, id));
+        }
+        self.requests.insert(id, ir);
+    }
+
+    fn remove(&mut self, id: RequestId) -> Option<input_request> {
+        let ir = self.requests.remove(&id)?;
+        if let Some(c) = ir.c {
+            self.clients.remove(&(c, id));
+        }
+        Some(ir)
+    }
+
+    /// The oldest request that waits for a reply of a client.
+    fn first_of_client(&self, c: ClientId) -> Option<(RequestId, &input_request)> {
+        let first = (c, RequestId(0));
+        let &(owner, id) = self.clients.range(first..).next()?;
+        (owner == c).then_some(())?;
+        Some((id, self.requests.get(&id)?))
+    }
+}
+
+/// Take the oldest request of a parser out of the parser and the store, if `test` is true for it.
+fn input_take_first_request(
+    ictx: &mut input_ctx,
+    test: impl FnOnce(&input_request) -> bool,
+) -> Option<input_request> {
+    let id = *ictx.requests.first()?;
+    let ir = with_requests_mut(|store| {
+        let take = store.requests.get(&id).is_some_and(test);
+        take.then(|| store.remove(id)).flatten()
+    })?;
+    ictx.requests.remove(&id);
+    Some(ir)
 }
 
 /// Start the request timer.
@@ -3883,63 +3906,44 @@ fn input_start_request_timer(ictx: &input_ctx) {
     ictx.request_timer.add(Some(&tv));
 }
 
-/// Create a request.
-fn input_make_request(ictx: &mut input_ctx, type_: input_request_type) -> RequestId {
+/// Create a request to the client `c`, or a reply (`data`) that waits for the requests before it.
+fn input_make_request(
+    ictx: &mut input_ctx,
+    type_: input_request_type,
+    c: Option<ClientId>,
+    idx: i32,
+    data: Option<Vec<u8>>,
+) {
     let id = take_next_request_id();
-    let ir = Box::new(input_request {
-        c: None,
+    let ir = input_request {
+        c,
         owner: ictx.owner,
         type_,
-        idx: 0,
+        idx,
         t: monotonic_ms(),
-        end: input_end_type::INPUT_END_ST,
-        data: None,
-    });
-    with_state(|st| st.requests.insert(id, ir, 0));
+        end: ictx.input_end,
+        data,
+    };
+    with_requests_mut(|store| store.insert(id, ir));
 
-    ictx.requests.push(id);
+    ictx.requests.insert(id);
     if ictx.requests.len() == 1 {
         input_start_request_timer(ictx);
     }
-
-    id
-}
-
-/// Take a request out of the table and out of the list of its client (not out of the list of its
-/// parser).
-fn input_remove_request(id: RequestId) -> Option<Removed<input_request>> {
-    with_state(|st| st.requests.remove(id))
-}
-
-/// The requests that wait for a reply of a client, the oldest first (the IDs only grow, so their
-/// order is the order in which the requests were made).
-fn input_client_requests(cid: ClientId) -> Vec<RequestId> {
-    let mut list = Vec::new();
-    with_state(|st| {
-        let mut after = None;
-        while let Some(id) = st.requests.next_live(after) {
-            if st.requests.with(id, |ir| ir.c == Some(cid)) == Some(true) {
-                list.push(id);
-            }
-            after = Some(id);
-        }
-    });
-    list
 }
 
 /// True if a request waits for a reply of the client.
 pub fn input_client_has_requests(cid: ClientId) -> bool {
-    !input_client_requests(cid).is_empty()
+    with_requests(|store| store.first_of_client(cid).is_some())
 }
 
-/// Free a request. The caller has no reference to the parser (the callers that have one use
-/// `input_free_request_in`).
+/// Free a request. The caller has no reference to the parser.
 fn input_free_request(id: RequestId) {
-    let Some(ir) = input_remove_request(id) else {
-        return;
-    };
-    let owner = ir.borrow().owner;
-    input_with_owner(owner, |ictx| ictx.requests.retain(|r| *r != id));
+    if let Some(ir) = with_requests_mut(|store| store.remove(id)) {
+        input_with_owner(ir.owner, |ictx| {
+            ictx.requests.remove(&id);
+        });
+    }
 }
 
 /// The client that a request of a pane in the window `w` goes to: of the clients that are attached,
@@ -3972,13 +3976,6 @@ fn input_request_client(w: Option<WindowId>) -> Option<ClientId> {
     best.map(|(cid, _)| cid)
 }
 
-/// Free a request of the parser that the caller holds.
-fn input_free_request_in(ictx: &mut input_ctx, id: RequestId) {
-    if input_remove_request(id).is_some() {
-        ictx.requests.retain(|r| *r != id);
-    }
-}
-
 /// Add a request.
 fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) -> i32 {
     let Some(pane) = ictx.pane() else {
@@ -3988,15 +3985,7 @@ fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) 
         return -1;
     };
 
-    let id = input_make_request(ictx, type_);
-    let end = ictx.input_end;
-    with_state(|st| {
-        st.requests.with_mut(id, |ir| {
-            ir.c = Some(client_id);
-            ir.idx = idx;
-            ir.end = end;
-        })
-    });
+    input_make_request(ictx, type_, Some(client_id), idx, None);
 
     with_client_tty(client_id, |tty| match type_ {
         input_request_type::INPUT_REQUEST_PALETTE => {
@@ -4013,12 +4002,12 @@ fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) 
 }
 
 /// Handle a palette reply.
-fn input_request_palette_reply(ictx: &mut input_ctx, ir: InputRequestFields, idx: i32, c: i32) {
+fn input_request_palette_reply(ictx: &mut input_ctx, ir: &input_request, idx: i32, c: i32) {
     input_osc_colour_reply(ictx, false, 4, idx, c, ir.end);
 }
 
 /// Handle a clipboard reply.
-fn input_request_clipboard_reply(ir: InputRequestFields, buf: &[u8], clip: u8) {
+fn input_request_clipboard_reply(ir: &input_request, buf: &[u8], clip: u8) {
     let state = options_global_number("get-clipboard");
     if state == 0 || state == 1 {
         return;
@@ -4048,63 +4037,57 @@ pub fn input_request_reply(c: ClientId, reply: InputReply<'_>) {
         InputReply::Palette { .. } => input_request_type::INPUT_REQUEST_PALETTE,
         InputReply::Clipboard { .. } => input_request_type::INPUT_REQUEST_CLIPBOARD,
     };
-    let mut found: Option<(RequestId, InputRequestFields)> = None;
 
     // Requests of the client before the one that is answered are dropped.
-    for id in input_client_requests(c) {
-        let Some(ir) = input_request_fields(id) else {
-            continue;
+    let (found, owner) = loop {
+        let Some((id, owner, answered)) = with_requests(|store| {
+            let (id, ir) = store.first_of_client(c)?;
+            let answered = ir.type_ == type_
+                && match reply {
+                    InputReply::Palette { idx, .. } => idx == ir.idx,
+                    InputReply::Clipboard { .. } => true,
+                };
+            Some((id, ir.owner, answered))
+        }) else {
+            return;
         };
-        if ir.type_ != type_ {
-            input_free_request(id);
-            continue;
+        if answered {
+            break (id, owner);
         }
-        if let InputReply::Palette { idx, .. } = reply {
-            if idx != ir.idx {
-                input_free_request(id);
-                continue;
-            }
-            found = Some((id, ir));
-            break;
-        }
-        found = Some((id, ir));
-        break;
-    }
-    let Some((found, found_fields)) = found else {
-        return;
+        input_free_request(id);
     };
     // The parser that holds a request is alive: it frees its requests when it goes. The caller runs
-    // no code of a parser, and a table is not open.
-    input_with_owner(found_fields.owner, |ictx| {
+    // no code of a parser, and the store is not open.
+    input_with_owner(owner, |ictx| {
         // Send the queued replies before it, then its own reply and the queued
         // replies that follow it.
         let mut complete = false;
-        for id in ictx.requests.clone() {
-            let Some(ir) = input_request_fields(id) else {
-                continue;
-            };
-            if complete && ir.type_ != input_request_type::INPUT_REQUEST_QUEUE {
+        while let Some(&id) = ictx.requests.first() {
+            let Some(ir) = input_take_first_request(ictx, |ir| {
+                !complete || ir.type_ == input_request_type::INPUT_REQUEST_QUEUE
+            }) else {
                 break;
-            }
-            if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
-                input_send_queued_reply(ictx, id);
+            };
+            if let Some(data) = ir.data {
+                input_send_reply(ictx, &data);
             } else if id == found {
                 match reply {
-                    InputReply::Palette { idx, c } => input_request_palette_reply(ictx, ir, idx, c),
+                    InputReply::Palette { idx, c } => {
+                        input_request_palette_reply(ictx, &ir, idx, c);
+                    }
                     InputReply::Clipboard { buf, clip } => {
-                        input_request_clipboard_reply(ir, buf, clip);
+                        input_request_clipboard_reply(&ir, buf, clip);
                     }
                 }
                 complete = true;
             }
-            input_free_request_in(ictx, id);
         }
     });
 }
 
 /// Cancel pending requests for client.
 pub fn input_cancel_requests(c: ClientId) {
-    for id in input_client_requests(c) {
+    while let Some(id) = with_requests(|store| Some(store.first_of_client(c)?.0)) {
         input_free_request(id);
     }
 }

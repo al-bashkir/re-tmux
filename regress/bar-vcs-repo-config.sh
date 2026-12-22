@@ -149,6 +149,31 @@ $TMUX set -g @bar-git-no-repo-message lazy || fail "set failed"
 wait_row "a partial clone that misses an object does not show the message" " lazy"
 no_marker "git ran the ssh command of the repository"
 
+# The same clone, whose config allows ssh by name (this wins over protocol.allow).
+cp -R "$L" "$D/allow" || exit 1
+g "$D/allow" config protocol.ssh.allow always || exit 1
+$TMUX new-window -c "$D/allow" cat || fail "new-window failed"
+$TMUX set -g @bar-git-no-repo-message allow || fail "set failed"
+wait_row "a partial clone that allows ssh does not show the message" " allow"
+no_marker "git ran the ssh command that the repository allows"
+
+# A filter whose name is not valid UTF-8, with a server in a UTF-8 locale.
+B=$D/bytes
+mkdir "$B" || exit 1
+g "$B" init -q -b main || exit 1
+echo b >"$B/b"
+g "$B" add b || exit 1
+g "$B" commit -q -m b || exit 1
+name=$(printf 'x\377y')
+printf '[filter "%s"]\n\tclean = "touch %s; cat"\n' "$name" "'$M'" >>"$B/.git/config"
+echo "b filter=$name" >"$B/.git/info/attributes"
+touch -d 2001-01-01 "$B/b" || exit 1
+
+$TMUX set-environment -g LC_ALL C.UTF-8 || fail "set-environment failed"
+$TMUX new-window -c "$B" cat || fail "new-window failed"
+wait_row "a repository with a filter name of other bytes is not clean" " ✓ main"
+no_marker "git ran a filter whose name is not valid UTF-8"
+
 # A filter whose name has a =, which -c cannot carry: the word shows the no repository message.
 E=$D/equals
 mkdir "$E" || exit 1
