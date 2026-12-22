@@ -395,17 +395,10 @@ fn screen_write_cell_is_single(gc: &grid_cell) -> bool {
             .intersects(grid_flag::CLEARED | grid_flag::PADDING | grid_flag::TAB)
 }
 
-/// Redraw the lines that changed while the pane was in sync mode. Nothing happens if no line
-/// changed, or if the pane is gone.
+/// Send what was held back while the pane was in sync mode: the scroll, then the lines that
+/// changed. Nothing happens if no line changed, or if the pane is gone.
 fn screen_write_flush_dirty(id: PaneId) {
-    // The list goes out of the pane, so no scope of the table is open while the lines are drawn.
-    // The draw does not read the list: the pane is not in sync mode (the callers cleared it).
-    let dirty = with_state(|st| {
-        st.panes
-            .with_mut_any(id, |wp| std::mem::take(&mut wp.sync_dirty))
-    })
-    .unwrap_or_default();
-    if dirty.is_empty() {
+    if with_state(|st| st.panes.with_any(id, |wp| wp.sync.dirty.is_empty())) != Some(false) {
         return;
     }
     // The list was not empty, so the pane was there. It stays while the context lives: the draw
@@ -418,12 +411,23 @@ fn screen_write_flush_dirty(id: PaneId) {
     let mut lines = 0;
 
     ctx.initctx(&mut ttyctx, 1, 1);
+    ctx.sync_apply_scroll(&mut ttyctx);
+
+    // The list goes out of the pane, so no scope of the table is open while the lines are drawn.
+    // The draw does not read the list: the pane is not in sync mode (the callers cleared it).
+    let dirty = with_state(|st| {
+        st.panes
+            .with_mut_any(id, |wp| std::mem::take(&mut wp.sync.dirty))
+    })
+    .unwrap_or_default();
 
     let (_, sy) = ctx.size();
-    for y in 0..sy {
-        if dirty.get(y as usize) == Some(&1) {
-            ctx.redraw_line(&mut ttyctx, y);
-            lines += 1;
+    if !ctx.pane_has_flags(window_pane_flags::PANE_REDRAW) {
+        for y in 0..sy {
+            if dirty.get(y as usize) == Some(&1) {
+                ctx.redraw_line(&mut ttyctx, y);
+                lines += 1;
+            }
         }
     }
     log_debug!(
@@ -435,27 +439,84 @@ fn screen_write_flush_dirty(id: PaneId) {
     screen_write_clear_dirty(id);
 }
 
-/// Clear any dirty lines of a pane (live or closed). A pane that is gone has none. No server code
-/// runs in the scope: the free of the list.
+/// Clear what a pane (live or closed) holds back for sync mode. A pane that is gone has nothing.
+/// No server code runs in the scope: the free of the list.
 pub fn screen_write_clear_dirty(id: PaneId) {
-    with_state(|st| st.panes.with_mut_any(id, |wp| wp.sync_dirty = Vec::new()));
+    with_state(|st| {
+        st.panes
+            .with_mut_any(id, |wp| wp.sync = SyncPending::default())
+    });
 }
 
-/// Mark the `ny` lines from `y` of a screen of `sy` lines as changed in the dirty list `dirty`
-/// (empty: no line changed yet). The caller checks that `y < sy` and `ny != 0`. A list for a screen
-/// of another size is no use: then all lines are marked.
-fn screen_write_mark_dirty(dirty: &mut Vec<u8>, sy: u32, mut y: u32, mut ny: u32) {
-    ny = ny.min(sy - y);
-    if dirty.len() != sy as usize {
-        if !dirty.is_empty() {
-            y = 0;
-            ny = sy;
+/// What a pane in sync mode has to send to the terminals when the update ends.
+#[derive(Default)]
+pub struct SyncPending {
+    /// The lines (one byte each, 1 for dirty) that changed: empty if none changed, else one byte
+    /// for each line of the screen at the first change.
+    dirty: Vec<u8>,
+    /// The number of lines that the region `rupper` to `rlower` has to scroll up, with the
+    /// background `bg`.
+    scrolled: u32,
+    rupper: u32,
+    rlower: u32,
+    bg: u32,
+}
+
+impl SyncPending {
+    /// Make the dirty list fit a screen of `sy` lines. A list for a screen of another size is no
+    /// use: then all lines are marked and nothing is scrolled.
+    fn allocate(&mut self, sy: u32) {
+        if self.dirty.len() != sy as usize {
+            let had = !self.dirty.is_empty();
+            if had {
+                self.scrolled = 0;
+            }
+            self.dirty = vec![u8::from(had); sy as usize];
         }
-        *dirty = vec![0; sy as usize];
     }
-    if let Some(lines) = dirty.get_mut(y as usize..(y + ny) as usize) {
-        lines.fill(1);
+
+    /// Mark the lines `from` to `to` (not included) as changed. Lines past the end are cut.
+    fn mark(&mut self, from: u32, to: u32) {
+        let to = (to as usize).min(self.dirty.len());
+        if let Some(lines) = self.dirty.get_mut(from as usize..to) {
+            lines.fill(1);
+        }
     }
+
+    /// Hold back a scroll up by `n` lines of the region `rupper` to `rlower` of a screen of `sy`
+    /// lines. The region is in the screen and `n` is less than its height.
+    fn scroll(&mut self, sy: u32, n: u32, rupper: u32, rlower: u32, bg: u32) {
+        self.allocate(sy);
+        if self.scrolled != 0 && (self.rupper, self.rlower, self.bg) != (rupper, rlower, bg) {
+            self.mark(0, sy);
+            self.scrolled = 0;
+            return;
+        }
+
+        // Keep the dirty lines aligned with the scrolled grid.
+        if let Some(region) = self.dirty.get_mut(rupper as usize..=rlower as usize) {
+            region.copy_within(n as usize.., 0);
+        }
+        self.mark(rlower + 1 - n, rlower + 1);
+
+        (self.rupper, self.rlower, self.bg) = (rupper, rlower, bg);
+        self.scrolled = self.scrolled.saturating_add(n);
+        if self.scrolled > rlower - rupper {
+            self.mark(rupper, rlower + 1);
+            self.scrolled = 0;
+        }
+    }
+}
+
+/// Redraw the lines that a scroll held back in sync mode moved, for a client that cannot scroll
+/// them itself: they are marked dirty, and the flush draws them for all clients.
+pub fn screen_write_sync_redraw(id: PaneId) {
+    with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            let (rupper, rlower) = (wp.sync.rupper, wp.sync.rlower);
+            wp.sync.mark(rupper, rlower.saturating_add(1));
+        })
+    });
 }
 
 /// The tty context of a write, and the redraw of lines.
@@ -1370,7 +1431,8 @@ impl screen_write_ctx<'_> {
                 // No server code runs in the scope.
                 with_state(|st| {
                     st.panes.with_mut_any(id, |p| {
-                        screen_write_mark_dirty(&mut p.sync_dirty, sy, y, ny);
+                        p.sync.allocate(sy);
+                        p.sync.mark(y, y.saturating_add(ny));
                     })
                 });
             }
@@ -3026,6 +3088,81 @@ impl screen_write_ctx<'_> {
         true
     }
 
+    /// Hold back the collected scrolling of a pane in sync mode until the update ends.
+    fn sync_scroll_dirty(&self) {
+        let (_, sy) = self.size();
+        let s = self.screen();
+        let (rupper, rlower) = (s.rupper, s.rlower);
+        let ry = rlower + 1 - rupper;
+        let n = self.scrolled.min(ry);
+        let Some(id) = self.pane else {
+            return;
+        };
+        if n == ry || rlower >= sy || self.pane_scrollbar_overlay_visible() {
+            self.should_draw_lines(rupper, ry);
+            return;
+        }
+        if self.pane_has_flags(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_DROP) {
+            return;
+        }
+        let bg = self.bg;
+        with_state(|st| {
+            st.panes
+                .with_mut_any(id, |p| p.sync.scroll(sy, n, rupper, rlower, bg))
+        });
+        self.pane_scrollbar_redraw();
+    }
+
+    /// Send the scroll that was held back to the terminals.
+    fn sync_apply_scroll(&self, ttyctx: &mut tty_ctx) {
+        let Some(id) = self.pane else {
+            return;
+        };
+        let (_, sy) = self.size();
+        let Some((n, rupper, rlower, bg)) = with_state(|st| {
+            st.panes.with_mut_any(id, |wp| {
+                let n = std::mem::take(&mut wp.sync.scrolled);
+                (n, wp.sync.rupper, wp.sync.rlower, wp.sync.bg)
+            })
+        }) else {
+            return;
+        };
+        if n == 0 || self.pane_has_flags(window_pane_flags::PANE_REDRAW) {
+            return;
+        }
+        // The screen got another size, or the pane cannot be scrolled now: draw the lines.
+        let fits = rlower < sy && rupper <= rlower;
+        if !fits
+            || ttyctx
+                .flags
+                .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
+            || self.pane_scrollbar_overlay_visible()
+        {
+            let (from, to) = if fits { (rupper, rlower + 1) } else { (0, sy) };
+            with_state(|st| st.panes.with_mut_any(id, |wp| wp.sync.mark(from, to)));
+            return;
+        }
+
+        log_debug!(
+            "screen_write_sync_apply_scroll: %{} scroll of {n} (region {rupper}-{rlower})",
+            id.0
+        );
+
+        // C also cuts orlower for a pane that reaches below the window here; such a pane is
+        // obscured.
+        let target = ttyctx.target;
+        let (orupper, orlower) = (ttyctx.orupper, ttyctx.orlower);
+        ttyctx.target = TtyTarget::PaneSync(id);
+        (ttyctx.orupper, ttyctx.orlower) = (rupper, rlower);
+        ttyctx.data = tty_ctx_data::N(n);
+        ttyctx.bg = bg;
+        self.tty_send(tty_cmd_scrollup, ttyctx);
+
+        ttyctx.target = target;
+        (ttyctx.orupper, ttyctx.orlower) = (orupper, orlower);
+        ttyctx.data = tty_ctx_data::N(0);
+    }
+
     /// Flush a collected line: every item is written in the parts of the line that are visible,
     /// not covered by a floating pane. Returns the number of items written. The positions of C
     /// are mixed window and pane columns, the ranges here are pane columns (`visible_ranges`).
@@ -3107,13 +3244,11 @@ impl screen_write_ctx<'_> {
             return;
         }
         if self.screen().mode.intersects(mode_flag::MODE_SYNC) {
-            // Mark the lines that have changed (all the scroll region if it scrolled, as C
-            // d33d5b7de8 does later) so that they are drawn when the sync stops.
+            // Keep the scrolling and mark the lines that have changed so that they are sent when
+            // the sync stops.
             let (_, sy) = self.size();
             if self.scrolled != 0 {
-                let s = self.screen();
-                let (rupper, rlower) = (s.rupper, s.rlower);
-                self.should_draw_lines(rupper, rlower + 1 - rupper);
+                self.sync_scroll_dirty();
             }
             for y in 0..sy {
                 let has_items = self
@@ -4023,7 +4158,7 @@ mod tests {
         assert!(ctx.pane_in_sync());
         // The line is not drawn: it is marked.
         assert!(!ctx.should_draw_lines(1, 1));
-        let dirty = || with_state(|st| st.panes.with_any(id, |p| p.sync_dirty.clone()));
+        let dirty = || with_state(|st| st.panes.with_any(id, |p| p.sync.dirty.clone()));
         assert_eq!(dirty(), Some(vec![0, 1]));
 
         // The stop takes the list out of the pane, and starts a context to draw the line: a scope
@@ -4035,23 +4170,44 @@ mod tests {
 
     #[test]
     fn the_dirty_list_marks_the_lines_that_changed() {
-        let mut dirty = Vec::new();
-        screen_write_mark_dirty(&mut dirty, 5, 1, 2);
-        assert_eq!(dirty, [0, 1, 1, 0, 0]);
+        let mut sync = SyncPending::default();
+        sync.allocate(5);
+        sync.mark(1, 3);
+        assert_eq!(sync.dirty, [0, 1, 1, 0, 0]);
         // A range past the last line is cut.
-        screen_write_mark_dirty(&mut dirty, 5, 4, 9);
-        assert_eq!(dirty, [0, 1, 1, 0, 1]);
+        sync.mark(4, 13);
+        assert_eq!(sync.dirty, [0, 1, 1, 0, 1]);
     }
 
     #[test]
     fn a_dirty_list_for_another_height_marks_all_lines() {
-        let mut dirty = vec![1, 0, 0];
-        screen_write_mark_dirty(&mut dirty, 5, 4, 1);
-        assert_eq!(dirty, [1; 5]);
-        // An empty list is made for the height, and only the range is marked.
-        let mut dirty = Vec::new();
-        screen_write_mark_dirty(&mut dirty, 3, 2, 1);
-        assert_eq!(dirty, [0, 0, 1]);
+        let mut sync = SyncPending {
+            dirty: vec![1, 0, 0],
+            scrolled: 1,
+            ..Default::default()
+        };
+        sync.allocate(5);
+        assert_eq!(sync.dirty, [1; 5]);
+        assert_eq!(sync.scrolled, 0);
+    }
+
+    #[test]
+    fn a_held_scroll_moves_the_dirty_lines_with_the_grid() {
+        let mut sync = SyncPending::default();
+        sync.allocate(5);
+        sync.mark(3, 4);
+        sync.scroll(5, 1, 1, 4, 8);
+        assert_eq!(sync.dirty, [0, 0, 1, 0, 1]);
+        assert_eq!(sync.scrolled, 1);
+        // As many lines as the region has: draw the region, scroll nothing.
+        sync.scroll(5, 3, 1, 4, 8);
+        assert_eq!(sync.dirty, [0, 1, 1, 1, 1]);
+        assert_eq!(sync.scrolled, 0);
+        // Another region while a scroll is held back: draw all.
+        sync.scroll(5, 1, 1, 4, 8);
+        sync.scroll(5, 1, 0, 4, 8);
+        assert_eq!(sync.dirty, [1; 5]);
+        assert_eq!(sync.scrolled, 0);
     }
 
     #[test]

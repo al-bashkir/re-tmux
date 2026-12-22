@@ -2067,6 +2067,7 @@ impl TtyTarget {
                         .with_mut_any(id, |wp| wp.flags |= window_pane_flags::PANE_REDRAW)
                 });
             }
+            TtyTarget::PaneSync(id) => screen_write_sync_redraw(id),
             #[cfg(feature = "sixel")]
             TtyTarget::PaneImage(_) => {}
         }
@@ -2078,7 +2079,7 @@ impl TtyTarget {
     fn set_client(self, ctx: &mut tty_ctx, c: &client) -> i32 {
         match self {
             TtyTarget::None => 0,
-            TtyTarget::Pane(id) => screen_write_set_client(id, ctx, c),
+            TtyTarget::Pane(id) | TtyTarget::PaneSync(id) => screen_write_set_client(id, ctx, c),
             #[cfg(feature = "sixel")]
             TtyTarget::PaneImage(id) => tty_image_set_client(id, ctx, c),
         }

@@ -1642,9 +1642,8 @@ struct window_pane {
     resize_queue: VecDeque<window_pane_resize>,
     resize_timer: Timer,
     sync_timer: Timer,
-    /// The lines (one byte each, 1 for dirty) that were changed while the pane was in sync mode:
-    /// empty if none changed, else one byte for each line of the screen at the first change.
-    sync_dirty: Vec<u8>,
+    /// What changed while the pane was in sync mode.
+    sync: screen_write::SyncPending,
 
     /// The input parser of the pty of the pane. The pane drops it in `window_pane_destroy`, before
     /// the pane itself goes (its drop writes to the pane).
@@ -2295,6 +2294,9 @@ enum TtyTarget {
     None,
     /// A pane, drawn by the screen writer.
     Pane(PaneId),
+    /// A pane, for the scroll that sync mode held back: where a command would redraw the pane,
+    /// the lines of the region are only marked, and drawn by the flush.
+    PaneSync(PaneId),
     /// A pane, for the image commands: they have no redraw.
     #[cfg(feature = "sixel")]
     PaneImage(PaneId),

@@ -2163,7 +2163,7 @@ impl window_pane {
             resize_queue: VecDeque::new(),
             resize_timer: Timer::new(),
             sync_timer: Timer::new(),
-            sync_dirty: Vec::new(),
+            sync: SyncPending::default(),
             ictx: None,
             cached_gc: grid_cell::ZERO,
             cached_active_gc: grid_cell::ZERO,
