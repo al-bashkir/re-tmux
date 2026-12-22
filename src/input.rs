@@ -51,7 +51,7 @@ use crate::*;
 
 /// Type of request to client.
 #[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord)]
 pub enum input_request_type {
     INPUT_REQUEST_PALETTE,
     INPUT_REQUEST_CLIPBOARD,
@@ -3104,8 +3104,7 @@ fn input_osc_colour_format(n: u32, idx: i32, c: i32, end: input_end_type) -> Opt
         String::new()
     };
 
-    let reply =
-        format!("\x1b]{n};{entry}rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{end}");
+    let reply = format!("\x1b]{n};{entry}rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{end}");
     Some(reply.into_bytes())
 }
 
@@ -3932,9 +3931,8 @@ fn input_request_timer_callback(ictx: &mut input_ctx) {
     let t = monotonic_ms();
 
     // The oldest request is the first one, so the first that still waits ends the walk.
-    let done = |ir: &input_request| {
-        ir.data.is_some() || t.saturating_sub(ir.t) >= INPUT_REQUEST_TIMEOUT
-    };
+    let done =
+        |ir: &input_request| ir.data.is_some() || t.saturating_sub(ir.t) >= INPUT_REQUEST_TIMEOUT;
     while let Some(ir) = input_take_first_request(ictx, done) {
         if let Some(data) = ir.data {
             input_send_reply(ictx, &data);
@@ -3950,9 +3948,9 @@ fn input_request_timer_callback(ictx: &mut input_ctx) {
 /// make thousands of them at once.
 pub struct RequestStore {
     requests: BTreeMap<RequestId, input_request>,
-    /// The requests that ask a client. The IDs only grow, so those of one client are in the order
-    /// in which they were made.
-    clients: BTreeSet<(ClientId, RequestId)>,
+    /// The requests that ask a client, by client and type. The IDs only grow, so those of one
+    /// client and type are in the order in which they were made.
+    clients: BTreeSet<(ClientId, input_request_type, RequestId)>,
 }
 
 impl RequestStore {
@@ -3965,7 +3963,7 @@ impl RequestStore {
 
     fn insert(&mut self, id: RequestId, ir: input_request) {
         if let Some(c) = ir.c {
-            self.clients.insert((c, id));
+            self.clients.insert((c, ir.type_, id));
         }
         self.requests.insert(id, ir);
     }
@@ -3973,7 +3971,7 @@ impl RequestStore {
     fn remove(&mut self, id: RequestId) -> Option<input_request> {
         let ir = self.requests.remove(&id)?;
         if let Some(c) = ir.c {
-            self.clients.remove(&(c, id));
+            self.clients.remove(&(c, ir.type_, id));
         }
         Some(ir)
     }
@@ -3982,18 +3980,29 @@ impl RequestStore {
     fn answer(&mut self, id: RequestId, data: Vec<u8>) {
         if let Some(ir) = self.requests.get_mut(&id) {
             if let Some(c) = ir.c.take() {
-                self.clients.remove(&(c, id));
+                self.clients.remove(&(c, ir.type_, id));
             }
             ir.data = Some(data);
         }
     }
 
-    /// The oldest request that waits for a reply of a client.
-    fn first_of_client(&self, c: ClientId) -> Option<(RequestId, &input_request)> {
-        let first = (c, RequestId(0));
-        let &(owner, id) = self.clients.range(first..).next()?;
-        (owner == c).then_some(())?;
+    /// The oldest request of the type that waits for a reply of a client.
+    fn first_of_client(
+        &self,
+        c: ClientId,
+        type_: input_request_type,
+    ) -> Option<(RequestId, &input_request)> {
+        let first = (c, type_, RequestId(0));
+        let &(owner, found, id) = self.clients.range(first..).next()?;
+        (owner == c && found == type_).then_some(())?;
         Some((id, self.requests.get(&id)?))
+    }
+
+    /// A request that waits for a reply of a client, of any type.
+    fn any_of_client(&self, c: ClientId) -> Option<RequestId> {
+        let first = (c, input_request_type::INPUT_REQUEST_PALETTE, RequestId(0));
+        let &(owner, _, id) = self.clients.range(first..).next()?;
+        (owner == c).then_some(id)
     }
 }
 
@@ -4056,7 +4065,7 @@ fn input_make_request(
 
 /// True if a request waits for a reply of the client.
 pub fn input_client_has_requests(cid: ClientId) -> bool {
-    with_requests(|store| store.first_of_client(cid).is_some())
+    with_requests(|store| store.any_of_client(cid).is_some())
 }
 
 /// Free a request and send the replies that waited for it. The caller has no reference to the
@@ -4156,15 +4165,15 @@ pub fn input_request_reply(c: ClientId, reply: InputReply<'_>) {
         InputReply::Clipboard { .. } => input_request_type::INPUT_REQUEST_CLIPBOARD,
     };
 
-    // Requests of the client before the one that is answered are dropped.
+    // Requests of the same type before the one that is answered are dropped. Those of the other
+    // type stay: the replies can come in either order.
     let (id, owner, end) = loop {
         let Some((id, owner, end, answered)) = with_requests(|store| {
-            let (id, ir) = store.first_of_client(c)?;
-            let answered = ir.type_ == type_
-                && match reply {
-                    InputReply::Palette { idx, .. } => idx == ir.idx,
-                    InputReply::Clipboard { .. } => true,
-                };
+            let (id, ir) = store.first_of_client(c, type_)?;
+            let answered = match reply {
+                InputReply::Palette { idx, .. } => idx == ir.idx,
+                InputReply::Clipboard { .. } => true,
+            };
             Some((id, ir.owner, ir.end, answered))
         }) else {
             return;
@@ -4200,7 +4209,7 @@ fn input_flush_queue(ictx: &mut input_ctx) {
 
 /// Cancel pending requests for client.
 pub fn input_cancel_requests(c: ClientId) {
-    while let Some(id) = with_requests(|store| Some(store.first_of_client(c)?.0)) {
+    while let Some(id) = with_requests(|store| store.any_of_client(c)) {
         input_free_request(id);
     }
 }
