@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the scene of a menu with no border lines is smaller since 3.9.
 
 # Exercise drawing of window menus in the screen-redraw.c scene. Menus are
 # window-owned and drawn as REDRAW_MENU spans over panes. Captures use -e so

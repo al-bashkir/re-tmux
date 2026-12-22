@@ -487,12 +487,6 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if menu.items.is_empty() {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
-    let Some((px, py)) =
-        cmd_display_menu_get_menu_pos(tc, item, args, menu.width + 4, menu.items.len() as u32 + 2)
-    else {
-        return cmd_retval::CMD_RETURN_NORMAL;
-    };
-
     if let Some(value) = args.flag_values(b'b').last().and_then(args_value::as_bytes)
         && let Some(sid) = target.s
     {
@@ -503,7 +497,17 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
+    } else if let Some(n) = target
+        .w
+        .and_then(|w| OptionsSource::Window(w).number("menu-border-lines"))
+        && let Ok(value) = box_lines::try_from(n as i32)
+    {
+        lines = value;
     }
+    let (sx, sy) = menu.size(lines);
+    let Some((px, py)) = cmd_display_menu_get_menu_pos(tc, item, args, sx, sy) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
     if args.has(b'O') {
         flags |= menu_flags::MENU_STAYOPEN;

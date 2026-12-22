@@ -2154,15 +2154,12 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
         line,
     };
 
-    #[expect(
-        clippy::manual_midpoint,
-        reason = "not really being used as midpoint calculation"
-    )]
-    if x >= (menu.width + 4) / 2 {
-        x -= (menu.width + 4) / 2;
-    } else {
-        x = 0;
-    }
+    let lines = pane_window_id(pane)
+        .and_then(|w| OptionsSource::Window(w).number("menu-border-lines"))
+        .and_then(|n| box_lines::try_from(n as i32).ok())
+        .unwrap_or(box_lines::BOX_LINES_DEFAULT);
+    let (sx, _) = menu.size(lines);
+    x = x.saturating_sub(sx / 2);
     // The menu is in window positions: the position is relative to the pane.
     x = x.wrapping_add(xoff);
     let y = y.wrapping_add(yoff);
@@ -2174,7 +2171,7 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
         x,
         y,
         client,
-        box_lines::BOX_LINES_DEFAULT,
+        lines,
         None,
         None,
         None,

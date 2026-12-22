@@ -1386,7 +1386,22 @@ struct MenuEntry {
 struct menu {
     title: Vec<u8>,
     items: Vec<MenuEntry>,
+    /// The widest of the title and of the items.
     width: u32,
+    /// The widest item: the width of a menu with no border lines.
+    item_width: u32,
+}
+
+impl menu {
+    /// The width and the height of the menu with the border lines `lines`.
+    fn size(&self, lines: box_lines) -> (u32, u32) {
+        let count = self.items.len() as u32;
+        if lines == box_lines::BOX_LINES_NONE {
+            (self.item_width + 2, count)
+        } else {
+            (self.width + 4, count + 2)
+        }
+    }
 }
 
 /// Window mode flag: the pane status line is hidden while the pane is zoomed.
