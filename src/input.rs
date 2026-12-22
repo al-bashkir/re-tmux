@@ -1419,6 +1419,22 @@ pub fn input_parse_screen(owner: InputOwner, s: &mut screen, target: WriteTarget
     input_put(owner, ictx);
 }
 
+/// The number of a parameter, None if it is not all digits or is too large: as C, a number that
+/// is `INT_MAX / 10` or more takes no further digit.
+fn input_number(field: &[u8]) -> Option<i32> {
+    if field.is_empty() {
+        return None;
+    }
+    let mut n: i32 = 0;
+    for &b in field {
+        if !b.is_ascii_digit() || n >= i32::MAX / 10 {
+            return None;
+        }
+        n = n * 10 + i32::from(b - b'0');
+    }
+    Some(n)
+}
+
 /// Split the parameter list (if any). An error stops the split: the parameters before it stay.
 fn input_split(ictx: &mut input_ctx) -> Result<(), ()> {
     // The strings of the last split go.
@@ -1434,11 +1450,12 @@ fn input_split(ictx: &mut input_ctx) -> Result<(), ()> {
     for field in ictx.param_buf[..ictx.param_len].split(|&b| b == b';') {
         let param = if field.is_empty() {
             InputParam::Missing
+        } else if let Some(number) = input_number(field) {
+            InputParam::Number(number)
         } else if field.contains(&b':') {
             InputParam::String(field.to_vec())
         } else {
-            let number = std::str::from_utf8(field).map_err(|_| ())?;
-            InputParam::Number(strtonum_(number, 0, i32::MAX).map_err(|_| ())?)
+            return Err(());
         };
         ictx.param_list[ictx.param_list_len as usize] = param;
         ictx.param_list_len += 1;
@@ -2470,8 +2487,7 @@ fn input_sgr_colon_fields(s: &[u8]) -> Option<([i32; 8], usize)> {
 
     for field in s.split(|&b| b == b':') {
         if !field.is_empty() {
-            let number = std::str::from_utf8(field).ok()?;
-            p[n] = strtonum_(number, 0, i32::MAX).ok()?;
+            p[n] = input_number(field)?;
         }
         n += 1;
         if n == p.len() {
@@ -4318,7 +4334,17 @@ mod tests {
         assert_eq!(split(&mut ictx, b"1;"), (0, vec![Number(1), Missing]));
         assert_eq!(split(&mut ictx, b";5"), (0, vec![Missing, Number(5)]));
         assert_eq!(split(&mut ictx, b"007"), (0, vec![Number(7)]));
-        assert_eq!(split(&mut ictx, b"2147483647"), (0, vec![Number(i32::MAX)]));
+        // The largest number that is taken: the next digit would need `INT_MAX / 10` or more.
+        assert_eq!(
+            split(&mut ictx, b"2147483639"),
+            (0, vec![Number(2_147_483_639)])
+        );
+        assert_eq!(
+            split(&mut ictx, b"214748365"),
+            (0, vec![Number(214_748_365)])
+        );
+        assert_eq!(split(&mut ictx, b"2147483640"), (-1, vec![]));
+        assert_eq!(split(&mut ictx, b"2147483647"), (-1, vec![]));
     }
 
     #[test]
