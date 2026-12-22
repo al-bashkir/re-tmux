@@ -962,11 +962,11 @@ fn tty_keys_find<'a>(
     (size, None)
 }
 
-/// Is the buffer the start of a bracketed paste end key, but not all of it?
-fn tty_keys_partial_paste_end(buf: &[u8]) -> bool {
+/// Look for the end of a bracketed paste at the start of `buf`: its size.
+fn tty_keys_paste_end(buf: &[u8]) -> Reply<usize> {
     const PASTE_END: &[u8] = b"\x1b[201~";
 
-    !buf.is_empty() && buf.len() < PASTE_END.len() && PASTE_END.starts_with(buf)
+    tty_keys_prefix(buf, PASTE_END).map(|_| PASTE_END.len())
 }
 
 /// Look up the reply or key at the start of `buf`. `expired` is true when the timer of an
@@ -975,6 +975,23 @@ fn tty_keys_next1(c: &mut client, buf: &[u8], expired: bool) -> Reply<KeyParse> 
     let Some(&first) = buf.first() else {
         return Err(Stop::No);
     };
+
+    // Inside a paste, look only for the end marker and UTF-8. Anything else,
+    // also a terminal reply, is pasted text.
+    if c.flags.intersects(client_flag::BRACKETPASTING) {
+        match tty_keys_paste_end(buf) {
+            Ok(size) => {
+                let key = keyc::KEYC_PASTE_END as u64 | KEYC_IMPLIED_META;
+                return Ok(KeyParse {
+                    no_meta: true,
+                    ..KeyParse::key(key, size)
+                });
+            }
+            Err(Stop::Partial) if !expired => return Err(Stop::Partial),
+            Err(_) => (),
+        }
+        return tty_keys_utf8(first, buf, expired);
+    }
 
     // Is this a terminal reply, mouse event or extended key?
     match tty_keys_reply(c, buf) {
@@ -1024,6 +1041,11 @@ fn tty_keys_next1(c: &mut client, buf: &[u8], expired: bool) -> Reply<KeyParse> 
         return Err(Stop::Partial);
     }
 
+    tty_keys_utf8(first, buf, expired)
+}
+
+/// The key of a UTF-8 character of more than one byte at the start of `buf`.
+fn tty_keys_utf8(first: u8, buf: &[u8], expired: bool) -> Reply<KeyParse> {
     // Is this valid UTF-8?
     let mut ud = utf8_data::new([], 0, 0, 0);
     let mut more = utf8_open(&mut ud, first);
@@ -2003,7 +2025,9 @@ fn tty_keys_start_timer(c: &mut client, input: &[u8]) {
         delay = 1;
     }
     // Some terminals send the end of a paste in parts: wait longer for the rest.
-    if c.flags.intersects(client_flag::BRACKETPASTING) && tty_keys_partial_paste_end(input) {
+    if c.flags.intersects(client_flag::BRACKETPASTING)
+        && tty_keys_paste_end(input) == Err(Stop::Partial)
+    {
         log_debug!(
             "{}: increasing delay (partial paste end)",
             _b(client_name_of(&c.name))
@@ -2176,8 +2200,8 @@ fn tty_keys_scan_buffer(
         c.flags &= !client_flag::BRACKETPASTING;
         log_debug!("{}: bracket paste off", _b(client_name_of(&c.name)));
     }
-    // The keys between the markers are text of the paste.
-    let paste = c.flags.intersects(client_flag::BRACKETPASTING) && !KEYC_IS_PASTE(key);
+    // The keys of a paste, with its markers (the flag is clear after the end one).
+    let paste = c.flags.intersects(client_flag::BRACKETPASTING) || KEYC_IS_PASTE(key);
 
     // Keep the bytes the key came from, so a paste can be written as received.
     let copy: Option<std::rc::Rc<[u8]>> =
@@ -2650,14 +2674,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_paste_end() {
-        assert!(!tty_keys_partial_paste_end(b""));
-        assert!(tty_keys_partial_paste_end(b"\x1b"));
-        assert!(tty_keys_partial_paste_end(b"\x1b[20"));
-        assert!(tty_keys_partial_paste_end(b"\x1b[201"));
-        assert!(!tty_keys_partial_paste_end(b"\x1b[201~"));
-        assert!(!tty_keys_partial_paste_end(b"\x1b[202"));
-        assert!(!tty_keys_partial_paste_end(b"a"));
+    fn paste_end() {
+        for partial in [&b"\x1b"[..], b"\x1b[20", b"\x1b[201"] {
+            assert_eq!(tty_keys_paste_end(partial), Err(Stop::Partial));
+        }
+        assert_eq!(tty_keys_paste_end(b"\x1b[201~"), Ok(6));
+        assert_eq!(tty_keys_paste_end(b"\x1b[201~a"), Ok(6));
+        assert_eq!(tty_keys_paste_end(b"\x1b[202"), Err(Stop::No));
+        assert_eq!(tty_keys_paste_end(b"a"), Err(Stop::No));
     }
 
     #[test]
@@ -3678,7 +3702,7 @@ mod tests {
                     rest.len()
                 );
             }
-            let _ = tty_keys_partial_paste_end(&buf);
+            let _ = tty_keys_paste_end(&buf);
         }
     }
 

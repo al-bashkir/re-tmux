@@ -3342,11 +3342,24 @@ pub fn window_pane_write_id(id: PaneId, buf: &[u8]) {
     });
 }
 
-fn window_pane_copy_paste(id: PaneId, buf: &[u8]) {
+fn window_pane_copy_paste(id: PaneId, key: key_code, buf: &[u8]) {
     for other in synchronized_panes(id) {
+        if !window_pane_takes_paste(other, key) {
+            continue;
+        }
         log_debug!("window_pane_copy_paste: {}", String::from_utf8_lossy(buf));
         window_pane_write_id(other, buf);
     }
+}
+
+/// The markers of a paste go only to a pane with the bracketed paste mode. The pane has no mode,
+/// so it shows its base screen.
+fn window_pane_takes_paste(id: PaneId, key: key_code) -> bool {
+    !KEYC_IS_PASTE(key)
+        || with_state(|st| {
+            st.panes
+                .with_any(id, |p| p.base.mode.intersects(mode_flag::MODE_BRACKETPASTE))
+        }) == Some(true)
 }
 
 fn window_pane_copy_key(id: PaneId, key: key_code) {
@@ -3365,10 +3378,6 @@ pub fn window_pane_paste_id(id: PaneId, key: key_code, buf: &[u8]) {
             {
                 return None;
             }
-            // A pane with no mode shows its base screen.
-            if KEYC_IS_PASTE(key) && !p.base.mode.intersects(mode_flag::MODE_BRACKETPASTE) {
-                return None;
-            }
             Some(pane_synchronizes(p))
         })
     })
@@ -3376,11 +3385,13 @@ pub fn window_pane_paste_id(id: PaneId, key: key_code, buf: &[u8]) {
         return;
     };
 
-    log_debug!("window_pane_paste: {}", String::from_utf8_lossy(buf));
-    window_pane_write_id(id, buf);
+    if window_pane_takes_paste(id, key) {
+        log_debug!("window_pane_paste: {}", String::from_utf8_lossy(buf));
+        window_pane_write_id(id, buf);
+    }
 
     if sync {
-        window_pane_copy_paste(id, buf);
+        window_pane_copy_paste(id, key, buf);
     }
 }
 

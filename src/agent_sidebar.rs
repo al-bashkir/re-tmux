@@ -900,6 +900,13 @@ fn unfocus(c: ClientId) {
     server_status_client_id(c);
 }
 
+/// A paste goes to the pane: a sidebar with the focus gives it back.
+pub fn agent_sidebar_paste(c: ClientId) {
+    if with_client(c, |cl| cl.agent_sidebar.focused) == Some(true) {
+        unfocus(c);
+    }
+}
+
 /// Unfocus the sidebar and switch the client to the entry.
 fn switch_to(c: ClientId, entry: &Entry) {
     unfocus(c);

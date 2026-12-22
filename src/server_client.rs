@@ -1542,11 +1542,16 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
     key
 }
 
-/// Write a key of a bracketed paste to a pane, with control characters escaped.
+/// Write a key of a bracketed paste to a pane, with control characters escaped. The markers of
+/// the paste stay as they are.
 fn server_client_paste(wp: PaneId, event: &key_event) {
     let Some(buf) = &event.buf else {
         return;
     };
+    if KEYC_IS_PASTE(event.key) {
+        window_pane_paste_id(wp, event.key, buf);
+        return;
+    }
     let mut out = Vec::with_capacity(buf.len());
     for &b in buf.iter() {
         if b & 0x80 != 0 {
@@ -1771,8 +1776,17 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                 });
                 session_update_activity_id(s, Some(now));
 
-                // Write paste keys.
+                // Write paste keys without looking at key bindings. A paste cancels the prefix
+                // and key repeat, as a key with no binding does.
                 if key & KEYC_PASTE != 0 {
+                    if !server_client_is_default_key_table(cid, client_key_table(cid))
+                        || flags_now().intersects(client_flag::REPEAT)
+                    {
+                        server_client_set_key_table(cid, None);
+                        client_update(cid, |cl| cl.flags &= !client_flag::REPEAT);
+                        server_status_client_id(cid);
+                    }
+                    agent_sidebar_paste(cid);
                     if !flags_now().intersects(client_flag::READONLY)
                         && let Some(wp) = wl.and_then(winlink_window).and_then(window_active_id)
                     {
