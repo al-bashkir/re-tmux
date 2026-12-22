@@ -1871,6 +1871,11 @@ pub fn window_pane_set_wait_item_id(wp: PaneId, item: CmdqItemId) {
     with_state(|st| st.panes.with_mut_any(wp, |p| p.wait_item = item));
 }
 
+/// Does a command queue item wait for the command of this pane?
+pub fn window_pane_has_wait_item_id(wp: PaneId) -> bool {
+    with_state(|st| st.panes.with_any(wp, |p| p.wait_item.is_some())) == Some(true)
+}
+
 /// Set the title of a pane. False if the pane is gone or the title is not valid.
 pub fn window_pane_set_title_id(wp: PaneId, title: &[u8]) -> bool {
     with_state(|st| {

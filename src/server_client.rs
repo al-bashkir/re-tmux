@@ -1334,6 +1334,10 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
     let Some(mut loc) = server_client_check_mouse_status(c, s, m, type_, x, y) else {
         return KEYC_UNKNOWN;
     };
+    // A modal pane takes no status line events.
+    if window_modal_id(w).is_some() && loc != key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE {
+        return KEYC_UNKNOWN;
+    }
 
     // Not on status line. Adjust position and check for border, pane, or
     // scrollbar.
@@ -2216,21 +2220,27 @@ fn server_client_handle_capture_key(c: ClientId, s: SessionId, event: &key_event
     if let Some(capture) = capture
         && pane_flags_of(capture).intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
         && window_pane_mode_first_id(capture).is_none()
-        && (paste || !KEYC_IS_MOUSE(key))
+        && (paste || !KEYC_IS_MOUSE(key) || window_pane_has_wait_item_id(capture))
         && !pane_flags_of(capture).intersects(window_pane_flags::PANE_EXITED)
     {
         if paste {
             server_client_paste(capture, event);
             return true;
         }
-        window_pane_key_ids(
-            capture,
-            Some(c),
-            Some(s),
-            session_curw(s),
-            event.key,
-            Some(&event.m),
-        );
+        let mut key = event.key;
+        let mut m = event.m;
+        // The queue waits for the pane: its mouse events cannot wait in it.
+        if KEYC_IS_MOUSE(key) {
+            let mut mouse = event.clone();
+            key = server_client_check_mouse(c, &mut mouse);
+            if key == KEYC_UNKNOWN || mouse.m.wp != capture.0 as i32 {
+                return true;
+            }
+            m = mouse.m;
+            m.valid = true;
+            m.key = key;
+        }
+        window_pane_key_ids(capture, Some(c), Some(s), session_curw(s), key, Some(&m));
         return true;
     }
 
