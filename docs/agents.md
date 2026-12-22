@@ -13,6 +13,11 @@ narrower while the sidebar shows, and the status line keeps the full width.
 `@agents-width` sets the most columns of the sidebar (default 30, at most a
 third of the terminal).
 
+With the side status line (the option `side-status` of tmux 3.9), the side
+status line is at the edge of the terminal, left or right, and the sidebar is
+between it and the windows. The sidebar then takes at most a third of the
+columns that the side status line leaves.
+
 By default, each agent has two rows. The first row has a coloured icon, the
 session name in bold, the agent name dimmed, and the state at the right. The
 second row has the window name and the place where the agent works: the git
