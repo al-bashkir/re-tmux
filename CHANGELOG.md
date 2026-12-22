@@ -2,6 +2,11 @@
 
 ## main
 
+- Fix read-only clients that could run commands: `#()` in a format of a read-only client runs nothing, and a `NAME=value` line of a read-only control client sets no variable
+- Fix output of a pane that could stop or block the server: the return from the alternate screen after a resize, a repeat sequence after a resize, and thousands of colour queries at once
+- Fix C1 control characters in the text of a pane, a title or a link: they do not go to your terminal, where they could write over another pane
+- Fix the `git` word of the bar: a repository can no longer run a command by allowing a protocol in its config or with a filter name that is not valid UTF-8
+
 ## 0.5.0 - 2026-12-21
 
 - Add `retmux completion bash` and `retmux completion zsh`: a completion for `retmux` and `tmux`, with the commands and flags of the installed version and the sessions, windows, panes, buffers and options of the running server; the release archives have them as `completions/retmux.bash` and `completions/_retmux`

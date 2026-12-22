@@ -1021,6 +1021,25 @@ pub fn tty_putc(tty: &mut tty, ch: u8) {
     }
 }
 
+/// The bytes with no C1 control in UTF-8 (U+0080 to U+009F: 0xc2, then 0x80 to 0x9f). A terminal
+/// can run such a character as the start of an escape sequence, and a pane can print it. Its width
+/// is 0, so the cursor stays right.
+pub fn without_c1(buf: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    // Most text has no 0xc2: this is the fast way out.
+    if !buf.contains(&0xc2) {
+        return buf.into();
+    }
+    let c1 = |w: &[u8]| w[0] == 0xc2 && matches!(w[1], 0x80..=0x9f);
+    let mut out = Vec::with_capacity(buf.len());
+    let mut rest = buf;
+    while let Some(at) = rest.windows(2).position(c1) {
+        out.extend_from_slice(&rest[..at]);
+        rest = &rest[at + 2..];
+    }
+    out.extend_from_slice(rest);
+    out.into()
+}
+
 /// Add the bytes of a cell to the output and move the cursor over its width.
 pub fn tty_putn(tty: &mut tty, mut buf: &[u8], width: u32) {
     if tty.term().flags.intersects(term_flags::TERM_NOAM)
@@ -1033,7 +1052,7 @@ pub fn tty_putn(tty: &mut tty, mut buf: &[u8], width: u32) {
         buf = &buf[..keep.min(buf.len())];
     }
 
-    tty_add(tty, buf);
+    tty_add(tty, &without_c1(buf));
     if tty.cx + width > tty.sx {
         tty.cx = (tty.cx + width) - tty.sx;
         if tty.cx <= tty.sx {
@@ -1066,7 +1085,7 @@ pub fn tty_set_title(tty: &mut tty, title: &[u8]) {
     }
 
     tty_putcode(tty, tty_code_code::TTYC_TSL);
-    tty_puts_(tty, title);
+    tty_puts_(tty, &without_c1(title));
     tty_putcode(tty, tty_code_code::TTYC_FSL);
 }
 
@@ -1084,7 +1103,7 @@ pub fn tty_set_path(tty: &mut tty, path: &[u8]) {
     }
 
     tty_putcode(tty, tty_code_code::TTYC_SWD);
-    tty_puts_(tty, path);
+    tty_puts_(tty, &without_c1(path));
     tty_putcode(tty, tty_code_code::TTYC_FSL);
 }
 
@@ -3125,7 +3144,7 @@ pub fn tty_hyperlink(tty: &mut tty, gc: &grid_cell, hl: Option<HyperlinksId>) {
             tty,
             tty_code_code::TTYC_HLS,
             link.external_id.to_bytes(),
-            link.uri.to_bytes(),
+            &without_c1(link.uri.to_bytes()),
         ),
     }
 }
@@ -3915,6 +3934,14 @@ pub fn tty_term_unvis(text: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_c1_drops_only_c1_controls() {
+        let text = "a\u{7f}\u{a0}\u{e9}\u{4e2d}\u{1f600}".as_bytes();
+        assert_eq!(*without_c1(text), *text);
+        assert_eq!(*without_c1("\u{80}a\u{9b}\u{9d}b\u{9f}".as_bytes()), *b"ab");
+        assert_eq!(*without_c1(b""), *b"");
+    }
 
     #[test]
     fn unvis_decodes_the_escapes() {

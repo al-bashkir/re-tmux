@@ -185,9 +185,12 @@ pub fn git_command(dir: &[u8], no_untracked: bool) -> Vec<u8> {
     let git = [&b"git -c core.fsmonitor=false -C "[..], &dir].concat();
     let mut command = [
         &git[..],
-        b" rev-parse --show-toplevel && { k=$(",
+        // The C locale: in UTF-8, `.` does not match a byte that is not UTF-8 (the filter would stay).
+        b" rev-parse --show-toplevel && { k=$(LC_ALL=C ",
         &git,
         EMPTY_REPOSITORY_FILTERS.as_bytes(),
+        // No protocol is allowed: protocol.NAME.allow of the repository wins over protocol.allow.
+        b"GIT_ALLOW_PROTOCOL= ",
         &git,
         b" -c protocol.allow=never \"$@\" --no-optional-locks status --porcelain --branch",
         b" --ignore-submodules=dirty",

@@ -1478,9 +1478,7 @@ impl screen_write_ctx<'_> {
 
         let (sx, _) = self.size();
         let (cx, _) = self.cursor();
-        if nx > sx - cx {
-            nx = sx - cx;
-        }
+        nx = nx.min(sx.saturating_sub(cx));
         if nx == 0 {
             return;
         }
@@ -1522,9 +1520,7 @@ impl screen_write_ctx<'_> {
 
         let (sx, _) = self.size();
         let (cx, _) = self.cursor();
-        if nx > sx - cx {
-            nx = sx - cx;
-        }
+        nx = nx.min(sx.saturating_sub(cx));
         if nx == 0 {
             return;
         }
@@ -1566,9 +1562,7 @@ impl screen_write_ctx<'_> {
 
         let (sx, _) = self.size();
         let (cx, _) = self.cursor();
-        if nx > sx - cx {
-            nx = sx - cx;
-        }
+        nx = nx.min(sx.saturating_sub(cx));
         if nx == 0 {
             return;
         }
