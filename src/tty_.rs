@@ -713,9 +713,6 @@ pub fn tty_send_requests(tty: &mut tty) {
     }
 
     if tty.term().flags.intersects(term_flags::TERM_VT100LIKE) {
-        if !tty.flags.intersects(tty_flags::TTY_HAVEDA) {
-            tty_puts_(tty, b"\x1b[c");
-        }
         if !tty.flags.intersects(tty_flags::TTY_HAVEDA2) {
             tty_puts_(tty, b"\x1b[>c");
         }
@@ -730,6 +727,11 @@ pub fn tty_send_requests(tty: &mut tty) {
         }
         tty_puts_(tty, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
         tty.flags |= tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG;
+        // Primary DA marks the end of the startup requests: its reply says that no other reply
+        // comes.
+        if !tty.flags.intersects(tty_flags::TTY_HAVEDA) {
+            tty_puts_(tty, b"\x1b[c");
+        }
     } else {
         tty.flags |= TTY_ALL_REQUEST_FLAGS;
     }

@@ -2406,7 +2406,9 @@ fn tty_keys_device_attributes(c: &mut client, buf: &[u8]) -> Reply<usize> {
     }
 
     tty_update_features(c);
-    c.tty.flags |= tty_flags::TTY_HAVEDA;
+    // The request for DA is the last one: no other reply comes, so nothing waits for one.
+    c.tty.flags |= TTY_ALL_REQUEST_FLAGS;
+    c.tty.flags &= !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG);
 
     Ok(size)
 }
