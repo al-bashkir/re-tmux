@@ -3838,51 +3838,37 @@ fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
     input_add_request(ictx, input_request_type::INPUT_REQUEST_CLIPBOARD, 0);
 }
 
-/// Parse and decode OSC 52 clipboard data. Returns None on failure or if handled as a query. On
-/// success, returns the decoded data and fills clip.
-fn input_osc_52_parse(ictx: &mut input_ctx, p: &[u8], clip: &mut [u8; 13]) -> Option<Vec<u8>> {
-    let __func__ = "input_osc_52_parse";
-
-    let allow = b"cpqs01234567";
-    let mut j = 0;
-
+/// Handle the OSC 52 sequence for setting or querying the clipboard.
+fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
+    let Some(pane) = ictx.pane() else {
+        return;
+    };
     if options_global_number("set-clipboard") != 2 {
-        return None;
+        return;
     }
 
     // The clipboards are before the first semicolon, and the data is after it.
-    let semi = p.iter().position(|&b| b == b';')?;
-    let end = &p[semi + 1..];
-    if end.is_empty() {
-        return None;
-    }
-    log_debug!("{}: {}", __func__, _b(end));
-
-    for &b in &p[..=semi] {
-        if allow.contains(&b) && !clip[..j].contains(&b) {
-            clip[j] = b;
-            j += 1;
-        }
-    }
-    // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, clip);
-
-    if end == b"?" {
-        input_osc_52_reply(ictx, clip[0]);
-        return None;
-    }
-
-    b64_pton(end)
-}
-
-/// Handle the OSC 52 sequence for setting the clipboard.
-fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
-    let mut clip: [u8; 13] = [0; 13];
-
-    let Some(out) = input_osc_52_parse(ictx, p, &mut clip) else {
+    let Some(semi) = p.iter().position(|&b| b == b';') else {
         return;
     };
+    let data = &p[semi + 1..];
+    if data.is_empty() {
+        return;
+    }
+    log_debug!("input_osc_52: {}", _b(data));
 
-    if let Some(pane) = ictx.pane() {
+    let mut clip: [u8; 13] = [0; 13];
+    let mut n = 0;
+    for &b in &p[..semi] {
+        if b"cpqs01234567".contains(&b) && !clip[..n].contains(&b) {
+            clip[n] = b;
+            n += 1;
+        }
+    }
+
+    if data == b"?" {
+        input_osc_52_reply(ictx, clip[0]);
+    } else if let Some(out) = b64_pton(data) {
         screen_write_pane_setselection_clip(pane, &clip, &out);
         events_fire_pane("pane-set-clipboard", pane);
         paste_add_bytes(b"buffer", &out);
