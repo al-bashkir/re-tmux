@@ -390,11 +390,18 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let sg = match (sg, groupwith) {
             (Some(sg), _) => sg,
             (None, Some(groupwith)) => {
-                let name = with_state(|st| {
+                let base = with_state(|st| {
                     st.sessions
                         .with_any(groupwith, |s| Rc::<str>::from(&*s.name))
                 })
                 .unwrap_or_default();
+                // An older group can have the name of the session: do not join it.
+                let mut name = base.clone();
+                let mut idx = 1u32;
+                while session_group_exists(&name) {
+                    name = format!("{base}-{idx}").into();
+                    idx += 1;
+                }
                 session_group_new(&name);
                 session_group_add_id(&name, groupwith);
                 name
