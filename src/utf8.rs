@@ -1097,7 +1097,15 @@ mod tests {
     #[test]
     fn isvalid_takes_utf8_and_printable_ascii() {
         utf8_locale();
-        for ok in ["", "abc", "a b~", "\t\n","\u{e9}", "\u{4e2d}x", "\u{1f600}"] {
+        for ok in [
+            "",
+            "abc",
+            "a b~",
+            "\t\n",
+            "\u{e9}",
+            "\u{4e2d}x",
+            "\u{1f600}",
+        ] {
             assert!(utf8_isvalid(ok.as_bytes()), "{ok:?}");
         }
         for bad in [
