@@ -2003,7 +2003,7 @@ fn tty_keys_start_timer(c: &mut client, input: &[u8]) {
         delay = 1;
     }
     // Some terminals send the end of a paste in parts: wait longer for the rest.
-    if c.tty.flags.intersects(tty_flags::TTY_BRACKETPASTE) && tty_keys_partial_paste_end(input) {
+    if c.flags.intersects(client_flag::BRACKETPASTING) && tty_keys_partial_paste_end(input) {
         log_debug!(
             "{}: increasing delay (partial paste end)",
             _b(client_name_of(&c.name))
@@ -2130,6 +2130,15 @@ fn tty_keys_scan_buffer(
         return 1;
     }
 
+    // A paste that takes too long ends.
+    if c.flags
+        .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
+        && libc::time(null_mut()) - c.paste_time > CLIENT_PASTE_TIME_LIMIT
+    {
+        log_debug!("{}: paste time limit exceeded", _b(client_name_of(&c.name)));
+        c.flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
+    }
+
     let mut expired = false;
     let parsed = loop {
         if let Some(parsed) = tty_keys_parse(c, input, expired) {
@@ -2159,10 +2168,16 @@ fn tty_keys_scan_buffer(
 
     // Check for bracketed paste.
     if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
-        c.tty.flags |= tty_flags::TTY_BRACKETPASTE;
+        c.flags &= !client_flag::ASSUMEPASTING;
+        c.flags |= client_flag::BRACKETPASTING;
+        c.paste_time = libc::time(null_mut());
+        log_debug!("{}: bracket paste on", _b(client_name_of(&c.name)));
     } else if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
-        c.tty.flags &= !tty_flags::TTY_BRACKETPASTE;
+        c.flags &= !client_flag::BRACKETPASTING;
+        log_debug!("{}: bracket paste off", _b(client_name_of(&c.name)));
     }
+    // The keys between the markers are text of the paste.
+    let paste = c.flags.intersects(client_flag::BRACKETPASTING) && !KEYC_IS_PASTE(key);
 
     // Keep the bytes the key came from, so a paste can be written as received.
     let copy: Option<std::rc::Rc<[u8]>> =
@@ -2179,7 +2194,12 @@ fn tty_keys_scan_buffer(
         c.flags |= client_flag::FOCUSED;
     }
 
-    *found = Some((key, m, copy));
+    let flagged = if paste && key != KEYC_UNKNOWN {
+        key | KEYC_PASTE
+    } else {
+        key
+    };
+    *found = Some((flagged, m, copy));
     1
 }
 
@@ -2244,12 +2264,13 @@ pub fn tty_keys_next(id: ClientId) -> i32 {
     };
 
     // Check for focus events.
-    if key == keyc::KEYC_FOCUS_OUT as u64 {
+    let plain = key & !KEYC_PASTE;
+    if plain == keyc::KEYC_FOCUS_OUT as u64 {
         if let Some(w) = client_window(id) {
             window_update_focus_id(w);
         }
         events_fire_client("client-focus-out", id);
-    } else if key == keyc::KEYC_FOCUS_IN as u64 {
+    } else if plain == keyc::KEYC_FOCUS_IN as u64 {
         events_fire_client("client-focus-in", id);
         if let Some(w) = client_window(id) {
             window_update_focus_id(w);

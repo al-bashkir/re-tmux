@@ -607,6 +607,7 @@ pub fn key_string_lookup_key(mut key: key_code, with_flags: i32) -> Vec<u8> {
             (KEYC_IMPLIED_META, b'I'),
             (KEYC_BUILD_MODIFIERS, b'B'),
             (KEYC_SENT, b'S'),
+            (KEYC_PASTE, b'P'),
         ] {
             if saved & flag != 0 {
                 out.push(letter);

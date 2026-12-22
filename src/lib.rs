@@ -2238,7 +2238,6 @@ bitflags::bitflags! {
         const TTY_WINSIZEQUERY = 0x1000;
         const TTY_WAITFG = 0x2000;
         const TTY_WAITBG = 0x4000;
-        const TTY_BRACKETPASTE = 0x8000;
         const TTY_HAVESYNC = 0x10000;
         const TTY_WINSZPIXELS = 0x40000;
         const TTY_WINSZAPPLY = 0x80000;

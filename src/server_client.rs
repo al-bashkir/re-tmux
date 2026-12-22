@@ -1542,29 +1542,21 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
     key
 }
 
-/// Is this a bracket paste key?
-fn server_client_is_bracket_paste(c: ClientId, key: key_code) -> bool {
-    if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
-        with_state(|st| {
-            st.clients.with_mut_any(c, |c| {
-                c.flags |= client_flag::BRACKETPASTING;
-                c.paste_time = current_time();
-            })
-        });
-        log_debug!("{}: bracket paste on", _b(&client_name_bytes(c)));
-        return false;
+/// Write a key of a bracketed paste to a pane, with control characters escaped.
+fn server_client_paste(wp: PaneId, event: &key_event) {
+    let Some(buf) = &event.buf else {
+        return;
+    };
+    let mut out = Vec::with_capacity(buf.len());
+    for &b in buf.iter() {
+        if b & 0x80 != 0 {
+            out.push(b);
+        } else {
+            let flags = vis_flags::VIS_SAFE | vis_flags::VIS_NOSLASH;
+            vis__(&mut out, b.into(), flags, 0);
+        }
     }
-
-    if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
-        with_state(|st| {
-            st.clients
-                .with_mut_any(c, |c| c.flags &= !client_flag::BRACKETPASTING)
-        });
-        log_debug!("{}: bracket paste off", _b(&client_name_bytes(c)));
-        return false;
-    }
-
-    with_client(c, |c| c.flags.intersects(client_flag::BRACKETPASTING)).unwrap_or(false)
+    window_pane_paste_id(wp, event.key, &out);
 }
 
 /// Is the gap between two events (the activity time and the one before it) shorter than `t`
@@ -1779,6 +1771,16 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                 });
                 session_update_activity_id(s, Some(now));
 
+                // Write paste keys.
+                if key & KEYC_PASTE != 0 {
+                    if !flags_now().intersects(client_flag::READONLY)
+                        && let Some(wp) = wl.and_then(winlink_window).and_then(window_active_id)
+                    {
+                        server_client_paste(wp, event);
+                    }
+                    break 'out;
+                }
+
                 // Check for mouse keys.
                 event.m.valid = false;
                 if key == keyc::KEYC_MOUSE as u64 || key == keyc::KEYC_DOUBLECLICK as u64 {
@@ -1828,13 +1830,9 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                     break 'forward_key;
                 }
 
-                // Forward if bracket pasting.
-                if server_client_is_bracket_paste(cid, key) {
-                    break 'paste_key;
-                }
-
                 // Treat everything as a regular key when pasting is detected.
                 if !KEYC_IS_MOUSE(key)
+                    && (key & KEYC_MASK_KEY) != keyc::KEYC_PASTE_START as u64
                     && key != keyc::KEYC_FOCUS_IN as u64
                     && key != keyc::KEYC_FOCUS_OUT as u64
                     && (!key & KEYC_SENT) != 0
@@ -2124,13 +2122,17 @@ fn server_client_handle_capture_key(c: ClientId, s: SessionId, event: &key_event
         return false;
     };
     let capture = window_active_id(w);
-    if server_client_handle_dead_key(capture, event.key) {
+    let key = event.key & !KEYC_MASK_FLAGS;
+    let paste = event.key & KEYC_PASTE != 0;
+    if server_client_handle_dead_key(capture, key) {
         return true;
     }
-    if let Some(capture) = capture
+    // Pasted keys do not close a modal pane.
+    if !paste
+        && let Some(capture) = capture
         && window_modal_id(w) == Some(capture)
         && pane_flags_of(capture).intersects(window_pane_flags::PANE_CLOSEONCANCEL)
-        && (event.key == '\u{1b}' as key_code || event.key == ('c' as key_code | KEYC_CTRL))
+        && (key == '\u{1b}' as key_code || key == ('c' as key_code | KEYC_CTRL))
     {
         server_kill_pane_id(capture);
         return true;
@@ -2138,9 +2140,13 @@ fn server_client_handle_capture_key(c: ClientId, s: SessionId, event: &key_event
     if let Some(capture) = capture
         && pane_flags_of(capture).intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
         && window_pane_mode_first_id(capture).is_none()
-        && !KEYC_IS_MOUSE(event.key)
+        && (paste || !KEYC_IS_MOUSE(key))
         && !pane_flags_of(capture).intersects(window_pane_flags::PANE_EXITED)
     {
+        if paste {
+            server_client_paste(capture, event);
+            return true;
+        }
         window_pane_key_ids(
             capture,
             Some(c),
@@ -2203,11 +2209,12 @@ fn server_client_handle_key0(
     if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
         return Err(event);
     }
-    if ev.key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
+    let key = ev.key & !KEYC_MASK_FLAGS;
+    if key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
         server_client_report_theme(id, client_theme::THEME_LIGHT);
         return Err(event);
     }
-    if ev.key == keyc::KEYC_REPORT_DARK_THEME as u64 {
+    if key == keyc::KEYC_REPORT_DARK_THEME as u64 {
         server_client_report_theme(id, client_theme::THEME_DARK);
         return Err(event);
     }
@@ -3934,20 +3941,6 @@ fn server_client_identify_done(id: ClientId) {
         events_fire_client("client-created", id);
     }
 
-    // If pasting has taken too long, turn it off. (As in C 3.8 this runs only when the client
-    // is identified, when it cannot be pasting yet.)
-    with_state(|st| {
-        st.clients.with_mut_any(id, |c| {
-            if c.flags
-                .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
-                && current_time() - c.paste_time > CLIENT_PASTE_TIME_LIMIT
-            {
-                log_debug!("{}: paste time limit exceeded", _b(client_name_of(&c.name)));
-                c.flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
-            }
-        })
-    });
-
     // If this is the first client, load configuration files. Any later
     // clients are allowed to continue with their command even if the
     // config has not been loaded - they might have been run from inside it
@@ -4543,19 +4536,6 @@ mod tests {
         assert_eq!(ttyname_of(&c), None);
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
         assert_eq!(ttyname_of(&c), Some(Vec::new()));
-    }
-
-    #[test]
-    fn the_paste_keys_set_and_clear_the_bracket_paste_flag() {
-        let c = blank_client();
-        let (start, end) = (keyc::KEYC_PASTE_START as u64, keyc::KEYC_PASTE_END as u64);
-        assert!(!server_client_is_bracket_paste(c.key, 'a' as u64));
-        // The start key and the end key are not pasted themselves.
-        assert!(!server_client_is_bracket_paste(c.key, start));
-        assert!(c.flags().intersects(client_flag::BRACKETPASTING));
-        assert!(server_client_is_bracket_paste(c.key, 'a' as u64));
-        assert!(!server_client_is_bracket_paste(c.key, end));
-        assert!(!c.flags().intersects(client_flag::BRACKETPASTING));
     }
 
     fn press(b: u32, x: u32, y: u32) -> mouse_event {

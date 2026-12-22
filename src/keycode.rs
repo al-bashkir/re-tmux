@@ -47,6 +47,8 @@ pub const KEYC_IMPLIED_META: key_code = 0x08000000000000;
 pub const KEYC_BUILD_MODIFIERS: key_code = 0x10000000000000;
 pub const KEYC_VI: key_code = 0x20000000000000;
 pub const KEYC_SENT: key_code = 0x40000000000000;
+/// The key is text of a bracketed paste.
+pub const KEYC_PASTE: key_code = 0x80000000000000;
 
 // Masks for key bits.
 pub const KEYC_MASK_TYPE: key_code = 0x0000ff00000000;
@@ -373,6 +375,7 @@ mod tests {
             KEYC_BUILD_MODIFIERS,
             KEYC_VI,
             KEYC_SENT,
+            KEYC_PASTE,
         ] {
             assert_eq!(f & KEYC_MASK_FLAGS, f);
         }
