@@ -348,13 +348,24 @@ impl FormatLayout<'_, '_, '_> {
     }
 
     /// Copy the part after the list to the end of another part, for a format with no list left.
-    fn append_after(&mut self, to: Part, width_after: u32) {
+    fn append_after(&mut self, to: Part, width: u32, width_after: u32) {
+        // The empty list has no ranges any more; those of the two parts move with their cells.
+        format_update_ranges(self.frs, Part::List, 0, 0, 0);
+        format_update_ranges(self.frs, to, 0, 0, width);
+        format_update_ranges(self.frs, Part::After, width, 0, width_after);
+        for fr in self.frs.iter_mut().filter(|fr| fr.part == Part::After) {
+            fr.part = to;
+        }
+
         // `to` and `after` are two screens of the format, and no one else uses them now.
         let [to, after] = self
             .s
             .get_disjoint_mut([to as usize, Part::After as usize])
             .expect("two different parts");
-        ScreenWriter::start(to).fast_copy(after, 0, 0, width_after, 1);
+        let mut writer = ScreenWriter::start(to);
+        writer.cursormove(width as i32, 0);
+        writer.fast_copy(after, 0, 0, width_after, 1);
+        writer.cursormove((width + width_after) as i32, 0);
     }
 
     /// Draw format with list on the left.
@@ -385,7 +396,7 @@ impl FormatLayout<'_, '_, '_> {
 
         // If there is no list left, pass off to the no list function.
         if width_list == 0 {
-            self.append_after(Part::Left, width_after);
+            self.append_after(Part::Left, width_left, width_after);
             self.none();
             return;
         }
@@ -468,7 +479,7 @@ impl FormatLayout<'_, '_, '_> {
 
         // If there is no list left, pass off to the no list function.
         if width_list == 0 {
-            self.append_after(Part::Centre, width_after);
+            self.append_after(Part::Centre, width_centre, width_after);
             self.none();
             return;
         }
@@ -557,7 +568,7 @@ impl FormatLayout<'_, '_, '_> {
 
         // If there is no list left, pass off to the no list function.
         if width_list == 0 {
-            self.append_after(Part::Right, width_after);
+            self.append_after(Part::Right, width_right, width_after);
             self.none();
             return;
         }
@@ -1045,8 +1056,14 @@ pub fn format_draw_to(
                 frs: &mut frs,
             };
             match list_align {
-                // No list.
-                style_align::STYLE_ALIGN_DEFAULT => layout.none(),
+                // No list, or a list with no alignment, which is part of the left.
+                style_align::STYLE_ALIGN_DEFAULT => {
+                    if layout.width_of(Part::List) != 0 || layout.width_of(Part::After) != 0 {
+                        layout.left(focus_start, focus_end);
+                    } else {
+                        layout.none();
+                    }
+                }
                 // List is part of the left.
                 style_align::STYLE_ALIGN_LEFT => layout.left(focus_start, focus_end),
                 // List is part of the centre.
