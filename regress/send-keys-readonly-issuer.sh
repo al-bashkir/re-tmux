@@ -2,7 +2,8 @@
 
 # A read-only client must not send keys to a pane or use the copy commands
 # through a key binding that names another (writable) client with -c.
-# A read-only client can still enter copy mode and scroll.
+# A read-only client can still enter copy mode and scroll itself, but runs
+# nothing for the other client, also not a scroll.
 # Fails on tmux 3.8 on purpose: C 3.8 checks only the target client (tmux fixed
 # it after 3.8 in 90ac7184).
 
@@ -39,7 +40,8 @@ W=$($TMUX list-clients -F '#{client_readonly} #{client_name}' | sed -n 's/^0 //p
 $TMUX bind -n F5 send-keys -c "$W" -t %0 hello || exit 1
 $TMUX bind -n F6 copy-mode || exit 1
 $TMUX bind -n F7 send-keys -X -c "$W" halfpage-up || exit 1
-$TMUX bind -n F8 send-keys -X -c "$W" begin-selection || exit 1
+$TMUX bind -n F8 send-keys -X begin-selection || exit 1
+$TMUX bind -n F9 send-keys -X halfpage-up || exit 1
 
 # The writable client sends the keys.
 $TMUX2 send-keys -t 0 F5 || exit 1
@@ -52,11 +54,14 @@ $TMUX2 send-keys -t 1 F5 || exit 1
 sleep 1
 [ ! -s "$OUT" ] || fail "read-only client sent keys"
 
-# It can use copy mode and scroll, but not select.
+# It can use copy mode and scroll, but not select, and nothing for the other.
 $TMUX2 send-keys -t 1 F6 || exit 1
 sleep 1
 [ "$($TMUX display -p '#{pane_in_mode}')" = 1 ] || fail "no copy mode"
 $TMUX2 send-keys -t 1 F7 || exit 1
+sleep 1
+[ "$($TMUX display -p '#{scroll_position}')" = 0 ] || fail "scroll with -c"
+$TMUX2 send-keys -t 1 F9 || exit 1
 sleep 1
 [ "$($TMUX display -p '#{scroll_position}')" -gt 0 ] || fail "no scroll"
 $TMUX2 send-keys -t 1 F8 || exit 1

@@ -28,6 +28,10 @@ pub static CMD_ATTACH_SESSION_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::zeroed(),
 };
 
+fn cmd_attach_session_is_readonly(c: ClientId) -> bool {
+    client_flags_and_session(c).is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY))
+}
+
 /// Detach the clients of a session but one (`-d` and `-x`).
 fn cmd_attach_session_detach_others(s: SessionId, c: ClientId, msgtype: msgtype) {
     for c_loop in all_client_ids() {
@@ -63,6 +67,13 @@ pub fn cmd_attach_session(
         return cmd_retval::CMD_RETURN_NORMAL;
     };
 
+    // A read-only client detaches nothing and changes no directory, window or pane.
+    let readonly = cmd_attach_session_is_readonly(c);
+    if readonly && (dflag || xflag || cflag.is_some()) {
+        cmdq_error_id!(item, "client is read-only");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
     if server_client_check_nested_id(c) {
         cmdq_error_id!(
             item,
@@ -89,6 +100,16 @@ pub fn cmd_attach_session(
         return cmd_retval::CMD_RETURN_NORMAL;
     };
     let (wl, wp) = (target.wl, target.wp);
+
+    if readonly
+        && (wl != session_curw(s)
+            || wp.is_some_and(|wp| {
+                wl.and_then(winlink_window).and_then(window_active_id) != Some(wp)
+            }))
+    {
+        cmdq_error_id!(item, "client is read-only");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
 
     if let Some(wl) = wl {
         if let Some(wp) = wp
@@ -119,8 +140,6 @@ pub fn cmd_attach_session(
         server_client_set_flags_id(c, fflag);
     }
     if rflag {
-        let readonly = client_flags_and_session(c)
-            .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY));
         if readonly && server_client_is_other_user_id(c) {
             cmdq_error_id!(item, "client is read-only");
             return cmd_retval::CMD_RETURN_ERROR;
@@ -143,7 +162,7 @@ pub fn cmd_attach_session(
         if dflag || xflag {
             cmd_attach_session_detach_others(s, c, msgtype);
         }
-        if !eflag {
+        if !eflag && !cmd_attach_session_is_readonly(c) {
             environ_update_session_id(c, s);
         }
 
@@ -160,7 +179,7 @@ pub fn cmd_attach_session(
         if dflag || xflag {
             cmd_attach_session_detach_others(s, c, msgtype);
         }
-        if !eflag {
+        if !eflag && !cmd_attach_session_is_readonly(c) {
             environ_update_session_id(c, s);
         }
 

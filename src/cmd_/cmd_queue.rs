@@ -735,6 +735,16 @@ fn cmdq_fire_command(id: CmdqItemId) -> cmd_retval {
 
         cmdq_guard_id(id, c"begin", control);
 
+        // Also the commands that a control client of a read-only client runs through others.
+        if control
+            && saved.is_some_and(|c| client_flags_of(c).intersects(client_flag::READONLY))
+            && !entry.flags.intersects(cmd_flag::CMD_READONLY)
+        {
+            cmdq_error_id!(id, "client is read-only");
+            retval = cmd_retval::CMD_RETURN_ERROR;
+            break 'out;
+        }
+
         if client.is_none() {
             client = cmd_find_client(Some(id), None, 1);
             if client.is_some() {

@@ -199,7 +199,7 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
     let issuer = cmdq_get_client_id(item);
     let issuer_readonly = readonly(issuer);
-    if (issuer_readonly || readonly(tc)) && !args.has(b'X') {
+    if (issuer_readonly && issuer != tc) || ((issuer_readonly || readonly(tc)) && !args.has(b'X')) {
         cmdq_error_id!(item, "client is read-only");
         return cmd_retval::CMD_RETURN_ERROR;
     }
@@ -228,10 +228,8 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             cmdq_error_id!(item, "not in a mode");
             return cmd_retval::CMD_RETURN_ERROR;
         };
-        // The mode refuses the copy commands for a read-only client: give it the issuer then.
-        let c = if issuer_readonly { issuer } else { tc };
         // The mouse event is the local copy, which the mode reads for this call only.
-        window_mode_command_id(mode, c, target.s, target.wl, args, m.valid.then_some(&m));
+        window_mode_command_id(mode, tc, target.s, target.wl, args, m.valid.then_some(&m));
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 

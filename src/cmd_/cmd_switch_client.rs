@@ -35,6 +35,16 @@ fn cmd_switch_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
 
+    // A read-only client changes no other client.
+    let c = cmdq_get_client_id(item);
+    let issuer_readonly = c
+        .and_then(client_flags_and_session)
+        .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY));
+    if issuer_readonly && c != Some(tc) {
+        cmdq_error_id!(item, "client is read-only");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
     let (type_, flags) =
         if tflag.is_some_and(|tflag| tflag.iter().any(|b| b":.%".contains(b)) || tflag == b"=") {
             (cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty())
@@ -50,6 +60,18 @@ fn cmd_switch_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
     let mut s = target.s;
     let (wl, wp) = (target.wl, target.wp);
+
+    // A read-only client does not change the current window or the active pane.
+    if issuer_readonly
+        && let Some(s) = s
+        && (wl != session_curw(s)
+            || wp.is_some_and(|wp| {
+                wl.and_then(winlink_window).and_then(window_active_id) != Some(wp)
+            }))
+    {
+        cmdq_error_id!(item, "client is read-only");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
 
     if args.has(b'r') {
         // A client of another user that is read-only must not make itself or another client
@@ -146,7 +168,12 @@ fn cmd_switch_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
     if !args.has(b'E') {
-        environ_update_session_id(tc, s);
+        // Not for a read-only client: its environment changes no session.
+        if client_flags_and_session(tc)
+            .is_some_and(|(flags, _)| !flags.intersects(client_flag::READONLY))
+        {
+            environ_update_session_id(tc, s);
+        }
     }
 
     server_client_set_session(tc, Some(s));
