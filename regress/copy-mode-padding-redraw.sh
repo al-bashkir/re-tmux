@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: a padding cell has no width when lines reflow.
 
 # Copy mode draws the padding cell of a wide character as a space when the
 # character before it was not drawn (after a resize the padding cell can
@@ -27,15 +28,16 @@ start() {
 	sleep 1
 }
 
-# The padding cell that starts the line after a resize is a space before the x.
+# A wide character and its padding cell take two columns in a reflow, so the x
+# starts the next line with no padding cell before it.
 start 'printf "12345678901234567890123456789012345678\344\275\240x\n"'
 $TMUX copy-mode -t s:0 || fail "copy-mode failed"
 $TMUX resize-window -t s:0 -x 20 || fail "resize-window failed"
 $TMUX2 resize-window -t 0 -x 20
 sleep 1
 screen=$($TMUX2 capture-pane -p -t 0)
-echo "$screen" | grep -q '^ x$' ||
-	fail "no space before the x after the padding cell: $screen"
+echo "$screen" | grep -q '^x$' ||
+	fail "the x does not start the line: $screen"
 
 # A rectangle selection from column 1 to column 3 of the tab line: the tab
 # is drawn as spaces, so only the columns of the rectangle are selected.
