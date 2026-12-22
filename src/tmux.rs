@@ -249,6 +249,21 @@ fn directory_error(what: &[u8], dir: &[u8], error: &std::io::Error) -> Vec<u8> {
     [what, dir, b" (", reason.as_bytes(), b")"].concat()
 }
 
+/// The real path of a directory for the socket: it must be absolute, with no "..", and it must
+/// resolve.
+fn socket_directory(path: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    let error = |end: &[u8]| [b"socket directory ".as_slice(), path, end].concat();
+    if !path.starts_with(b"/") {
+        return Err(error(b" is not an absolute path"));
+    }
+    if path.split(|&b| b == b'/').any(|part| part == b"..") {
+        return Err(error(b" contains .."));
+    }
+    std::fs::canonicalize(OsStr::from_bytes(path))
+        .map(|resolved| resolved.into_os_string().into_vec())
+        .map_err(|e| directory_error(b"couldn't resolve socket directory ", path, &e))
+}
+
 /// The path of the socket of a label (the label "default" if there is none), in the directory of
 /// the user: `TMUX_TMPDIR` (or the next path of the list of directories) and `retmux-UID`, which
 /// is made here with the mode 0700. The error is the text for the user: the directory could not be
@@ -259,13 +274,15 @@ fn make_label(label: Option<&[u8]>) -> Result<Vec<u8>, Vec<u8>> {
     let uid = crate::sys::getuid();
 
     let mut paths: Vec<CString> = Vec::new();
-    expand_paths(TMUX_SOCK, &mut paths, false);
-    // There can be only one socket: the first path.
-    let Some(path) = paths.first() else {
+    expand_paths(TMUX_SOCK, &mut paths, true);
+    // There can be only one socket: the first path. An unset variable has been dropped and an
+    // empty path is skipped, but any other path must be good.
+    let Some(path) = paths.iter().find(|path| !path.is_empty()) else {
         return Err(b"no suitable socket path".to_vec());
     };
+    let path = socket_directory(path.to_bytes())?;
 
-    let base = [path.to_bytes(), format!("/retmux-{uid}").as_bytes()].concat();
+    let base = [path.as_slice(), format!("/retmux-{uid}").as_bytes()].concat();
     let dir = OsStr::from_bytes(&base);
     if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(dir)
         && error.raw_os_error() != Some(EEXIST)
