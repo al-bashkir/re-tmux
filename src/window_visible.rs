@@ -35,6 +35,8 @@ struct WindowFacts {
     /// The place of the base pane in the list of panes of the window in z order (the first is the
     /// top pane). A pane in front of it is at a lower place.
     base_at: Option<usize>,
+    /// The menu of the window: it is above every pane.
+    menu: Option<MenuId>,
 }
 
 /// What the cut of the ranges needs of one pane in front of the base pane.
@@ -60,6 +62,7 @@ fn window_facts(base: PaneId) -> Option<WindowFacts> {
             sy: win.sy,
             sb_pos: win.sb_pos,
             base_at: win.z_index.iter().position(|item| item.id == base),
+            menu: win.menu,
         })
     })
 }
@@ -134,10 +137,45 @@ pub fn window_visible_start(
     }
 }
 
+/// Remove the cells `lb` to `rb` (both included) from the visible ranges. A range that the cells
+/// split in two becomes two.
+fn window_visible_ranges_remove(r: &mut visible_ranges, lb: i64, rb: i64) {
+    let right = rb + 1;
+    let mut i = 0;
+    while i < r.ranges.len() {
+        let ri = r.ranges[i];
+        let (start, end) = (i64::from(ri.px), i64::from(ri.px) + i64::from(ri.nx));
+        if ri.nx != 0 && right > start && lb < end {
+            if lb <= start {
+                // Remove the left part or the whole range.
+                let px = right.min(end);
+                r.ranges[i] = visible_range {
+                    px: px as u32,
+                    nx: (end - px) as u32,
+                };
+            } else {
+                // Keep the left part, and split off any right part.
+                r.ranges[i].nx = (lb - start) as u32;
+                if right < end {
+                    r.ranges.insert(
+                        i + 1,
+                        visible_range {
+                            px: right as u32,
+                            nx: (end - right) as u32,
+                        },
+                    );
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Construct the ranges array for the line at starting at px,py of width cells of the pane `base`
-/// that are unobstructed by the panes in front of it, with all positions in the window. If `r` is
-/// given, it is the ranges to start from instead of the whole width. A pane that is gone, or that
-/// is in no window, has no visible cell.
+/// that are unobstructed by the menu and the panes in front of it, with all positions in the
+/// window. If `r` is given, it is the ranges to start from instead of the whole width. A pane that
+/// is gone, or that is in no window, has no visible cell.
 pub fn window_visible_ranges_id(
     base: PaneId,
     px: u32,
@@ -149,6 +187,15 @@ pub fn window_visible_ranges_id(
         return visible_ranges { ranges: Vec::new() };
     };
     let mut r = window_visible_start((facts.sx, facts.sy), px, py, width, r);
+
+    if let Some((mx, my, msx, msy)) = facts.menu.and_then(menu_rect)
+        && py >= my
+        && py - my < msy
+        && msx != 0
+    {
+        let mx = i64::from(mx);
+        window_visible_ranges_remove(&mut r, mx, mx + i64::from(msx) - 1);
+    }
 
     // The panes in front of the base pane, from the one just in front of it to the top one. If
     // the base pane is not in the list, no pane is in front of it.
@@ -221,42 +268,8 @@ pub fn window_visible_ranges_id(
         // A pane completely outside the window (its left edge is beyond the right edge of
         // the window, or its right edge is left of it) covers nothing; without this the
         // split below would not end.
-        if lb > rb {
-            continue;
-        }
-
-        let mut i = 0;
-        while i < r.ranges.len() {
-            let ri = r.ranges[i];
-            let (rpx, end) = (i64::from(ri.px), i64::from(ri.px) + i64::from(ri.nx));
-            if lb > rpx && lb < end && rb >= end {
-                // If the left edge of the pane falls inside this range and the right edge
-                // covers up to the right of the range, then shrink the right edge of the
-                // range.
-                r.ranges[i].nx = (lb - rpx) as u32;
-            } else if rb >= rpx && rb < end && lb <= rpx {
-                // Else if the right edge of the pane falls inside this range and the left edge
-                // covers the left of the range, then move px forward to the right edge of the
-                // pane.
-                let cut = (rb + 1) - rpx;
-                r.ranges[i].nx = (i64::from(ri.nx) - cut) as u32;
-                r.ranges[i].px = (rpx + cut) as u32;
-            } else if lb > rpx && rb < end {
-                // Else if the pane is fully inside the range then split it into two ranges.
-                r.ranges[i].nx = (lb - rpx) as u32;
-                r.ranges.insert(
-                    i + 1,
-                    visible_range {
-                        px: (rb + 1) as u32,
-                        nx: (end - (rb + 1)) as u32,
-                    },
-                );
-            } else if lb <= rpx && rb >= end {
-                // If the pane completely covers this range then delete it (make it 0 length).
-                r.ranges[i].nx = 0;
-            }
-            // Otherwise the range is already obscured, do nothing.
-            i += 1;
+        if lb <= rb {
+            window_visible_ranges_remove(&mut r, lb, rb);
         }
     }
     r
@@ -290,6 +303,23 @@ mod tests {
 
         assert!(window_visible_start(size, 80, 3, 1, None).ranges.is_empty());
         assert!(window_visible_start(size, 5, 24, 1, None).ranges.is_empty());
+    }
+
+    #[test]
+    fn a_removed_run_shortens_splits_or_empties_a_range() {
+        let cut = |lb, rb| {
+            let mut r = visible_ranges {
+                ranges: vec![visible_range { px: 10, nx: 10 }],
+            };
+            window_visible_ranges_remove(&mut r, lb, rb);
+            pairs(&r)
+        };
+
+        assert_eq!(cut(0, 9), [(10, 10)]);
+        assert_eq!(cut(5, 12), [(13, 7)]);
+        assert_eq!(cut(15, 30), [(10, 5)]);
+        assert_eq!(cut(13, 14), [(10, 3), (15, 5)]);
+        assert_eq!(cut(0, 30), [(20, 0)]);
     }
 
     #[test]

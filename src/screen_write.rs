@@ -1236,8 +1236,8 @@ impl screen_write_ctx<'_> {
         }
     }
 
-    /// Is there a floating window pane in front of this pane that overlaps it? The answer is kept
-    /// in the context: panes do not move while a context is in use.
+    /// Is there a menu or a floating window pane in front of this pane that overlaps it? The
+    /// answer is kept in the context: panes do not move while a context is in use.
     fn pane_is_obscured(&mut self) -> bool {
         let Some(base) = self.pane else {
             return false;
@@ -1253,8 +1253,19 @@ impl screen_write_ctx<'_> {
             return false;
         };
 
-        // A pane that is not inside the window is cut off by the window.
         let (xoff, yoff) = (g.xoff as i64, g.yoff as i64);
+        let menu = with_state(|st| st.windows.with_any(w, |win| win.menu)).flatten();
+        if let Some((mx, my, msx, msy)) = menu.and_then(menu_rect)
+            && i64::from(mx) < xoff + i64::from(g.sx)
+            && i64::from(mx) + i64::from(msx) > xoff
+            && i64::from(my) < yoff + i64::from(g.sy)
+            && i64::from(my) + i64::from(msy) > yoff
+        {
+            self.flags |= SCREEN_WRITE_OBSCURED;
+            return true;
+        }
+
+        // A pane that is not inside the window is cut off by the window.
         if xoff < 0
             || yoff < 0
             || xoff + g.sx as i64 > g.wsx as i64
@@ -1289,7 +1300,7 @@ impl screen_write_ctx<'_> {
                 (
                     win.sx,
                     win.sy,
-                    win.z_index.first().is_some_and(|item| item.id == id),
+                    win.menu.is_none() && win.z_index.first().is_some_and(|item| item.id == id),
                 )
             })?;
             Some(WriteGeometry {
@@ -3217,14 +3228,22 @@ impl screen_write_ctx<'_> {
                     ttyctx.data = tty_ctx_data::N(w_length);
                     self.tty_send(tty_cmd_clearcharacter, &mut ttyctx);
                 } else {
-                    self.initctx(&mut ttyctx, 0, 0);
-                    if ci.wrapped && w_start == c_start {
-                        ttyctx.flags |= tty_ctx_flags::TTY_CTX_WRAPPED;
+                    self.initctx(&mut ttyctx, 0, 1);
+                    if ttyctx
+                        .flags
+                        .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
+                    {
+                        ttyctx.data = tty_ctx_data::N(w_length);
+                        self.tty_send(tty_cmd_redrawline, &mut ttyctx);
+                    } else {
+                        if ci.wrapped && w_start == c_start {
+                            ttyctx.flags |= tty_ctx_flags::TTY_CTX_WRAPPED;
+                        }
+                        let cells = data
+                            .get(w_start as usize..w_end as usize)
+                            .unwrap_or_default();
+                        self.tty_send_bytes(tty_cmd_cells, &mut ttyctx, Some(&ci.gc), cells, None);
                     }
-                    let cells = data
-                        .get(w_start as usize..w_end as usize)
-                        .unwrap_or_default();
-                    self.tty_send_bytes(tty_cmd_cells, &mut ttyctx, Some(&ci.gc), cells, None);
                 }
                 items += 1;
             }
@@ -3712,6 +3731,12 @@ impl screen_write_ctx<'_> {
         // Create space for character in insert mode.
         if mode.intersects(mode_flag::MODE_INSERT) && ins_width != 0 {
             self.collect_flush(0, "screen_write_cell");
+            if self.pane_is_obscured() {
+                if self.should_draw_line(cy) {
+                    self.redraw_line(&mut ttyctx, cy);
+                }
+                return;
+            }
             ttyctx.ocx += width - ins_width;
             ttyctx.data = tty_ctx_data::N(ins_width);
             if self.should_draw_line(cy) {
