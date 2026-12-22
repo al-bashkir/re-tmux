@@ -862,6 +862,9 @@ pub fn screen_alternate_off(s: &mut screen, gc: Option<&mut grid_cell>, cursor: 
         return false;
     }
 
+    // Clamp the cursor to the current screen size.
+    s.cy = s.cy.min(s.grid().sy - 1);
+
     // Restore the saved grid.
     let hsize = s.grid().hsize;
     // The screen is in the alternate screen here, so it has a saved grid.
