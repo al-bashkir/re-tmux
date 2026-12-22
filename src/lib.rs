@@ -1214,6 +1214,8 @@ const SCREEN_WRITE_SYNC: i32 = 0x1;
 /// A floating pane overlaps the pane (valid only with `SCREEN_WRITE_CHECKED_IF_OBSCURED`).
 const SCREEN_WRITE_OBSCURED: i32 = 0x2;
 const SCREEN_WRITE_CHECKED_IF_OBSCURED: i32 = 0x4;
+/// The write is the flush of the output that was collected in sync mode.
+const SCREEN_WRITE_PENDING: i32 = 0x10;
 
 /// What a screen write context writes to besides its screen: it sets up the `tty_ctx` of each
 /// write.
@@ -1319,8 +1321,6 @@ struct screen_write_ctx<'a> {
 
     /// The item that the cells written next are collected in (the default item when it is empty).
     item: screen_write_citem,
-    scrolled: u32,
-    bg: u32,
 
     screen: std::marker::PhantomData<&'a mut screen>,
 }
@@ -1658,8 +1658,6 @@ struct window_pane {
     resize_queue: VecDeque<window_pane_resize>,
     resize_timer: Timer,
     sync_timer: Timer,
-    /// What changed while the pane was in sync mode.
-    sync: screen_write::SyncPending,
 
     /// The input parser of the pty of the pane. The pane drops it in `window_pane_destroy`, before
     /// the pane itself goes (its drop writes to the pane).
@@ -2345,9 +2343,9 @@ enum TtyTarget {
     None,
     /// A pane, drawn by the screen writer.
     Pane(PaneId),
-    /// A pane, for the scroll that sync mode held back: where a command would redraw the pane,
-    /// the lines of the region are only marked, and drawn by the flush.
-    PaneSync(PaneId),
+    /// A pane, for the scroll of the output that sync mode held back: where a command would
+    /// redraw the pane, redraws of the lines are collected, and the flush draws them.
+    PanePending(PaneId),
     /// A pane, for the image commands: they have no redraw.
     #[cfg(feature = "sixel")]
     PaneImage(PaneId),

@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # When only some lines are redrawn after a synchronized update, a line
 # following a wrapped line must be drawn at its own position, not where the
 # cursor happens to be.
@@ -11,7 +13,7 @@ export PATH TERM LC_ALL
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
 
-DIR=$(mktemp -d) || exit 1
+DIR=$(test_tmpdir) || exit 1
 TMUX_TMPDIR=$DIR
 export TMUX_TMPDIR
 
@@ -28,33 +30,11 @@ fail()
 
 cleanup()
 {
-	$OUTER kill-server 2>/dev/null
-	$INNER kill-server 2>/dev/null
+	stop_server $OUTER || exit 1
+	stop_server $INNER || exit 1
 	rm -rf "$DIR"
 }
 trap cleanup 0 1 15
-
-wait_for_file()
-{
-	i=0
-	while [ "$i" -lt 50 ] && [ ! -e "$1" ]; do
-		sleep 0.1
-		i=$((i + 1))
-	done
-	[ -e "$1" ] || fail "$2"
-}
-
-wait_for_client()
-{
-	i=0
-	while [ "$i" -lt 50 ]; do
-		$INNER list-clients -F '#{client_termfeatures}' 2>/dev/null |
-		    grep -q 'sync' && return 0
-		sleep 0.1
-		i=$((i + 1))
-	done
-	fail "sync-capable client did not attach"
-}
 
 cat >"$EMITTER" <<'PERL'
 use strict;
@@ -101,12 +81,13 @@ $OUTER new-session -d -s outer -x 80 -y 24 \
     exit 1
 $OUTER set-option -g status off || exit 1
 $OUTER set-option -g window-size manual || exit 1
-wait_for_client
+wait_for_text sync $INNER list-clients -F '#{client_termfeatures}' ||
+	fail "sync-capable client did not attach"
 
-wait_for_file "$DIR/painted" "application did not paint"
+wait_until test -e "$DIR/painted" || fail "application did not paint"
 sleep 1
 : >"$CONTROL"
-wait_for_file "$DIR/done" "application did not finish"
+wait_until test -e "$DIR/done" || fail "application did not finish"
 sleep 1
 
 $OUTER capture-pane -p -t outer:0.0 >"$DIR/screen" || exit 1

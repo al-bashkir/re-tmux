@@ -2166,7 +2166,7 @@ pub fn redraw_client_damage(cid: ClientId) {
 fn redraw_pane_clean(id: PaneId) {
     // The stop does nothing for a pane that is not in sync mode.
     screen_write_stop_sync_id(id);
-    screen_write_clear_dirty(id);
+    screen_write_clear_pending(id);
 }
 
 /// Draw a scene to client.

@@ -1,7 +1,5 @@
 #!/bin/sh
 
-# Fails on tmux 3.8 on purpose: a drag draws the rows that it does not touch again.
-#
 # Synchronized drag output must not cause a full redraw of untouched rows.
 
 PATH=/bin:/usr/bin

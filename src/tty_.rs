@@ -2165,7 +2165,7 @@ impl TtyTarget {
         match self {
             TtyTarget::None => {}
             TtyTarget::Pane(id) => screen_write_damage_lines(id, py, ny),
-            TtyTarget::PaneSync(id) => screen_write_sync_redraw(id, py, ny),
+            TtyTarget::PanePending(id) => screen_write_collect_redraw_lines(id, py, ny),
             #[cfg(feature = "sixel")]
             TtyTarget::PaneImage(_) => {}
         }
@@ -2177,7 +2177,7 @@ impl TtyTarget {
     fn set_client(self, ctx: &mut tty_ctx, c: &client) -> i32 {
         match self {
             TtyTarget::None => 0,
-            TtyTarget::Pane(id) | TtyTarget::PaneSync(id) => screen_write_set_client(id, ctx, c),
+            TtyTarget::Pane(id) | TtyTarget::PanePending(id) => screen_write_set_client(id, ctx, c),
             #[cfg(feature = "sixel")]
             TtyTarget::PaneImage(id) => tty_image_set_client(id, ctx, c),
         }

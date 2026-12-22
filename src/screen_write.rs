@@ -46,10 +46,12 @@ pub enum screen_write_citem_type {
     #[default]
     Text,
     Clear,
+    Redraw,
 }
 
 /// A run of collected cells (`Text`: `used` bytes at `x` in the data of the line, all with the
-/// cell `gc`) or a run of cleared cells (`Clear`). An empty item is all zero.
+/// cell `gc`), a run of cleared cells (`Clear`) or a run of cells to draw again from the grid
+/// (`Redraw`). An empty item is all zero.
 #[derive(Copy, Clone)]
 pub struct screen_write_citem {
     x: u32,
@@ -121,17 +123,40 @@ impl screen_write_cline {
         self.data = vec![0; sx as usize];
     }
 
-    /// Trim the items for a new item at `x` with `used` cells: the items under the new item are
-    /// removed or cut. Returns the position of the item that the new item goes before (none: at
-    /// the end). `wrapped` is set if a removed item starts the line and wraps.
-    fn trim(&mut self, x: u32, used: u32, wrapped: &mut bool) -> Option<usize> {
-        let sx = x;
-        let ex = x + used - 1;
+    /// Trim the items for the new item: an item of the same kind that overlaps or touches it
+    /// becomes a part of it, and the other items under it are removed or cut. Returns the
+    /// position of the item that the new item goes before (none: at the end). The new item wraps
+    /// if a removed item starts the line and wraps.
+    fn trim(&mut self, new: &mut screen_write_citem) -> Option<usize> {
+        let mut sx = new.x;
+        let mut ex = sx + new.used - 1;
 
         let mut i = 0;
         while let Some(ci) = self.items.get_mut(i) {
             let csx = ci.x;
             let cex = ci.x + ci.used - 1;
+
+            // Merge overlapping or adjacent items.
+            if csx <= ex + 1 && cex + 1 >= sx && ci.type_ == new.type_ {
+                let merge = match ci.type_ {
+                    screen_write_citem_type::Redraw => true,
+                    screen_write_citem_type::Clear => ci.bg == new.bg,
+                    screen_write_citem_type::Text => {
+                        grid_cells_look_equal(&ci.gc, &new.gc)
+                            && (csx >= sx || !new.wrapped)
+                            && (sx >= csx || !ci.wrapped)
+                    }
+                };
+                if merge {
+                    sx = sx.min(csx);
+                    ex = ex.max(cex);
+                    new.x = sx;
+                    new.used = ex - sx + 1;
+                    new.wrapped |= ci.wrapped;
+                    self.items.remove(i);
+                    continue;
+                }
+            }
 
             // Item is entirely before.
             if cex < sx {
@@ -147,7 +172,7 @@ impl screen_write_cline {
             // Item is entirely inside.
             if csx >= sx && cex <= ex {
                 if csx == 0 && ci.wrapped {
-                    *wrapped = true;
+                    new.wrapped = true;
                 }
                 self.items.remove(i);
                 continue;
@@ -183,19 +208,19 @@ impl screen_write_cline {
 
     /// Insert an item in the order of `x`, over the items that it covers.
     fn insert(&mut self, mut ci: screen_write_citem) {
-        match self.trim(ci.x, ci.used, &mut ci.wrapped) {
+        match self.trim(&mut ci) {
             Some(before) => self.items.insert(before, ci),
             None => self.items.push(ci),
         }
     }
 
-    /// Insert a clear for `nx` cells from `px` (nothing for no cells).
-    fn insert_clear(&mut self, px: u32, nx: u32, bg: u32) {
+    /// Insert a clear (or a redraw) for `nx` cells from `px` (nothing for no cells).
+    fn insert_clear(&mut self, px: u32, nx: u32, bg: u32, type_: screen_write_citem_type) {
         if nx != 0 {
             self.insert(screen_write_citem {
                 x: px,
                 used: nx,
-                type_: screen_write_citem_type::Clear,
+                type_,
                 bg,
                 ..screen_write_citem::default()
             });
@@ -203,16 +228,56 @@ impl screen_write_cline {
     }
 }
 
-/// The collected output of a screen: one line for each row, and the rows `start` to `end` (not
-/// included) that may have items (none if the two are equal).
+/// The collected output of a screen: one line for each row, the rows `start` to `end` (not
+/// included) that may have items (none if the two are equal), and the scroll of the region
+/// `rupper` to `rlower` by `scrolled` lines with the background `bg` that is not written yet. It
+/// stays here over the writes while the screen is in sync mode.
 #[derive(Default)]
 pub struct screen_write_list {
     lines: Vec<screen_write_cline>,
     start: u32,
     end: u32,
+    scrolled: u32,
+    rupper: u32,
+    rlower: u32,
+    bg: u32,
 }
 
 impl screen_write_list {
+    /// Insert an item on the line `y` (a line that is not in the list is not stored).
+    fn insert(&mut self, y: u32, ci: screen_write_citem) {
+        if let Some(cl) = self.lines.get_mut(y as usize) {
+            cl.insert(ci);
+            self.mark_lines(y, y + 1);
+        }
+    }
+
+    /// Collect a redraw of the `nx` by `ny` cells at `(px, py)`, cut to the width `sx` and the
+    /// lines of the list.
+    fn redraw(&mut self, sx: u32, px: u32, py: u32, nx: u32, ny: u32) {
+        let sy = self.lines.len() as u32;
+        if px >= sx || py >= sy || nx == 0 || ny == 0 {
+            return;
+        }
+        let item = screen_write_citem {
+            x: px,
+            used: nx.min(sx - px),
+            type_: screen_write_citem_type::Redraw,
+            ..screen_write_citem::default()
+        };
+        for y in py..py + ny.min(sy - py) {
+            self.insert(y, item);
+        }
+    }
+
+    /// Throw away all that is collected.
+    fn discard(&mut self) {
+        for cl in &mut self.lines {
+            cl.items.clear();
+        }
+        (self.start, self.end, self.scrolled) = (0, 0, 0);
+    }
+
     /// The rows `from` to `to` (not included) may have items now.
     fn mark_lines(&mut self, from: u32, to: u32) {
         if self.start == self.end {
@@ -221,14 +286,6 @@ impl screen_write_list {
             self.start = self.start.min(from);
             self.end = self.end.max(to);
         }
-    }
-
-    /// The lines that may have items.
-    fn marked(&mut self) -> &mut [screen_write_cline] {
-        let end = (self.end as usize).min(self.lines.len());
-        self.lines
-            .get_mut(self.start as usize..end)
-            .unwrap_or_default()
     }
 }
 
@@ -434,125 +491,52 @@ fn screen_write_cell_is_single(gc: &grid_cell) -> bool {
             .intersects(grid_flag::CLEARED | grid_flag::PADDING | grid_flag::TAB)
 }
 
-/// Send what was held back while the pane was in sync mode: the scroll, then the lines that
-/// changed. Nothing happens if no line changed, or if the pane is gone.
-fn screen_write_flush_dirty(id: PaneId) {
-    if with_state(|st| st.panes.with_any(id, |wp| wp.sync.dirty.is_empty())) != Some(false) {
+/// Write what was collected while the pane was in sync mode. A pane that shows a mode now does
+/// not get it: its base screen is not on the terminals. A pane that is gone has nothing.
+fn screen_write_flush_pending(id: PaneId) {
+    if window_pane_mode_first_id(id).is_some() {
+        screen_write_clear_pending(id);
         return;
     }
-    // The list was not empty, so the pane was there. It stays while the context lives: the draw
-    // frees no pane.
+    let pending = with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            let list = wp.base.write_list.as_deref();
+            list.is_some_and(|list| list.start != list.end || list.scrolled != 0)
+        })
+    });
+    if pending != Some(true) {
+        return;
+    }
+    // The pane stays while the context lives: the draw frees no pane.
     let Some(mut ctx) = screen_write_start_base_id(id) else {
         return;
     };
-
-    let mut ttyctx = tty_ctx::default();
-    let mut lines = 0;
-
-    ctx.initctx(&mut ttyctx, 1, 1);
-    ctx.sync_apply_scroll(&mut ttyctx);
-
-    // The list goes out of the pane, so no scope of the table is open while the lines are drawn.
-    // The draw does not read the list: the pane is not in sync mode (the callers cleared it).
-    let dirty = with_state(|st| {
-        st.panes
-            .with_mut_any(id, |wp| std::mem::take(&mut wp.sync.dirty))
-    })
-    .unwrap_or_default();
-
-    let (_, sy) = ctx.size();
-    if !ctx.pane_has_flags(window_pane_flags::PANE_REDRAW) {
-        for y in 0..sy {
-            if dirty.get(y as usize) == Some(&1) {
-                ctx.redraw_line(&mut ttyctx, y);
-                lines += 1;
-            }
-        }
-    }
-    log_debug!(
-        "screen_write_flush_dirty: %{} had {lines} dirty lines",
-        id.0
-    );
-
+    ctx.flags |= SCREEN_WRITE_PENDING;
     ctx.stop();
-    screen_write_clear_dirty(id);
 }
 
-/// Clear what a pane (live or closed) holds back for sync mode. A pane that is gone has nothing.
-/// No server code runs in the scope: the free of the list.
-pub fn screen_write_clear_dirty(id: PaneId) {
+/// Throw away what a pane (live or closed) has collected for sync mode. A pane that is gone has
+/// nothing. No server code runs in the scope.
+pub fn screen_write_clear_pending(id: PaneId) {
     with_state(|st| {
-        st.panes
-            .with_mut_any(id, |wp| wp.sync = SyncPending::default())
+        st.panes.with_mut_any(id, |wp| {
+            if let Some(list) = wp.base.write_list.as_deref_mut() {
+                list.discard();
+            }
+        })
     });
 }
 
-/// What a pane in sync mode has to send to the terminals when the update ends.
-#[derive(Default)]
-pub struct SyncPending {
-    /// The lines (one byte each, 1 for dirty) that changed: empty if none changed, else one byte
-    /// for each line of the screen at the first change.
-    dirty: Vec<u8>,
-    /// The number of lines that the region `rupper` to `rlower` has to scroll up, with the
-    /// background `bg`.
-    scrolled: u32,
-    rupper: u32,
-    rlower: u32,
-    bg: u32,
-}
-
-impl SyncPending {
-    /// Make the dirty list fit a screen of `sy` lines. A list for a screen of another size is no
-    /// use: then all lines are marked and nothing is scrolled.
-    fn allocate(&mut self, sy: u32) {
-        if self.dirty.len() != sy as usize {
-            let had = !self.dirty.is_empty();
-            if had {
-                self.scrolled = 0;
-            }
-            self.dirty = vec![u8::from(had); sy as usize];
-        }
-    }
-
-    /// Mark the lines `from` to `to` (not included) as changed. Lines past the end are cut.
-    fn mark(&mut self, from: u32, to: u32) {
-        let to = (to as usize).min(self.dirty.len());
-        if let Some(lines) = self.dirty.get_mut(from as usize..to) {
-            lines.fill(1);
-        }
-    }
-
-    /// Hold back a scroll up by `n` lines of the region `rupper` to `rlower` of a screen of `sy`
-    /// lines. The region is in the screen and `n` is less than its height.
-    fn scroll(&mut self, sy: u32, n: u32, rupper: u32, rlower: u32, bg: u32) {
-        self.allocate(sy);
-        if self.scrolled != 0 && (self.rupper, self.rlower, self.bg) != (rupper, rlower, bg) {
-            self.mark(0, sy);
-            self.scrolled = 0;
-            return;
-        }
-
-        // Keep the dirty lines aligned with the scrolled grid.
-        if let Some(region) = self.dirty.get_mut(rupper as usize..=rlower as usize) {
-            region.copy_within(n as usize.., 0);
-        }
-        self.mark(rlower + 1 - n, rlower + 1);
-
-        (self.rupper, self.rlower, self.bg) = (rupper, rlower, bg);
-        self.scrolled = self.scrolled.saturating_add(n);
-        if self.scrolled > rlower - rupper {
-            self.mark(rupper, rlower + 1);
-            self.scrolled = 0;
-        }
-    }
-}
-
-/// Redraw the lines that a scroll held back in sync mode moved, for a client that cannot scroll
-/// them itself: they are marked dirty, and the flush draws them for all clients.
-pub fn screen_write_sync_redraw(id: PaneId, py: u32, ny: u32) {
+/// Collect a redraw of the lines of the base screen of a pane that a scroll of pending output
+/// moved, for a client that cannot scroll them itself: the flush draws them for all clients.
+pub fn screen_write_collect_redraw_lines(id: PaneId, py: u32, ny: u32) {
     with_state(|st| {
-        st.panes
-            .with_mut_any(id, |wp| wp.sync.mark(py, py.saturating_add(ny)))
+        st.panes.with_mut_any(id, |wp| {
+            let sx = wp.base.grid().sx;
+            if let Some(list) = wp.base.write_list.as_deref_mut() {
+                list.redraw(sx, 0, py, sx, ny);
+            }
+        })
     });
 }
 
@@ -729,8 +713,6 @@ fn screen_write_init<'a>(s: *mut screen) -> screen_write_ctx<'a> {
         flags: 0,
         target: WriteTarget::None,
         item: screen_write_citem::default(),
-        scrolled: 0,
-        bg: 8,
         screen: PhantomData,
     };
     if ctx.screen().write_list.is_none() {
@@ -1443,7 +1425,7 @@ impl screen_write_ctx<'_> {
     }
 
     /// Should the line `y` be drawn to the terminals? (See `should_draw_lines`.)
-    fn should_draw_line(&self, y: u32) -> bool {
+    fn should_draw_line(&mut self, y: u32) -> bool {
         self.should_draw_lines(y, 1)
     }
 
@@ -1508,32 +1490,34 @@ impl screen_write_ctx<'_> {
         ttyctx.target.redraw(0, ttyctx.sy);
     }
 
-    /// Should we draw the lines `y` to `y + ny` to the TTY? Not when the pane is going to be
-    /// redrawn (or its output dropped): what is drawn now would be replaced. Not while the pane
-    /// is in sync mode either, but then the lines are marked dirty so that they are drawn when it
-    /// stops.
-    fn should_draw_lines(&self, y: u32, ny: u32) -> bool {
-        let (_, sy) = self.size();
+    /// Keep pending output until the end of a synchronized update.
+    fn keep_pending(&self) -> bool {
+        self.screen().mode.intersects(mode_flag::MODE_SYNC)
+    }
 
+    /// Should we draw the `nx` by `ny` cells at `(px, py)` to the TTY? Not when the pane is going
+    /// to be redrawn (or its output dropped): what is drawn now would be replaced. Not while the
+    /// output is kept pending either, but then a redraw of the cells is collected.
+    fn should_draw_cells(&mut self, px: u32, py: u32, nx: u32, ny: u32) -> bool {
         if self.pane_has_flags(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_DROP) {
             return false;
         }
-        if self.screen().mode.intersects(mode_flag::MODE_SYNC) {
-            if let Some(id) = self.pane
-                && y < sy
-                && ny != 0
-            {
-                // No server code runs in the scope.
-                with_state(|st| {
-                    st.panes.with_mut_any(id, |p| {
-                        p.sync.allocate(sy);
-                        p.sync.mark(y, y.saturating_add(ny));
-                    })
-                });
+        if self.keep_pending() {
+            if self.has_pane() {
+                let (sx, _) = self.size();
+                if let Some(list) = self.screen_mut().write_list.as_deref_mut() {
+                    list.redraw(sx, px, py, nx, ny);
+                }
             }
             return false;
         }
         true
+    }
+
+    /// `should_draw_cells` for the whole lines `y` to `y + ny`.
+    fn should_draw_lines(&mut self, y: u32, ny: u32) -> bool {
+        let (sx, _) = self.size();
+        self.should_draw_cells(0, y, sx, ny)
     }
 
     /// Write a command to the terminals. The source of the command is the screen of the context.
@@ -1570,7 +1554,7 @@ impl screen_write_ctx<'_> {
 
     /// The end of a write that changed the line `y`: write the command to the terminals, or
     /// redraw the line if the pane is obscured. Nothing is written if the line is not drawn.
-    fn write_line(&self, cmd: tty_cmd_fn, ttyctx: &mut tty_ctx, y: u32) {
+    fn write_line(&mut self, cmd: tty_cmd_fn, ttyctx: &mut tty_ctx, y: u32) {
         if !self.should_draw_lines(y, 1) {
             return;
         }
@@ -1588,7 +1572,7 @@ impl screen_write_ctx<'_> {
     /// The end of a write that changed the lines `y` to `y + ny`: write the command to the
     /// terminals, or redraw the pane if it is obscured. Nothing is written if the lines are not
     /// drawn.
-    fn write_lines(&self, cmd: tty_cmd_fn, ttyctx: &mut tty_ctx, y: u32, ny: u32) {
+    fn write_lines(&mut self, cmd: tty_cmd_fn, ttyctx: &mut tty_ctx, y: u32, ny: u32) {
         if !self.should_draw_lines(y, ny) {
             return;
         }
@@ -1863,7 +1847,7 @@ impl screen_write_ctx<'_> {
         let ci = screen_write_citem {
             x: 0,
             used: sx,
-            type_: screen_write_citem_type::Clear,
+            type_: self.clear_type(),
             bg,
             ..self.item
         };
@@ -2025,6 +2009,13 @@ impl screen_write_ctx<'_> {
             gl.flags |= grid_line_flag::WRAPPED;
         }
 
+        if wrapped && self.keep_pending() {
+            // To reproduce the wrap, tty_draw_line needs full lines. Mark this line and, unless
+            // scrolling will mark it, the next line.
+            self.collect_flush(1, "screen_write_linefeed");
+            self.should_draw_lines(cy, if cy == rlower { 1 } else { 2 });
+        }
+
         log_debug!(
             "screen_write_linefeed: at {},{} (region {}-{})",
             cx,
@@ -2033,9 +2024,8 @@ impl screen_write_ctx<'_> {
             rlower
         );
 
-        if bg != self.bg {
+        if self.scroll_changes_background(bg) {
             self.collect_flush(1, "screen_write_linefeed");
-            self.bg = bg;
         }
 
         let (_, sy) = self.size();
@@ -2054,7 +2044,6 @@ impl screen_write_ctx<'_> {
             }
             grid_view_scroll_region_up(self.screen_mut().grid_mut(), rupper, rlower, bg);
             self.collect_scroll(bg);
-            self.scrolled += 1;
         } else if cy < sy - 1 {
             self.set_cursor(-1, cy as i32 + 1);
         }
@@ -2071,9 +2060,8 @@ impl screen_write_ctx<'_> {
             lines = rlower - rupper + 1;
         }
 
-        if bg != self.bg {
+        if self.scroll_changes_background(bg) {
             self.collect_flush(1, "screen_write_scrollup");
-            self.bg = bg;
         }
 
         #[cfg(feature = "sixel")]
@@ -2085,7 +2073,6 @@ impl screen_write_ctx<'_> {
             grid_view_scroll_region_up(self.screen_mut().grid_mut(), rupper, rlower, bg);
             self.collect_scroll(bg);
         }
-        self.scrolled += lines;
     }
 
     /// Scroll down.
@@ -2941,7 +2928,7 @@ extern "C-unwind" fn screen_write_sync_callback(_fd: i32, _events: i16, arg: *mu
         })
     });
     if flush == Some(true) {
-        screen_write_flush_dirty(id);
+        screen_write_flush_pending(id);
     }
 }
 
@@ -2982,7 +2969,7 @@ pub fn screen_write_stop_sync_id(id: PaneId) {
         return;
     }
 
-    screen_write_flush_dirty(id);
+    screen_write_flush_pending(id);
 
     log_debug!("screen_write_stop_sync: %{} stopped sync mode", id.0);
 }
@@ -3109,21 +3096,51 @@ impl screen_write_ctx<'_> {
         }
     }
 
+    /// The kind of item for a whole line that is cleared.
+    fn clear_type(&self) -> screen_write_citem_type {
+        if self.keep_pending() {
+            screen_write_citem_type::Redraw
+        } else {
+            screen_write_citem_type::Clear
+        }
+    }
+
+    /// Is there collected scrolling with another background than `bg`?
+    fn scroll_changes_background(&self, bg: u32) -> bool {
+        let list = self.screen().write_list.as_deref();
+        list.is_some_and(|list| list.scrolled != 0 && list.bg != bg)
+    }
+
     /// Scroll collected lines up.
     fn collect_scroll(&mut self, bg: u32) {
         let (sx, _) = self.size();
         let s = self.screen();
-        let region = s.rupper as usize..=s.rlower as usize;
+        let (rupper, rlower) = (s.rupper, s.rlower);
         let item = screen_write_citem {
             used: sx,
-            type_: screen_write_citem_type::Clear,
+            type_: self.clear_type(),
             bg,
             ..screen_write_citem::default()
         };
+        let Some(list) = self.screen_mut().write_list.as_deref_mut() else {
+            return;
+        };
+
+        // Only one scroll of one region can be held: draw all again for another one.
+        if list.scrolled != 0 && (list.rupper, list.rlower, list.bg) != (rupper, rlower, bg) {
+            list.redraw(sx, 0, 0, sx, u32::MAX);
+            list.scrolled = 0;
+        }
+        if list.scrolled == 0 {
+            (list.rupper, list.rlower, list.bg) = (rupper, rlower, bg);
+        }
+        if list.scrolled < rlower + 1 - rupper {
+            list.scrolled += 1;
+        }
 
         // The first line of the region goes to the end of it with its data, as the rest go up. A
         // line that is not in the list is not scrolled.
-        if let Some(lines) = self.lines_mut().get_mut(region)
+        if let Some(lines) = list.lines.get_mut(rupper as usize..=rlower as usize)
             && let Some(first) = lines.first_mut()
         {
             first.items.clear();
@@ -3132,22 +3149,15 @@ impl screen_write_ctx<'_> {
                 last.items.push(item);
             }
         }
-        let s = self.screen();
-        let (rupper, rlower) = (s.rupper, s.rlower);
-        self.mark_lines(rupper, rlower + 1);
+        list.mark_lines(rupper, rlower + 1);
     }
 
     /// Throw away the collected cells and the collected scrolling: they are not written, or the
     /// pane was redrawn instead.
     fn collect_discard(&mut self) {
         if let Some(list) = self.screen_mut().write_list.as_deref_mut() {
-            for cl in list.marked() {
-                cl.items.clear();
-            }
-            (list.start, list.end) = (0, 0);
+            list.discard();
         }
-        self.scrolled = 0;
-        self.bg = 8;
     }
 
     /// Flush collected scrolling. Returns false if the pane was redrawn instead (it is obscured).
@@ -3172,101 +3182,32 @@ impl screen_write_ctx<'_> {
             return false;
         }
 
-        let s = self.screen();
-        let (rupper, rlower) = (s.rupper, s.rlower);
+        let list = self.screen().write_list.as_deref();
+        let Some((scrolled, rupper, rlower, bg)) =
+            list.map(|l| (l.scrolled, l.rupper, l.rlower, l.bg))
+        else {
+            return true;
+        };
         log_debug!(
-            "screen_write_collect_flush_scrolled: scrolled {} (region {}-{})",
-            self.scrolled,
-            rupper,
-            rlower
+            "screen_write_collect_flush_scrolled: scrolled {scrolled} (region {rupper}-{rlower})"
         );
-        if self.scrolled > rlower - rupper + 1 {
-            self.scrolled = rlower - rupper + 1;
-        }
 
         // C also cuts orlower for a pane that reaches below the window here; such a pane is
         // obscured, so it was redrawn above.
-        ttyctx.data = tty_ctx_data::N(self.scrolled);
-        ttyctx.bg = self.bg;
+        (ttyctx.orupper, ttyctx.orlower) = (rupper, rlower);
+        ttyctx.data = tty_ctx_data::N(scrolled);
+        ttyctx.bg = bg;
+        // The flush of pending output: a client that cannot scroll gets redraws of the lines in
+        // the same flush.
+        if self.flags & SCREEN_WRITE_PENDING != 0
+            && let Some(id) = self.pane
+        {
+            ttyctx.target = TtyTarget::PanePending(id);
+        }
         self.tty_send(tty_cmd_scrollup, &mut ttyctx);
 
         self.pane_scrollbar_redraw();
         true
-    }
-
-    /// Hold back the collected scrolling of a pane in sync mode until the update ends.
-    fn sync_scroll_dirty(&self) {
-        let (_, sy) = self.size();
-        let s = self.screen();
-        let (rupper, rlower) = (s.rupper, s.rlower);
-        let ry = rlower + 1 - rupper;
-        let n = self.scrolled.min(ry);
-        let Some(id) = self.pane else {
-            return;
-        };
-        if n == ry || rlower >= sy || self.pane_scrollbar_overlay_visible() {
-            self.should_draw_lines(rupper, ry);
-            return;
-        }
-        if self.pane_has_flags(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_DROP) {
-            return;
-        }
-        let bg = self.bg;
-        with_state(|st| {
-            st.panes
-                .with_mut_any(id, |p| p.sync.scroll(sy, n, rupper, rlower, bg))
-        });
-        self.pane_scrollbar_redraw();
-    }
-
-    /// Send the scroll that was held back to the terminals.
-    fn sync_apply_scroll(&self, ttyctx: &mut tty_ctx) {
-        let Some(id) = self.pane else {
-            return;
-        };
-        let (_, sy) = self.size();
-        let Some((n, rupper, rlower, bg)) = with_state(|st| {
-            st.panes.with_mut_any(id, |wp| {
-                let n = std::mem::take(&mut wp.sync.scrolled);
-                (n, wp.sync.rupper, wp.sync.rlower, wp.sync.bg)
-            })
-        }) else {
-            return;
-        };
-        if n == 0 || self.pane_has_flags(window_pane_flags::PANE_REDRAW) {
-            return;
-        }
-        // The screen got another size, or the pane cannot be scrolled now: draw the lines.
-        let fits = rlower < sy && rupper <= rlower;
-        if !fits
-            || ttyctx
-                .flags
-                .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
-            || self.pane_scrollbar_overlay_visible()
-        {
-            let (from, to) = if fits { (rupper, rlower + 1) } else { (0, sy) };
-            with_state(|st| st.panes.with_mut_any(id, |wp| wp.sync.mark(from, to)));
-            return;
-        }
-
-        log_debug!(
-            "screen_write_sync_apply_scroll: %{} scroll of {n} (region {rupper}-{rlower})",
-            id.0
-        );
-
-        // C also cuts orlower for a pane that reaches below the window here; such a pane is
-        // obscured.
-        let target = ttyctx.target;
-        let (orupper, orlower) = (ttyctx.orupper, ttyctx.orlower);
-        ttyctx.target = TtyTarget::PaneSync(id);
-        (ttyctx.orupper, ttyctx.orlower) = (rupper, rlower);
-        ttyctx.data = tty_ctx_data::N(n);
-        ttyctx.bg = bg;
-        self.tty_send(tty_cmd_scrollup, ttyctx);
-
-        ttyctx.target = target;
-        (ttyctx.orupper, ttyctx.orlower) = (orupper, orlower);
-        ttyctx.data = tty_ctx_data::N(0);
     }
 
     /// Flush a collected line: every item is written in the parts of the line that are visible,
@@ -3314,6 +3255,10 @@ impl screen_write_ctx<'_> {
                     ttyctx.bg = ci.bg;
                     ttyctx.data = tty_ctx_data::N(w_length);
                     self.tty_send(tty_cmd_clearcharacter, &mut ttyctx);
+                } else if ci.type_ == screen_write_citem_type::Redraw {
+                    self.initctx(&mut ttyctx, 1, 1);
+                    ttyctx.data = tty_ctx_data::N(w_length);
+                    self.tty_send(tty_cmd_redrawline, &mut ttyctx);
                 } else {
                     self.initctx(&mut ttyctx, 0, 1);
                     if ttyctx
@@ -3363,43 +3308,29 @@ impl screen_write_ctx<'_> {
             self.collect_discard();
             return;
         }
-        if self.screen().mode.intersects(mode_flag::MODE_SYNC) {
-            // Keep the scrolling and mark the lines that have changed so that they are sent when
-            // the sync stops.
-            let (_, sy) = self.size();
-            if self.scrolled != 0 {
-                self.sync_scroll_dirty();
-            }
-            let (start, end) = self.marked_rows();
-            for y in start..end.min(sy) {
-                let has_items = self
-                    .lines_mut()
-                    .get(y as usize)
-                    .is_some_and(|cl| !cl.items.is_empty());
-                if has_items {
-                    self.should_draw_line(y);
-                }
-            }
-            self.collect_discard();
+        let (_, sy) = self.size();
+        let (_, end) = self.marked_rows();
+        if self.keep_pending() {
             return;
         }
 
-        if self.scrolled != 0 {
+        let list = self.screen().write_list.as_deref();
+        if list.is_some_and(|list| list.scrolled != 0) {
             if !self.collect_flush_scrolled() {
                 self.collect_discard();
                 return;
             }
-            self.scrolled = 0;
+            if let Some(list) = self.screen_mut().write_list.as_deref_mut() {
+                list.scrolled = 0;
+            }
         }
-        self.bg = 8;
 
         if scroll_only != 0 {
             return;
         }
 
         let (cx, cy) = self.cursor();
-        let (_, sy) = self.size();
-        let (start, end) = self.marked_rows();
+        let (start, _) = self.marked_rows();
         for y in start..end.min(sy) {
             items += self.collect_flush_line(y);
         }
@@ -3413,14 +3344,16 @@ impl screen_write_ctx<'_> {
         log_debug!("screen_write_collect_flush: flushed {items} items ({from})",);
     }
 
-    /// Insert an item on current line.
-    fn collect_insert(&mut self, ci: screen_write_citem) {
+    /// Insert an item on current line. It becomes a redraw while output is kept pending.
+    fn collect_insert(&mut self, mut ci: screen_write_citem) {
         let (_, cy) = self.cursor();
 
-        if let Some(cl) = self.lines_mut().get_mut(cy as usize) {
-            cl.insert(ci);
+        if self.keep_pending() {
+            ci.type_ = screen_write_citem_type::Redraw;
         }
-        self.mark_lines(cy, cy + 1);
+        if let Some(list) = self.screen_mut().write_list.as_deref_mut() {
+            list.insert(cy, ci);
+        }
         self.item = screen_write_citem::default();
     }
 
@@ -3506,7 +3439,14 @@ fn screen_write_clear_padding(gd: &mut grid, px: u32, py: u32) -> bool {
 /// Insert clears in the line `cl` (the line `y` of the grid) for a range of cells already cleared
 /// in the grid. Adjacent cells may have come from different characters and so have different
 /// backgrounds, so this is done in runs of the same colour.
-fn screen_write_insert_clears(cl: &mut screen_write_cline, gd: &grid, y: u32, px: u32, nx: u32) {
+fn screen_write_insert_clears(
+    cl: &mut screen_write_cline,
+    gd: &grid,
+    y: u32,
+    px: u32,
+    nx: u32,
+    type_: screen_write_citem_type,
+) {
     let mut start = px;
     let mut bg: i32 = 8;
 
@@ -3518,7 +3458,7 @@ fn screen_write_insert_clears(cl: &mut screen_write_cline, gd: &grid, y: u32, px
         } else if gc.bg != bg {
             let n = xx - start;
             log_debug!("screen_write_insert_clears: from {start}, size {n}");
-            cl.insert_clear(start, n, bg as u32);
+            cl.insert_clear(start, n, bg as u32, type_);
             start = xx;
             bg = gc.bg;
         }
@@ -3528,7 +3468,7 @@ fn screen_write_insert_clears(cl: &mut screen_write_cline, gd: &grid, y: u32, px
         "screen_write_insert_clears: from {start}, size {}",
         xx - start
     );
-    cl.insert_clear(start, xx - start, bg as u32);
+    cl.insert_clear(start, xx - start, bg as u32, type_);
 }
 
 /// The grid and the collected lines of a screen (the lines are empty when the screen has no
@@ -3570,11 +3510,12 @@ impl screen_write_ctx<'_> {
 
         // The line is looked up once, and the reference lives until the cursor moves: nothing in
         // between uses the list (the writes are made at the flush, not here).
+        let pending = self.keep_pending();
+        let clear = self.clear_type();
         let (gd, lines) = screen_write_grid_and_lines(self.screen_mut());
         let Some(cl) = lines.get_mut(cy as usize) else {
             return;
         };
-        cl.insert(ci);
 
         // Break up the tabs and wide characters that either end of the cells cuts, and clear
         // the parts of a wide character that are outside the cells.
@@ -3599,10 +3540,10 @@ impl screen_write_ctx<'_> {
             screen_write_clear_padding(gd, px, cy);
             if !gc.flags.intersects(grid_flag::TAB) {
                 if bx < cx {
-                    screen_write_insert_clears(cl, gd, cy, bx, cx - bx);
+                    screen_write_insert_clears(cl, gd, cy, bx, cx - bx, clear);
                 }
                 if ex > end {
-                    screen_write_insert_clears(cl, gd, cy, end, ex - end);
+                    screen_write_insert_clears(cl, gd, cy, end, ex - end, clear);
                 }
             }
         }
@@ -3611,6 +3552,11 @@ impl screen_write_ctx<'_> {
         if let Some(bytes) = cl.data.get(ci.x as usize..(ci.x + ci.used) as usize) {
             grid_view_set_cells(gd, cx, cy, &ci.gc, bytes);
         }
+        // The item goes in after the grid has its cells: it may take in the items next to it.
+        if pending {
+            ci.type_ = screen_write_citem_type::Redraw;
+        }
+        cl.insert(ci);
         self.mark_lines(cy, cy + 1);
         self.set_cursor(end as i32, -1);
     }
@@ -3887,7 +3833,15 @@ impl screen_write_ctx<'_> {
         }
 
         // If not writing, done now.
-        if skip || !self.should_draw_line(cy) {
+        if skip {
+            return;
+        }
+        let draw = if redraw {
+            self.should_draw_line(cy)
+        } else {
+            self.should_draw_cells(ttyctx.ocx, cy, width, 1)
+        };
+        if !draw {
             return;
         }
 
@@ -4142,7 +4096,6 @@ impl screen_write_ctx<'_> {
                 grid_view_scroll_region_up(self.screen_mut().grid_mut(), 0, screen_sy - 1, bg);
                 self.collect_scroll(bg);
             }
-            self.scrolled += lines;
             if lines > cy {
                 self.cursormove(-1, 0, 0);
             } else {
@@ -4325,60 +4278,44 @@ mod tests {
             st.panes
                 .with_mut_any(id, |p| p.base.mode |= mode_flag::MODE_SYNC)
         });
-        let ctx = screen_write_start_base_id(id).expect("the pane is in the table");
+        let mut ctx = screen_write_start_base_id(id).expect("the pane is in the table");
         assert!(ctx.pane_in_sync());
-        // The line is not drawn: it is marked.
+        // The line is not drawn: a redraw of it is collected.
         assert!(!ctx.should_draw_lines(1, 1));
-        let dirty = || with_state(|st| st.panes.with_any(id, |p| p.sync.dirty.clone()));
-        assert_eq!(dirty(), Some(vec![0, 1]));
+        let pending = || {
+            with_state(|st| {
+                st.panes.with_any(id, |p| {
+                    let list = p.base.write_list.as_deref().expect("a list");
+                    (list.start, list.end)
+                })
+            })
+        };
+        assert_eq!(pending(), Some((1, 2)));
 
-        // The stop takes the list out of the pane, and starts a context to draw the line: a scope
-        // of the table that is still open would make that panic.
+        // The stop starts a context to draw the line: a scope of the table that is still open
+        // would make that panic.
         screen_write_stop_sync_id(id);
         assert!(!ctx.pane_in_sync());
-        assert_eq!(dirty(), Some(Vec::new()));
+        assert_eq!(pending(), Some((0, 0)));
     }
 
     #[test]
-    fn the_dirty_list_marks_the_lines_that_changed() {
-        let mut sync = SyncPending::default();
-        sync.allocate(5);
-        sync.mark(1, 3);
-        assert_eq!(sync.dirty, [0, 1, 1, 0, 0]);
-        // A range past the last line is cut.
-        sync.mark(4, 13);
-        assert_eq!(sync.dirty, [0, 1, 1, 0, 1]);
-    }
-
-    #[test]
-    fn a_dirty_list_for_another_height_marks_all_lines() {
-        let mut sync = SyncPending {
-            dirty: vec![1, 0, 0],
-            scrolled: 1,
-            ..Default::default()
+    fn redraws_of_a_line_are_merged_and_cut_to_the_screen() {
+        let mut list = screen_write_list::default();
+        list.lines.resize_with(3, screen_write_cline::default);
+        list.redraw(10, 2, 1, 3, 1);
+        list.redraw(10, 5, 1, 20, 7);
+        assert_eq!((list.start, list.end), (1, 3));
+        let spans = |y: usize| -> Vec<(u32, u32)> {
+            list.lines[y]
+                .items
+                .iter()
+                .map(|ci| (ci.x, ci.used))
+                .collect()
         };
-        sync.allocate(5);
-        assert_eq!(sync.dirty, [1; 5]);
-        assert_eq!(sync.scrolled, 0);
-    }
-
-    #[test]
-    fn a_held_scroll_moves_the_dirty_lines_with_the_grid() {
-        let mut sync = SyncPending::default();
-        sync.allocate(5);
-        sync.mark(3, 4);
-        sync.scroll(5, 1, 1, 4, 8);
-        assert_eq!(sync.dirty, [0, 0, 1, 0, 1]);
-        assert_eq!(sync.scrolled, 1);
-        // As many lines as the region has: draw the region, scroll nothing.
-        sync.scroll(5, 3, 1, 4, 8);
-        assert_eq!(sync.dirty, [0, 1, 1, 1, 1]);
-        assert_eq!(sync.scrolled, 0);
-        // Another region while a scroll is held back: draw all.
-        sync.scroll(5, 1, 1, 4, 8);
-        sync.scroll(5, 1, 0, 4, 8);
-        assert_eq!(sync.dirty, [1; 5]);
-        assert_eq!(sync.scrolled, 0);
+        assert_eq!(spans(0), []);
+        assert_eq!(spans(1), [(2, 8)]);
+        assert_eq!(spans(2), [(5, 5)]);
     }
 
     #[test]
@@ -4688,17 +4625,21 @@ mod tests {
             .collect()
     }
 
+    /// An item of a background of its own, so it is not merged with an item next to it.
     fn run(x: u32, used: u32, clear: bool, wrapped: bool) -> screen_write_citem {
+        let mut gc = screen_write_citem::default().gc;
+        gc.bg = x as i32;
         screen_write_citem {
             x,
             used,
             wrapped,
+            bg: x,
+            gc,
             type_: if clear {
                 screen_write_citem_type::Clear
             } else {
                 screen_write_citem_type::Text
             },
-            ..screen_write_citem::default()
         }
     }
 
@@ -4761,7 +4702,7 @@ mod tests {
         cl.insert(run(0, 5, false, false));
         assert_eq!(runs(&cl), [(0, 5, false, true)]);
         // A clear of no cells is not inserted.
-        cl.insert_clear(1, 0, 8);
+        cl.insert_clear(1, 0, 8, screen_write_citem_type::Clear);
         assert_eq!(runs(&cl), [(0, 5, false, true)]);
     }
 

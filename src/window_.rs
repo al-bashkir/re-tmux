@@ -2289,7 +2289,6 @@ impl window_pane {
             resize_queue: VecDeque::new(),
             resize_timer: Timer::new(),
             sync_timer: Timer::new(),
-            sync: SyncPending::default(),
             ictx: None,
             cached_gc: grid_cell::ZERO,
             cached_active_gc: grid_cell::ZERO,
@@ -2590,7 +2589,7 @@ fn window_pane_destroy_id(id: PaneId) {
     window_pane_clear_prompt(id);
 
     window_pane_free_modes(id);
-    screen_write_clear_dirty(id);
+    screen_write_clear_pending(id);
 
     window_pane_close_pty(id);
     // The parser goes out of the table first: its drop calls server code.
