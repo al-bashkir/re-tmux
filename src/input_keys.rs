@@ -495,7 +495,7 @@ fn input_key_encode(
             key = '\x09' as u64 | (key & !KEYC_MASK_KEY) | KEYC_SHIFT;
         } else {
             // Otherwise clear modifiers.
-            key &= !KEYC_MASK_MODIFIERS;
+            key &= !(KEYC_MASK_MODIFIERS | KEYC_IMPLIED_META);
         }
     }
 
@@ -934,6 +934,10 @@ mod tests {
         // Back tab: the modifiers go, or it is shift and tab in the extended mode.
         let btab = keyc::KEYC_BTAB as u64;
         assert_eq!(bytes(none, btab), (b"\x1b[Z".to_vec(), true));
+        assert_eq!(
+            bytes(none, btab | KEYC_META | KEYC_IMPLIED_META),
+            (b"\x1b[Z".to_vec(), true)
+        );
         assert_eq!(
             bytes(mode_flag::MODE_KEYS_EXTENDED_2, btab),
             (b"\x1b[9;2u".to_vec(), true)
