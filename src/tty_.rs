@@ -876,17 +876,19 @@ pub fn tty_free(c: &mut client) {
     tty.timer = Timer::new();
 }
 
-/// Apply the features of a client to its terminal, and redraw the client. The client is in the table
+/// Apply the features of a client to its terminal, and redraw the client if the terminal got a new
+/// feature. The client is in the table
 /// and has an open terminal. This calls no server code: the client is not looked up by its ID, and
 /// the redraw is the flags that `server_redraw_client` sets.
 pub fn tty_update_features(c: &mut client) {
     let term = c.tty.term.as_deref_mut().expect("the tty has no terminal");
-    if tty_apply_client_features(
+    let changed = tty_apply_client_features(
         c.term_features & !c.term_nofeatures,
         &mut c.flags,
         &mut c.tty.utf8,
         term,
-    ) {
+    );
+    if changed {
         tty_term_apply_overrides(term, &tty_option_strings("terminal-overrides"));
     }
 
@@ -904,9 +906,10 @@ pub fn tty_update_features(c: &mut client) {
 
     // Features might have changed since the first draw during attach. For
     // example, this happens when DA responses are received.
-    c.flags |= CLIENT_ALLREDRAWFLAGS;
-
-    tty_invalidate(&mut c.tty);
+    if changed {
+        c.flags |= CLIENT_ALLREDRAWFLAGS;
+        tty_invalidate(&mut c.tty);
+    }
 }
 
 /// Write the bytes straight to the descriptor of the terminal, up to 5 tries: the output buffer
@@ -4154,6 +4157,22 @@ mod tests {
         assert_eq!(TTY_BLOCK_START(0x1fff_ffff, 1), 0xffff_fff9);
         assert_eq!(TTY_BLOCK_START(0x2000_0000, 1), 1);
         assert_eq!(TTY_BLOCK_STOP(u32::MAX, 1), 0x2000_0000);
+    }
+
+    #[test]
+    fn a_client_is_redrawn_only_when_its_terminal_gets_a_feature() {
+        options_ensure_global_defaults();
+        let mut c = client::new(1);
+        c.tty.term = Some(Box::new(tty_term::blank()));
+        let mut update = |features| {
+            c.term_features = features;
+            c.flags &= !CLIENT_ALLREDRAWFLAGS;
+            tty_update_features(&mut c);
+            c.flags.intersects(CLIENT_ALLREDRAWFLAGS)
+        };
+        assert!(update(1));
+        assert!(!update(1));
+        assert!(update(3));
     }
 
     #[test]
