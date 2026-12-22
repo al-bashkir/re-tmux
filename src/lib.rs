@@ -270,7 +270,7 @@ use crate::{
     window_copy::*,
     window_customize::{CustomizeMode, WINDOW_CUSTOMIZE_MODE},
     window_panes_::{PanesMode, WINDOW_PANES_MODE},
-    window_switch::{SwitchMode, WINDOW_SWITCH_MODE, window_switch_zoom},
+    window_switch::{SwitchMode, WINDOW_SWITCH_MODE, window_switch_set_input, window_switch_zoom},
     window_tree::{TreeMode, WINDOW_TREE_MODE},
     window_visible::*,
 };

@@ -59,6 +59,8 @@ pub static WINDOW_SWITCH_MODE: window_mode = window_mode {
 enum window_switch_type {
     WINDOW_SWITCH_TYPE_SESSION,
     WINDOW_SWITCH_TYPE_WINDOW,
+    /// A line of the file of -f.
+    WINDOW_SWITCH_TYPE_INPUT,
 }
 
 /// A row of the list: a session or a window.
@@ -70,6 +72,8 @@ struct window_switch_itemdata {
     winlink: i32,
 
     text: Vec<u8>,
+    /// The line of the file of an input row.
+    value: Vec<u8>,
     /// The columns of the text that the filter matched; None with no filter.
     columns: Option<Vec<u32>>,
 
@@ -99,6 +103,10 @@ impl window_switch_list {
 
         let mut matches = Vec::new();
         for (idx, item) in self.item_list.iter_mut().enumerate() {
+            // A row with no text is left out.
+            if item.text.is_empty() {
+                continue;
+            }
             if !filter.is_empty() {
                 let Some(found) = fuzzy_match(filter, &item.text, sx) else {
                     continue;
@@ -241,6 +249,8 @@ pub struct SwitchMode {
     type_: window_switch_type,
     /// The sort order of the rows (-O and -r).
     sort: sort_criteria,
+    /// The lines of the file of -f.
+    lines: Vec<Vec<u8>>,
     filter: Vec<u8>,
     prompt: Option<PromptId>,
     prompt_cx: u32,
@@ -309,10 +319,66 @@ fn window_switch_item(
         session: s.0,
         winlink,
         text,
+        value: Vec::new(),
         columns: None,
         score: 0,
         order,
     })
+}
+
+/// The rows of the lines of a file: the format is expanded for the objects of the pane, with the
+/// line as `switch_item`.
+fn window_switch_input_items(mode: ModeId, format: &[u8]) -> Vec<window_switch_itemdata> {
+    let Some((lines, reversed, pane)) = with_data(mode, |data| {
+        (data.lines.clone(), data.sort.reversed, data.pane)
+    }) else {
+        return Vec::new();
+    };
+    let fs = cmd_find_state::from_pane(pane, cmd_find_flags::empty());
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(
+        None,
+        fs.and_then(|fs| fs.s),
+        fs.and_then(|fs| fs.wl),
+        fs.and_then(|fs| fs.wp),
+    );
+    let count = lines.len() as u32;
+    lines
+        .into_iter()
+        .zip(0..)
+        .map(|(value, idx)| {
+            ft.add_bytes("switch_item", &value);
+            let expanded = ft.expand(format);
+            window_switch_itemdata {
+                type_: window_switch_type::WINDOW_SWITCH_TYPE_INPUT,
+                session: 0,
+                winlink: -1,
+                text: until_nul(&expanded).to_vec(),
+                value,
+                columns: None,
+                score: 0,
+                order: if reversed { count - idx - 1 } else { idx },
+            }
+        })
+        .collect()
+}
+
+/// Give a switch mode of -f the bytes of the file: each line that is not empty is a row.
+pub fn window_switch_set_input(mode: ModeId, buf: &[u8]) {
+    let lines = buf
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    if with_data(mode, |data| data.lines = lines).is_none() {
+        return;
+    }
+    window_switch_build(mode);
+    with_data(mode, |data| {
+        let visible = data.visible();
+        data.list.set_current(0, visible);
+    });
+    window_switch_redraw(mode);
 }
 
 /// Make the rows again and filter them.
@@ -335,13 +401,17 @@ fn window_switch_build(mode: ModeId) {
                 Some((s, Some(wl)))
             })
             .collect(),
+        window_switch_type::WINDOW_SWITCH_TYPE_INPUT => Vec::new(),
     };
 
-    let item_list = rows
-        .into_iter()
-        .zip(0..)
-        .filter_map(|((s, wl), order)| window_switch_item(&format, s, wl, order))
-        .collect();
+    let item_list = if type_ == window_switch_type::WINDOW_SWITCH_TYPE_INPUT {
+        window_switch_input_items(mode, &format)
+    } else {
+        rows.into_iter()
+            .zip(0..)
+            .filter_map(|((s, wl), order)| window_switch_item(&format, s, wl, order))
+            .collect()
+    };
     with_data(mode, |data| {
         data.list.item_list = item_list;
         let sx = data.width();
@@ -453,12 +523,19 @@ fn window_switch_draw_screen(mode: ModeId) {
 
 /// The type of the list (windows with -w), the format of a row and the command for the chosen row.
 fn window_switch_arguments(args: Option<&args>) -> (window_switch_type, Vec<u8>, Vec<u8>) {
-    let type_ = if args.is_some_and(|args| args.has(b'w')) {
+    let type_ = if args.is_some_and(|args| args.has(b'f')) {
+        window_switch_type::WINDOW_SWITCH_TYPE_INPUT
+    } else if args.is_some_and(|args| args.has(b'w')) {
         window_switch_type::WINDOW_SWITCH_TYPE_WINDOW
     } else {
         window_switch_type::WINDOW_SWITCH_TYPE_SESSION
     };
-    let format = mode_tree_flag_or_default(args, b'F', WINDOW_SWITCH_DEFAULT_FORMAT);
+    let default = if type_ == window_switch_type::WINDOW_SWITCH_TYPE_INPUT {
+        "#{switch_item}"
+    } else {
+        WINDOW_SWITCH_DEFAULT_FORMAT
+    };
+    let format = mode_tree_flag_or_default(args, b'F', default);
     let command = args
         .filter(|args| args.count() != 0)
         .and_then(|args| args.string(0))
@@ -523,6 +600,7 @@ fn window_switch_init(
         command,
         type_,
         sort,
+        lines: Vec::new(),
         filter: Vec::new(),
         prompt: None,
         prompt_cx: 0,
@@ -605,17 +683,25 @@ fn window_switch_resize(mode: ModeId, sx: u32, sy: u32) {
 /// Run the command for the selected row. False if there is none, or if its session or window is
 /// gone.
 fn window_switch_run_command(mode: ModeId, c: Option<ClientId>) -> bool {
-    let Some(((type_, session, winlink), command)) = with_data(mode, |data| {
+    let Some(((type_, session, winlink), value, command, pane)) = with_data(mode, |data| {
         data.list.selected().map(|item| {
             (
                 (item.type_, item.session, item.winlink),
+                item.value.clone(),
                 data.command.clone(),
+                data.pane,
             )
         })
     })
     .flatten() else {
         return false;
     };
+
+    if type_ == window_switch_type::WINDOW_SWITCH_TYPE_INPUT {
+        let fs = cmd_find_state::from_pane(pane, cmd_find_flags::empty());
+        mode_tree_run_command_item(c, fs.as_ref(), &command, &value, &value);
+        return true;
+    }
 
     let s = SessionId(session);
     // A session that is gone (or closed) has no row to run.
@@ -636,6 +722,8 @@ fn window_switch_run_command(mode: ModeId, c: Option<ClientId>) -> bool {
                 cmd_find_state::from_winlink(wl, cmd_find_flags::empty()),
             )
         }
+        // Run above.
+        window_switch_type::WINDOW_SWITCH_TYPE_INPUT => return false,
     };
 
     mode_tree_run_command_bytes(c, Some(&fs), &command, Some(target.as_bytes()));
@@ -845,6 +933,7 @@ mod tests {
                     session: 0,
                     winlink: order as i32,
                     text: text.as_bytes().to_vec(),
+                    value: Vec::new(),
                     columns: None,
                     score: 0,
                     order,

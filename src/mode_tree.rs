@@ -2828,6 +2828,27 @@ pub fn mode_tree_run_command_bytes(
     template: &[u8],
     name: Option<&[u8]>,
 ) {
+    mode_tree_run_command(client, fs, template, name, None);
+}
+
+/// The same for a line of the file of switch-mode -f: the commands have it as `switch_item`.
+pub fn mode_tree_run_command_item(
+    client: Option<ClientId>,
+    fs: Option<&cmd_find_state>,
+    template: &[u8],
+    name: &[u8],
+    switch_item: &[u8],
+) {
+    mode_tree_run_command(client, fs, template, Some(name), Some(switch_item));
+}
+
+fn mode_tree_run_command(
+    client: Option<ClientId>,
+    fs: Option<&cmd_find_state>,
+    template: &[u8],
+    name: Option<&[u8]>,
+    switch_item: Option<&[u8]>,
+) {
     let command = template_replace(template, name, 1);
     let command = until_nul(&command);
     if command.is_empty() {
@@ -2848,8 +2869,11 @@ pub fn mode_tree_run_command_bytes(
             }
         }
         Ok(cmdlist) => {
-            let state = Rc::new(cmdq_state::new(fs, None, cmdq_state_flags::empty()));
-            cmdq_append_list(client, &cmdlist, &state);
+            let mut state = cmdq_state::new(fs, None, cmdq_state_flags::empty());
+            if let Some(item) = switch_item {
+                state.add_format_bytes("switch_item", item);
+            }
+            cmdq_append_list(client, &cmdlist, &Rc::new(state));
         }
     }
 }

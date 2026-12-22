@@ -81,8 +81,8 @@ pub static CMD_SWITCH_MODE_ENTRY: cmd_entry = cmd_entry {
     name: "switch-mode",
     alias: None,
 
-    args: args_parse::new("F:kO:rst:wZ", 0, 1, Some(cmd_choose_tree_args_parse)),
-    usage: "[-krsZw] [-F format] [-O sort-order] [-t target-pane] [command]",
+    args: args_parse::new("F:f:kO:rst:wZ", 0, 1, Some(cmd_choose_tree_args_parse)),
+    usage: "[-krsZw] [-F format] [-f path] [-O sort-order] [-t target-pane] [command]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     source: cmd_entry_flag::zeroed(),
@@ -145,7 +145,63 @@ fn cmd_choose_tree_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         &WINDOW_TREE_MODE
     };
 
+    if std::ptr::eq(mode, &raw const WINDOW_SWITCH_MODE)
+        && let Some(path) = args.flag_values(b'f').last().and_then(args_value::as_bytes)
+    {
+        let path = format_single_from_target_bytes(item, path);
+        let done: FileHandler = Box::new(move |event| {
+            if let FileEvent::Done(call) = event {
+                cmd_choose_tree_read_done(item, call);
+            }
+        });
+        file_read_path(cmdq_get_client_id(item), until_nul(&path), Some(done));
+        return cmd_retval::CMD_RETURN_WAIT;
+    }
+
     // The mode copies the state and reads the arguments in its `init` (it keeps neither).
     window_pane_set_mode_id(wp, None, mode, Some(item), Some(&target), Some(args));
     cmd_retval::CMD_RETURN_NORMAL
+}
+
+/// The file of switch-mode -f is read: put the pane in the mode with its lines.
+fn cmd_choose_tree_read_done(item: CmdqItemId, call: FileCall) {
+    let error = |text: &[u8]| cmdq_error_bytes_id(item, &[text, b": ", call.path].concat());
+    let target = cmdq_get_target_id(item);
+    if call.error != 0 {
+        error(strerror_text(call.error).as_bytes());
+    } else if call.buffer.data().contains(&0) {
+        cmdq_error_bytes_id(item, &[call.path, b": contains binary data"].concat());
+    } else if !target.is_valid() {
+        cmdq_error_id!(item, "target pane no longer exists");
+    } else if let Some(wp) = target.wp {
+        let had = window_pane_mode_ids(wp)
+            .into_iter()
+            .any(window_mode_is_switch);
+        let set = cmdq_with_cmd(item, |cmd| {
+            window_pane_set_mode_id(
+                wp,
+                None,
+                &WINDOW_SWITCH_MODE,
+                Some(item),
+                Some(&target),
+                Some(&cmd.args),
+            )
+        });
+        // Only a new mode gets the lines.
+        if set == Some(0)
+            && !had
+            && let Some(mode) = window_pane_mode_first_id(wp)
+        {
+            window_switch_set_input(mode, call.buffer.data());
+        }
+    }
+    cmdq_continue_id(item);
+}
+
+fn window_mode_is_switch(mode: ModeId) -> bool {
+    with_state(|st| {
+        st.modes.with_any(mode, |wme| {
+            std::ptr::eq(wme.mode, &raw const WINDOW_SWITCH_MODE)
+        })
+    }) == Some(true)
 }
