@@ -978,9 +978,6 @@ fn server_client_check_mouse_in_pane(
 struct MouseState {
     flags: client_flag,
     drag_flag: i32,
-    drag_status: i32,
-    drag_x: u32,
-    drag_y: u32,
 }
 
 /// The type of a mouse event, the position and the button that its key uses, and what the client
@@ -1034,9 +1031,6 @@ fn mouse_step(m: &mouse_event, key: key_code, state: &MouseState) -> Option<Mous
             (step.x, step.y, step.b) = (x, y, m.b);
             if x == m.lx && y == m.ly {
                 return None;
-            }
-            if state.drag_status != 0 {
-                (step.x, step.y) = (state.drag_x, state.drag_y);
             }
             log_debug!("drag update at {},{}", step.x, step.y);
         } else {
@@ -1143,10 +1137,11 @@ fn server_client_check_mouse_status(
 
     m.statusat = status_at_line_id(c);
     m.statuslines = status_line_size_id(c);
-    let Some((mflag, mloc, sideat, sidewidth, side_rows)) = with_client(c, |cl| {
+    let Some((mflag, mloc, status_drag, sideat, sidewidth, side_rows)) = with_client(c, |cl| {
         (
             cl.tty.mouse_drag_flag,
             cl.tty.mouse_drag_location,
+            cl.tty.mouse_drag_status != 0,
             status_side_at_column(cl),
             status_side_size(cl),
             status_side_rows(cl),
@@ -1171,12 +1166,18 @@ fn server_client_check_mouse_status(
         start_drag();
         status_get_range(c, x, y - m.statusat as u32)
     } else {
+        // A drag that began on a status line stays there: it is no drag of a pane.
+        let not_on_status = if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && status_drag {
+            mloc
+        } else {
+            KEYC_MOUSE_LOCATION_NOWHERE
+        };
         let Ok(at) = u32::try_from(m.sideat) else {
-            return Some(KEYC_MOUSE_LOCATION_NOWHERE);
+            return Some(not_on_status);
         };
         let top = if m.statusat == 0 { m.statuslines } else { 0 };
         if x < at || x >= at + m.sidewidth || y < top || y - top >= side_rows {
-            return Some(KEYC_MOUSE_LOCATION_NOWHERE);
+            return Some(not_on_status);
         }
         // The column of the line next to the window area.
         let separator = if at == 0 { m.sidewidth - 1 } else { at };
@@ -1261,9 +1262,6 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
             MouseState {
                 flags: cl.flags,
                 drag_flag: cl.tty.mouse_drag_flag,
-                drag_status: cl.tty.mouse_drag_status,
-                drag_x: cl.tty.mouse_drag_x,
-                drag_y: cl.tty.mouse_drag_y,
             },
         )
     }) else {
@@ -4625,9 +4623,6 @@ mod tests {
         MouseState {
             flags: client_flag::empty(),
             drag_flag: 0,
-            drag_status: 0,
-            drag_x: 0,
-            drag_y: 0,
         }
     }
 
@@ -4698,16 +4693,6 @@ mod tests {
         let update = mouse_step(&m, keyc::KEYC_MOUSE as u64, &going).unwrap();
         assert_eq!((update.x, update.y), (5, 5));
         assert!(!update.clear_drag_status);
-
-        // The drag that began on the status line goes on at the place that it began.
-        let from_status = MouseState {
-            drag_status: 1,
-            drag_x: 9,
-            drag_y: 0,
-            ..going
-        };
-        let update = mouse_step(&m, keyc::KEYC_MOUSE as u64, &from_status).unwrap();
-        assert_eq!((update.x, update.y), (9, 0));
 
         (m.lx, m.ly) = (5, 5);
         assert!(mouse_step(&m, keyc::KEYC_MOUSE as u64, &going).is_none());
