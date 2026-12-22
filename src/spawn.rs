@@ -759,27 +759,24 @@ fn spawn_process(
 
         // Store current working directory and change to new one.
         let home = find_home();
-        let path = std::env::current_dir();
+        // The server may be in a directory that is gone: it goes back to / then.
+        let path = std::env::current_dir().unwrap_or_else(|_| "/".into());
         let mut actual_cwd: Option<&CStr> = None;
-        if path.is_ok() {
-            if let Some(cwd) = &cwd
-                && std::env::set_current_dir(OsStr::from_bytes(cwd.to_bytes())).is_ok()
-            {
-                actual_cwd = Some(cwd);
-            } else if let Some(home) = home
-                && std::env::set_current_dir(OsStr::from_bytes(home.to_bytes())).is_ok()
-            {
-                actual_cwd = Some(home);
-            } else if std::env::set_current_dir("/").is_ok() {
-                actual_cwd = Some(c"/");
-            }
+        if let Some(cwd) = &cwd
+            && std::env::set_current_dir(OsStr::from_bytes(cwd.to_bytes())).is_ok()
+        {
+            actual_cwd = Some(cwd);
+        } else if let Some(home) = home
+            && std::env::set_current_dir(OsStr::from_bytes(home.to_bytes())).is_ok()
+        {
+            actual_cwd = Some(home);
+        } else if std::env::set_current_dir("/").is_ok() {
+            actual_cwd = Some(c"/");
         }
         // Change back to the old working directory, or home, or /.
         let restore_cwd = || {
             if actual_cwd.is_some()
-                && !path
-                    .as_ref()
-                    .is_ok_and(|p| std::env::set_current_dir(p).is_ok())
+                && std::env::set_current_dir(&path).is_err()
                 && !home.is_some_and(|h| {
                     std::env::set_current_dir(OsStr::from_bytes(h.to_bytes())).is_ok()
                 })
