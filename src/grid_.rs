@@ -1289,7 +1289,7 @@ fn grid_string_cells_us(gc: &grid_cell, values: &mut [c_int]) -> usize {
 }
 
 /// The size of the buffer for the codes of one cell, as in C: the codes are cut at one byte less.
-const GRID_CODE_SIZE: usize = 8192;
+const GRID_CODE_SIZE: usize = 16384;
 
 /// Add bytes to the codes of a cell, cut at the size of the buffer as C `strlcat` does.
 fn grid_string_cells_push(code: &mut Vec<u8>, bytes: &[u8]) {
@@ -1357,7 +1357,7 @@ fn grid_string_cells_add_hyperlink(
     uri: &[u8],
     flags: grid_string_flags,
 ) -> bool {
-    if uri.len() + id.len() + 17 >= GRID_CODE_SIZE {
+    if code.len() + uri.len() + id.len() + 17 >= GRID_CODE_SIZE {
         return false;
     }
 
@@ -1561,6 +1561,7 @@ pub fn grid_string_cells(
     }
 
     if has_link {
+        code.clear();
         grid_string_cells_add_hyperlink(&mut code, b"", b"", flags);
         // The next line opens the link again.
         last.link = 0;
@@ -3035,8 +3036,7 @@ mod tests {
     }
 
     /// A hyperlink is opened with its ID and URI before the cell that starts it, and closed before
-    /// the cell with no link, or after the last cell. The text of a line ends with the code of its
-    /// last cell again (the code buffer is not cleared), and a code is cut at 8191 bytes.
+    /// the cell with no link, or after the last cell, without the codes of that cell.
     #[test]
     fn string_cells_open_and_close_hyperlinks() {
         let mut gd = grid_create(12, 6, 0);
@@ -3046,14 +3046,11 @@ mod tests {
         let a = hyperlinks_put(hl, b"http://a", Some(b"idA"));
         let b = hyperlinks_put(hl, b"http://b", None);
 
-        // The last cell starts the link: the line ends with its code and the closing code.
+        // The last cell starts the link: the line ends with the closing code only.
         put(&mut gd, 0, 0, b'x', |_| {});
         put(&mut gd, 1, 0, b'y', |gc| gc.link = a);
         let got = string_cells(&gd, 0, seq, &mut None, links);
-        assert_eq!(
-            got,
-            b"x\x1b]8;id=idA;http://a\x1b\\y\x1b]8;id=idA;http://a\x1b\\\x1b]8;;\x1b\\"
-        );
+        assert_eq!(got, b"x\x1b]8;id=idA;http://a\x1b\\y\x1b]8;;\x1b\\");
 
         // A link, another link with no ID, then a cell with no link: the link is closed
         // before it, and there is no code after the last cell.
@@ -3078,22 +3075,6 @@ mod tests {
         // The links are not looked for in a screen that has no set of links.
         let got = string_cells(&gd, 1, seq, &mut None, None);
         assert_eq!(got, b"pqr");
-
-        // An ID of 8170 bytes: the code of the cell with its attribute and colour is cut at
-        // 8191 bytes, and so is the closing code that is added to it after the last cell.
-        let long = hyperlinks_put(hl, b"u", Some(&[b'k'; 8170]));
-        put(&mut gd, 0, 2, b'a', |_| {});
-        put(&mut gd, 1, 2, b'b', |gc| {
-            gc.attr = grid_attr::GRID_ATTR_BRIGHT;
-            gc.fg = COLOUR_FLAG_RGB | 0x010203;
-            gc.link = long;
-        });
-        let got = string_cells(&gd, 2, seq, &mut None, links);
-        assert_eq!(got.len(), 1 + 8191 + 1 + 8191);
-        assert_eq!(&got[1..4], b"\x1b[1");
-        assert_eq!(got[1 + 8191], b'b');
-        assert_eq!(got[2 + 8191..], got[1..1 + 8191]);
-        assert_eq!(got[1 + 8191 - 3..1 + 8191], *b"kkk");
 
         hyperlinks_free(hl);
         grid_destroy(gd);

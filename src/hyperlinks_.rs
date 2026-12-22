@@ -28,6 +28,8 @@ use crate::*;
 const MAX_HYPERLINKS: usize = 5000;
 /// The longest URI of a hyperlink, as stored (after `utf8_stravis`), in bytes.
 const MAX_HYPERLINK_URI: usize = 1024;
+/// The most bytes of an internal ID, as stored.
+const MAX_HYPERLINK_ID: usize = 4096;
 
 /// A set of hyperlinks, which a screen or the styles hold. A screen that is copied shares its
 /// set (see `hyperlinks_copy`). `Option<HyperlinksId>` is null when it is all zero bytes, so a
@@ -151,14 +153,18 @@ impl HyperlinkStore {
         ));
     }
 
-    /// Add a link to a set and give its number, or 0 if the URI is too long (as stored). A link
-    /// with an internal ID that the set has with the same URI is not added again.
+    /// Add a link to a set and give its number, or 0 if the URI or the internal ID is too long
+    /// (as stored). A link with an internal ID that the set has with the same URI is not added
+    /// again.
     fn put(&mut self, id: HyperlinksId, uri: &[u8], internal_id: Option<&[u8]>) -> u32 {
         let uri = escape(uri);
         if uri.len() > MAX_HYPERLINK_URI {
             return 0;
         }
         let internal_id = escape(internal_id.unwrap_or_default());
+        if internal_id.len() > MAX_HYPERLINK_ID {
+            return 0;
+        }
 
         let Some(set) = self.sets.get_mut(&id) else {
             return 0;
