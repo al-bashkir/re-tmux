@@ -2183,6 +2183,7 @@ impl window_pane {
             screen: ShownScreen::Base,
             base: screen::default(),
             status_screen: screen::default(),
+            status_dim: 0,
             modes: Vec::new(),
             searchstr: None,
             searchregex: 0,
@@ -2192,6 +2193,8 @@ impl window_pane {
             border_gc: grid_cell::ZERO,
             active_border_gc_set: 0,
             active_border_gc: grid_cell::ZERO,
+            border_dim: 0,
+            active_border_dim: 0,
             control_bg: -1,
             control_fg: -1,
         }

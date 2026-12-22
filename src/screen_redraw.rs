@@ -296,6 +296,7 @@ struct redraw_draw_ctx<'a> {
     sidebar: u32,
     pane_lines: pane_lines,
     default_gc: grid_cell,
+    default_dim: u32,
 
     default_set: bool,
     isolates: bool,
@@ -1341,7 +1342,9 @@ fn redraw_get_default_border_style(dctx: &mut redraw_draw_ctx, gc: &mut grid_cel
         let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
         ft.defaults(Some(dctx.cid), s, s.and_then(session_curw), None);
         dctx.default_gc = GRID_DEFAULT_CELL;
-        OptionsSource::Window(w).style_apply(&mut dctx.default_gc, c"pane-border-style", &mut ft);
+        dctx.default_dim = OptionsSource::Window(w)
+            .style_apply_dim(&mut dctx.default_gc, c"pane-border-style", &mut ft)
+            .unwrap_or(0);
         drop(ft);
         dctx.pane_lines = OptionsSource::Window(w)
             .number("pane-border-lines")
@@ -1415,11 +1418,13 @@ fn redraw_draw_border_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, x: u3
         _ => (None, cell_type::CELL_NONE),
     };
 
+    let dim;
     if let Some(wp) = wp {
-        window_pane_get_border_style(wp, dctx.cid, &mut gc);
+        dim = window_pane_get_border_style(wp, dctx.cid, &mut gc);
         window_pane_get_border_cell(wp, cell_type, &mut gc);
     } else {
         let mut pane_lines = redraw_get_default_border_style(dctx, &mut gc);
+        dim = dctx.default_dim;
         match span.data {
             redraw_span_data::Outside => window_get_fill_cell(w, false, &mut gc),
             redraw_span_data::Empty => window_get_fill_cell(w, true, &mut gc),
@@ -1444,8 +1449,14 @@ fn redraw_draw_border_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, x: u3
     if isolates {
         dctx.puts(REDRAW_END_ISOLATE);
     }
+    let style_ctx = tty_style_ctx {
+        defaults: GRID_DEFAULT_CELL,
+        palette: None,
+        dim,
+        hyperlinks: None,
+    };
     for _ in 0..n {
-        dctx.cell(&gc);
+        dctx.with_tty(|tty| tty_cell(tty, &gc, Some(&style_ctx)));
     }
     if isolates {
         dctx.puts(REDRAW_START_ISOLATE);
@@ -1463,7 +1474,13 @@ fn redraw_draw_status_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y
             let s = &p.status_screen;
             let sx = s.size_x();
             if px < sx {
-                dctx.draw_line(s, (px, 0, min(n, sx - px)), (x, y), None);
+                let style_ctx = tty_style_ctx {
+                    defaults: GRID_DEFAULT_CELL,
+                    palette: None,
+                    dim: p.status_dim,
+                    hyperlinks: s.hyperlinks,
+                };
+                dctx.draw_line(s, (px, 0, min(n, sx - px)), (x, y), Some(&style_ctx));
             }
         })
     });
@@ -1771,6 +1788,7 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         sidebar,
         pane_lines: pane_lines::PANE_LINES_SINGLE,
         default_gc: grid_cell::ZERO,
+        default_dim: 0,
         default_set: false,
         isolates,
         status_top: OptionsSource::Session(s).number("status-position") == Some(0),

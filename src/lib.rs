@@ -1671,6 +1671,8 @@ struct window_pane {
     base: screen,
 
     status_screen: screen,
+    /// The dim of the border style that the status screen was built with.
+    status_dim: u32,
 
     /// The modes of the pane, newest first (the first is the one that shows). The entries are in
     /// the table `modes` of the server state.
@@ -1688,6 +1690,9 @@ struct window_pane {
     border_gc: grid_cell,
     active_border_gc_set: i32,
     active_border_gc: grid_cell,
+    /// The dim percentages of the two cached border styles.
+    border_dim: u32,
+    active_border_dim: u32,
 
     control_bg: i32,
     control_fg: i32,

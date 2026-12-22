@@ -3632,19 +3632,27 @@ impl OptionsSource {
     /// Set `gc` to the default cell with the style option `name` of these options on it
     /// (`style_apply`), and give `true`. The style expands its formats with `ft`. It gives `false`
     /// and leaves `gc` as it is if the object is not in its table.
+    pub(crate) fn style_apply(self, gc: &mut grid_cell, name: &CStr, ft: &mut FormatTree) -> bool {
+        self.style_apply_dim(gc, name, ft).is_some()
+    }
+
+    /// `style_apply` that also gives the dim percentage of the style.
     #[expect(
         clippy::needless_pass_by_ref_mut,
         reason = "the callers in other files hold the tree mutably"
     )]
-    pub(crate) fn style_apply(self, gc: &mut grid_cell, name: &CStr, ft: &mut FormatTree) -> bool {
+    pub(crate) fn style_apply_dim(
+        self,
+        gc: &mut grid_cell,
+        name: &CStr,
+        ft: &mut FormatTree,
+    ) -> Option<u32> {
         let name = name.to_string_lossy();
         // The options are read first, and the style is expanded after the read.
-        let Some(sy) = options_style(self.owner(), &name, Some(ft.tree())) else {
-            return false;
-        };
+        let sy = options_style(self.owner(), &name, Some(ft.tree()))?.unwrap_or(STYLE_DEFAULT);
         *gc = GRID_DEFAULT_CELL;
-        style_add_style(gc, &sy.unwrap_or(STYLE_DEFAULT));
-        true
+        style_add_style(gc, &sy);
+        Some(sy.dim as u32)
     }
 }
 
