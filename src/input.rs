@@ -2018,7 +2018,11 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
         Ok(input_csi_type::INPUT_CSI_REP) => {
             let mut n = input_get(ictx, 0, 1, 1);
             if n != -1 {
-                let m = sctx.screen().grid().sx - sctx.screen().cx;
+                let sx = sctx.screen().grid().sx;
+                let mut m = sx - sctx.screen().cx;
+                if sctx.screen().mode.intersects(mode_flag::MODE_WRAP) {
+                    m += sx;
+                }
                 if n as u32 > m {
                     n = m as i32;
                 }
