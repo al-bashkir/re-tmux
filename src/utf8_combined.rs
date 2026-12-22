@@ -42,36 +42,47 @@ fn should_combine(with: wchar_t, add: wchar_t) -> bool {
         return true;
     }
 
-    // Emoji skin tone modifiers.
+    // Emoji modifier bases, with a skin tone modifier.
     matches!(add, 0x261D
         | 0x26F9
         | 0x270A..=0x270D
-        | 0x1F44B..=0x1F450
-        | 0x1F466..=0x1F469
-        | 0x1F46E
-        | 0x1F470..=0x1F478
+        | 0x1F385
+        | 0x1F3C2..=0x1F3C4
+        | 0x1F3C7
+        | 0x1F3CA..=0x1F3CC
+        | 0x1F442..=0x1F443
+        | 0x1F446..=0x1F450
+        | 0x1F466..=0x1F478
         | 0x1F47C
         | 0x1F481..=0x1F483
         | 0x1F485..=0x1F487
+        | 0x1F48F
+        | 0x1F491
         | 0x1F4AA
-        | 0x1F575
+        | 0x1F574..=0x1F575
         | 0x1F57A
         | 0x1F590
-        | 0x1F595
-        | 0x1F596
+        | 0x1F595..=0x1F596
         | 0x1F645..=0x1F647
         | 0x1F64B..=0x1F64F
+        | 0x1F6A3
         | 0x1F6B4..=0x1F6B6
+        | 0x1F6C0
+        | 0x1F6CC
+        | 0x1F90C
+        | 0x1F90F
+        | 0x1F918..=0x1F91F
         | 0x1F926
-        | 0x1F937..=0x1F939
-        | 0x1F93D
-        | 0x1F93E
-        | 0x1F9B5
-        | 0x1F9B6
-        | 0x1F9B8
-        | 0x1F9B9
+        | 0x1F930..=0x1F939
+        | 0x1F93C..=0x1F93E
+        | 0x1F977
+        | 0x1F9B5..=0x1F9B6
+        | 0x1F9B8..=0x1F9B9
+        | 0x1F9BB
         | 0x1F9CD..=0x1F9CF
-        | 0x1F9D1..=0x1F9DF)
+        | 0x1F9D1..=0x1F9DD
+        | 0x1FAC3..=0x1FAC5
+        | 0x1FAF0..=0x1FAFA)
         && matches!(with, 0x1F3FB..=0x1F3FF)
 }
 
@@ -84,6 +95,11 @@ fn utf8_regional_count(data: &[u8]) -> usize {
 
 /// Should these two characters combine?
 pub fn utf8_should_combine(with: &utf8_data, add: &utf8_data) -> bool {
+    // Only a regional indicator or a skin tone modifier can match: check the bytes before the
+    // conversion.
+    if !matches!(with.initialized_slice(), [0xf0, 0x9f, 0x87 | 0x8f, _, ..]) {
+        return false;
+    }
     let Some(w) = utf8_towc(with) else {
         return false;
     };
@@ -229,10 +245,11 @@ mod tests {
     fn skin_tone_follows_the_tone_as_with() {
         // As in upstream at this commit: "with" is the tone and "add" the base.
         assert!(should_combine(0x1F3FB, 0x1F44D));
-        assert!(should_combine(0x1F3FF, 0x1F9DF));
+        assert!(should_combine(0x1F3FF, 0x1F9DD));
+        assert!(!should_combine(0x1F3FF, 0x1F9DF));
         assert!(!should_combine(0x1F3FA, 0x1F44D));
         assert!(!should_combine(0x1F400, 0x1F44D));
-        assert!(!should_combine(0x1F3FB, 0x1F44A));
+        assert!(!should_combine(0x1F3FB, 0x1F451));
         assert!(!should_combine(0x1F44D, 0x1F3FB));
         // U+1F483 takes a tone since upstream 1f2210a3; U+1F484 does not.
         assert!(should_combine(0x1F3FC, 0x1F483));
