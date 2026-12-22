@@ -2713,6 +2713,40 @@ impl screen_write_ctx<'_> {
     /// read. It is never the screen of the context: the callers write to a screen of their own
     /// (the context borrows it, or the pane that owns it is not in a scope), and read another one.
     /// This stops the process if it is (the copy would read what it writes).
+    /// Draw a copied cell at the column `px`: a wide character or tab that is partly hidden
+    /// gives spaces in its visible columns.
+    fn fast_copy_cell(
+        &self,
+        ttyctx: &mut tty_ctx,
+        visible: &[(u32, u32)],
+        px: u32,
+        mut gc: grid_cell,
+    ) {
+        if gc.flags.intersects(grid_flag::PADDING) {
+            return;
+        }
+        let width = u32::from(gc.data.width).max(1);
+        let shown = |x: u32| visible.iter().any(|&(c, n)| x >= c && x - c < n);
+        let columns = (0..width).filter(|i| shown(px + i)).count() as u32;
+        if columns == 0 {
+            return;
+        }
+        if columns == width {
+            ttyctx.flags &= tty_ctx_flags::TTY_CTX_SYNC;
+            self.tty_send_cell(tty_cmd_cell, ttyctx, &gc);
+            return;
+        }
+        utf8_set(&mut gc.data, b' ');
+        gc.flags.remove(grid_flag::TAB);
+        let ocx = ttyctx.ocx;
+        for i in (0..width).filter(|i| shown(px + i)) {
+            ttyctx.ocx = ocx + i;
+            ttyctx.flags &= tty_ctx_flags::TTY_CTX_SYNC;
+            self.tty_send_cell(tty_cmd_cell, ttyctx, &gc);
+        }
+        ttyctx.ocx = ocx;
+    }
+
     pub fn fast_copy(&mut self, src: &screen, px: u32, py: u32, nx: u32, ny: u32) {
         assert!(
             !std::ptr::eq(src, self.s),
@@ -2748,10 +2782,7 @@ impl screen_write_ctx<'_> {
                     break;
                 }
                 grid_view_set_cell(self.screen_mut().grid_mut(), scx, scy, &gc);
-                if visible.iter().any(|&(c, n)| scx >= c && scx - c < n) {
-                    ttyctx.flags &= tty_ctx_flags::TTY_CTX_SYNC;
-                    self.tty_send_cell(tty_cmd_cell, &mut ttyctx, &gc);
-                }
+                self.fast_copy_cell(&mut ttyctx, &visible, scx, gc);
                 ttyctx.ocx += 1;
                 self.screen_mut().cx += 1;
             }
