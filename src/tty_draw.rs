@@ -222,13 +222,13 @@ pub fn tty_draw_line(
                     } else {
                         // Update for codeset if needed.
                         gcp = tty_check_codeset(tty, &gc, &mut codeset);
+                    }
 
-                        // And for selection.
-                        if gcp.flags.intersects(grid_flag::SELECTED) {
-                            ngc = *gcp;
-                            if screen_select_cell(s, &mut ngc, gcp) {
-                                gcp = &ngc;
-                            }
+                    // And for selection (a clipped cell keeps its style too).
+                    if gcp.flags.intersects(grid_flag::SELECTED) {
+                        ngc = *gcp;
+                        if screen_select_cell(s, &mut ngc, gcp) {
+                            gcp = &ngc;
                         }
                     }
                 }
@@ -251,8 +251,9 @@ pub fn tty_draw_line(
                 };
             }
 
-            // If the state has changed, flush any collected data.
-            if next_state != current_state {
+            // If the state has changed, flush any collected data. A clipped character also ends
+            // the run of blanks before it, which has another style.
+            if next_state != current_state || (empty != 0 && gcp.data.width as u32 > nx - i) {
                 if current_state == tty_draw_line_state::Empty {
                     tty_clear_line(
                         tty,
