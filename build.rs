@@ -20,6 +20,10 @@ fn main() {
         }
     }
 
+    if std::env::var_os("CARGO_FEATURE_UTEMPTER").is_some() {
+        println!("cargo::rustc-link-lib=utempter");
+    }
+
     #[cfg(target_os = "macos")]
     {
         use std::path::PathBuf;
