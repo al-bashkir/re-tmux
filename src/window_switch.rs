@@ -237,6 +237,8 @@ pub struct SwitchMode {
     command: Vec<u8>,
 
     type_: window_switch_type,
+    /// The sort order of the rows (-O and -r).
+    sort: sort_criteria,
     filter: Vec<u8>,
     prompt: Option<PromptId>,
     prompt_cx: u32,
@@ -313,13 +315,10 @@ fn window_switch_item(
 
 /// Make the rows again and filter them.
 fn window_switch_build(mode: ModeId) {
-    let Some((type_, format)) = with_data(mode, |data| (data.type_, data.format.clone())) else {
+    let Some((type_, format, sort_crit)) =
+        with_data(mode, |data| (data.type_, data.format.clone(), data.sort))
+    else {
         return;
-    };
-    let sort_crit = sort_criteria {
-        order: SORT_NAME,
-        reversed: false,
-        order_seq: None,
     };
 
     let rows: Vec<(SessionId, Option<WinlinkId>)> = match type_ {
@@ -501,6 +500,17 @@ fn window_switch_init(
         return false;
     };
     let (type_, format, command) = window_switch_arguments(args);
+    let mut sort = args.map_or(
+        sort_criteria {
+            order: SORT_NAME,
+            reversed: false,
+            order_seq: None,
+        },
+        sort_criteria_of_args,
+    );
+    if sort.order == SORT_END {
+        sort.order = SORT_NAME;
+    }
 
     // The screen is needed before the zoom, which resizes the pane and so the mode.
     let data = SwitchMode {
@@ -510,6 +520,7 @@ fn window_switch_init(
         format,
         command,
         type_,
+        sort,
         filter: Vec::new(),
         prompt: None,
         prompt_cx: 0,

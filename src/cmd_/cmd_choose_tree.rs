@@ -81,8 +81,8 @@ pub static CMD_SWITCH_MODE_ENTRY: cmd_entry = cmd_entry {
     name: "switch-mode",
     alias: None,
 
-    args: args_parse::new("F:kst:wZ", 0, 1, Some(cmd_choose_tree_args_parse)),
-    usage: "[-kswZ] [-F format] [-t target-pane] [command]",
+    args: args_parse::new("F:kO:rst:wZ", 0, 1, Some(cmd_choose_tree_args_parse)),
+    usage: "[-krsZw] [-F format] [-O sort-order] [-t target-pane] [command]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     source: cmd_entry_flag::zeroed(),
