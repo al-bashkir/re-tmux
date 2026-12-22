@@ -2735,11 +2735,6 @@ macro_rules! screen_write_vnputs {
 pub(crate) use screen_write_vnputs;
 
 impl screen_write_ctx<'_> {
-    /// Copy from another screen but without the selection stuff: `nx` by `ny` cells from `src` at
-    /// (`px`, `py`) to the cursor. Assumes the target region is already big enough. `src` is only
-    /// read. It is never the screen of the context: the callers write to a screen of their own
-    /// (the context borrows it, or the pane that owns it is not in a scope), and read another one.
-    /// This stops the process if it is (the copy would read what it writes).
     /// Draw a copied cell at the column `px`: a wide character or tab that is partly hidden
     /// gives spaces in its visible columns.
     fn fast_copy_cell(
@@ -2774,6 +2769,11 @@ impl screen_write_ctx<'_> {
         ttyctx.ocx = ocx;
     }
 
+    /// Copy from another screen but without the selection stuff: `nx` by `ny` cells from `src` at
+    /// (`px`, `py`) to the cursor. Assumes the target region is already big enough. `src` is only
+    /// read. It is never the screen of the context: the callers write to a screen of their own
+    /// (the context borrows it, or the pane that owns it is not in a scope), and read another one.
+    /// This stops the process if it is (the copy would read what it writes).
     pub fn fast_copy(&mut self, src: &screen, px: u32, py: u32, nx: u32, ny: u32) {
         assert!(
             !std::ptr::eq(src, self.s),
