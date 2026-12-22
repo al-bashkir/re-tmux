@@ -12,7 +12,8 @@ configuration, scripts and plugins work.
   the server of a C tmux that runs on the same machine.
 - A few differences from tmux 3.8 are on purpose. For example, read-only
   clients have extra checks: a read-only control client can run only read-only
-  commands, a key binding that names another client cannot send keys for a
+  commands and sets no variables, `#()` in a format of a read-only client runs
+  nothing, a key binding that names another client cannot send keys for a
   read-only client, and a key from a read-only client does not close a pane
   that `remain-on-exit key` keeps
   ([tmux/tmux#5958](https://github.com/tmux/tmux/issues/5958)). The

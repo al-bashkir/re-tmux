@@ -516,8 +516,8 @@ What the words show when the tool is not installed or fails:
 changes, and the branch, in this order. A part that is empty is left out.
 
 The job runs `git -c core.fsmonitor=false -C <dir> rev-parse --show-toplevel`
-and then `git -c core.fsmonitor=false -C <dir> -c protocol.allow=never
-<filters> --no-optional-locks status --porcelain --branch
+and then `GIT_ALLOW_PROTOCOL= git -c core.fsmonitor=false -C <dir>
+-c protocol.allow=never <filters> --no-optional-locks status --porcelain --branch
 --ignore-submodules=dirty`. A directory can come from an archive or from
 another person, so the files of the repository run no code:
 
@@ -531,9 +531,10 @@ another person, so the files of the repository run no code:
 - `--ignore-submodules=dirty` compares only the commit of a submodule, because
   the config of a submodule can have filters too. A change inside a submodule
   that is not committed there is not counted.
-- `protocol.allow=never` stops all fetches: a partial clone that misses an
-  object needs it to find a rename, and would fetch it with the ssh command of
-  the repository. The word then shows `@bar-git-no-repo-message`.
+- An empty `GIT_ALLOW_PROTOCOL` stops all fetches, and the config of the
+  repository cannot change it: a partial clone that misses an object needs it
+  to find a rename, and would fetch it with the ssh command of the repository.
+  The word then shows `@bar-git-no-repo-message`.
 - `--no-optional-locks` stops git from writing to the repository, so no hook
   runs.
 
