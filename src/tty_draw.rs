@@ -352,7 +352,7 @@ pub fn tty_draw_line(
                     if !last.attr.intersects(grid_attr::GRID_ATTR_CHARSET) {
                         tty_putn(tty, &buf[..len], width);
                     } else {
-                        for &b in &buf[..len] {
+                        for &b in without_c1(&buf[..len]).iter() {
                             tty_putc(tty, b);
                         }
                     }
