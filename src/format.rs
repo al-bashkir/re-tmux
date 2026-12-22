@@ -1344,8 +1344,13 @@ pub fn format_cb_pane_flags(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_floating_flag`.
 pub fn format_cb_pane_floating_flag(ft: &format_tree) -> format_table_type {
-    ft.with_pane(|wp| PaneId(wp.id))
-        .map_or_default(|wp| format_flag(layout_pane_is_floating(wp)))
+    // A zoomed pane is what it was before the zoom.
+    ft.with_pane(|wp| PaneId(wp.id)).map_or_default(|wp| {
+        let floating = layout_pane_unzoomed_cell(wp)
+            .and_then(|(w, lc, _)| layout_cell_flags(w, lc))
+            .is_some_and(|flags| flags & LAYOUT_CELL_FLOATING != 0);
+        format_flag(floating)
+    })
 }
 
 /// Callback for `pane_modal_flag`.
@@ -2086,13 +2091,32 @@ pub fn format_cb_window_agent_state(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_at_left`.
 pub fn format_cb_pane_at_left(ft: &format_tree) -> format_table_type {
-    ft.with_pane(|wp| format_flag(wp.xoff == 0))
-        .unwrap_or_default()
+    let Some((id, mut xoff, sb_w)) = ft.with_pane(|wp| {
+        let sb_w = wp.scrollbar_style.width + wp.scrollbar_style.pad;
+        (PaneId(wp.id), wp.xoff, sb_w)
+    }) else {
+        return format_table_type::None;
+    };
+    // A scrollbar that takes space at the side is part of the pane.
+    if format_scrollbar_at(id, PANE_SCROLLBARS_LEFT) {
+        xoff -= sb_w;
+    }
+    format_flag(xoff == 0)
+}
+
+/// Does the pane have a scrollbar that takes space at this side?
+fn format_scrollbar_at(wp: PaneId, side: i32) -> bool {
+    let sb_pos =
+        pane_window_id(wp).and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.sb_pos)));
+    sb_pos == Some(side) && window_pane_scrollbar_reserve_id(wp)
 }
 
 /// Callback for `pane_at_right`.
 pub fn format_cb_pane_at_right(ft: &format_tree) -> format_table_type {
-    let Some((id, xoff, sx)) = ft.with_pane(|wp| (PaneId(wp.id), wp.xoff, wp.sx)) else {
+    let Some((id, xoff, sx, sb_w)) = ft.with_pane(|wp| {
+        let sb_w = wp.scrollbar_style.width + wp.scrollbar_style.pad;
+        (PaneId(wp.id), wp.xoff, wp.sx, sb_w)
+    }) else {
         return format_table_type::None;
     };
     let Some(wsx) =
@@ -2100,7 +2124,11 @@ pub fn format_cb_pane_at_right(ft: &format_tree) -> format_table_type {
     else {
         return format_table_type::None;
     };
-    format_flag(xoff as i64 + sx as i64 == wsx as i64)
+    let mut right = i64::from(xoff) + i64::from(sx);
+    if format_scrollbar_at(id, PANE_SCROLLBARS_RIGHT) {
+        right += i64::from(sb_w);
+    }
+    format_flag(right == i64::from(wsx))
 }
 
 /// Callback for `pane_bottom`.
