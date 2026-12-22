@@ -2593,15 +2593,18 @@ pub fn tty_cmd_cell(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     }
 
     tty_margin_off(tty);
-    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
-        tty_invalidate(tty);
+    // A forced-wide cell: only the position of the cursor of the terminal is unknown. The rest
+    // of its state (the mouse modes) stays.
+    let unknown_cursor = ctx.flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE);
+    if unknown_cursor {
+        (tty.cx, tty.cy) = (u32::MAX, u32::MAX);
     }
     tty_cursor_pane_unless_wrap(tty, ctx, ctx.ocx, ctx.ocy);
 
     tty_cell(tty, gcp, Some(&ctx.style_ctx));
 
-    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
-        tty_invalidate(tty);
+    if unknown_cursor {
+        (tty.cx, tty.cy) = (u32::MAX, u32::MAX);
     }
 }
 
