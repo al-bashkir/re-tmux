@@ -410,8 +410,9 @@ fn complete_add(list: &mut Vec<Vec<u8>>, s: &[u8]) {
 }
 
 /// Build the list of the commands (the names in the table and the command aliases) that start
-/// with the word. A command alias is its name up to the "=".
-fn complete_commands(s: &[u8], aliases: &[&[u8]]) -> Vec<Vec<u8>> {
+/// with the word. A command alias is its name up to the "=". Not at the start of the prompt,
+/// option names and layout names are in the list too.
+fn complete_commands(s: &[u8], aliases: &[&[u8]], at_start: bool) -> Vec<Vec<u8>> {
     let mut list = Vec::new();
     for cmdent in CMD_TABLE {
         if cmdent.name.as_bytes().starts_with(s) {
@@ -427,8 +428,28 @@ fn complete_commands(s: &[u8], aliases: &[&[u8]]) -> Vec<Vec<u8>> {
         }
         complete_add(&mut list, &value[..valuelen]);
     }
+    if at_start {
+        return list;
+    }
+    let options = OPTIONS_TABLE.iter().map(|oe| oe.name);
+    for name in options.chain(COMPLETE_LAYOUTS) {
+        if name.as_bytes().starts_with(s) {
+            complete_add(&mut list, name.as_bytes());
+        }
+    }
     list
 }
+
+/// The layout names that the completion knows.
+const COMPLETE_LAYOUTS: [&str; 7] = [
+    "even-horizontal",
+    "even-vertical",
+    "main-horizontal",
+    "main-horizontal-mirrored",
+    "main-vertical",
+    "main-vertical-mirrored",
+    "tiled",
+];
 
 /// The keys that the insert mode of vi takes as the keys of emacs.
 const INSERT_MODE_KEYS: [key_code; 26] = [
@@ -561,11 +582,11 @@ impl prompt {
     /// is available. Otherwise it stores the match list for inline display (and returns None) or
     /// returns None if there is nothing to do.
     fn complete(&mut self, word: &[u8], offset: usize, aliases: &[&[u8]]) -> Option<Vec<u8>> {
-        if self.type_ != prompt_type::PROMPT_TYPE_COMMAND || offset != 0 || word.is_empty() {
+        if self.type_ != prompt_type::PROMPT_TYPE_COMMAND || word.is_empty() {
             return None;
         }
 
-        let mut list = complete_commands(word, aliases);
+        let mut list = complete_commands(word, aliases, offset == 0);
         if list.is_empty() {
             return None;
         }
@@ -2250,8 +2271,9 @@ mod tests {
     #[test]
     fn a_word_is_replaced_by_its_completion() {
         let mut p = emacs("ls new-w");
-        // The word is in the second place: only the first word is completed.
-        assert!(!p.replace_complete(None, &[]));
+        // A word after the first is completed too.
+        assert!(p.replace_complete(None, &[]));
+        assert_eq!(text(&p), "ls new-window ");
         let mut p = emacs("new-w");
         assert!(p.replace_complete(None, &[]));
         assert_eq!(text(&p), "new-window ");
@@ -2366,8 +2388,14 @@ mod tests {
     fn a_word_and_a_name_with_bytes_that_are_not_utf_8_match_as_they_are() {
         utf8_locale();
         let aliases: [&[u8]; 3] = [b"a\x80y=x", b"q\xe9z=y", b"q\xe9w=y"];
-        assert_eq!(complete_commands(b"a\x80", &aliases), [b"a\x80y".to_vec()]);
-        assert_eq!(complete_commands(b"a\xef", &aliases), Vec::<Vec<u8>>::new());
+        assert_eq!(
+            complete_commands(b"a\x80", &aliases, true),
+            [b"a\x80y".to_vec()]
+        );
+        assert_eq!(
+            complete_commands(b"a\xef", &aliases, true),
+            Vec::<Vec<u8>>::new()
+        );
         let complete = |word: &[u8]| {
             let mut p = emacs("");
             p.buffer = buffer_from(word);
@@ -2391,7 +2419,7 @@ mod tests {
     fn the_name_of_a_command_alias_is_cut_by_bytes() {
         let aliases: [&[u8]; 3] = ["é=x".as_bytes(), "noequals".as_bytes(), "ab=cd".as_bytes()];
         let names = |word: &str| -> Vec<String> {
-            complete_commands(word.as_bytes(), &aliases)
+            complete_commands(word.as_bytes(), &aliases, true)
                 .iter()
                 .map(|name| String::from_utf8_lossy(name).into_owned())
                 .collect()

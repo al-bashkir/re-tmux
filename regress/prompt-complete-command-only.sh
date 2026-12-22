@@ -1,8 +1,10 @@
 #!/bin/sh
 
-# Tab in a prompt completes only the command at the start of a command prompt:
-# not an option name or a layout name after the command, not a session or a
-# window in a -t or -s flag, and not in a prompt of another type.
+# Fails on tmux 3.8 on purpose: tmux 3.8 completes no option and layout names.
+
+# Tab in a command prompt completes the command at the start, and also option
+# names and layout names after it. It does not complete a session or a window in
+# a -t or -s flag, and does nothing in a prompt of another type.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -39,10 +41,11 @@ t() {
 
 # The command at the start is completed (one match: with a space).
 t command 'new-w' '> new-window'
-# Not an option name, a layout name, a session or a window.
-t command 'set-option stat' '> set-option stat'
-t command 'select-layout even-h' '> select-layout even-h'
-t command 'switch-client -t main' '> switch-client -t main'
+# An option name and a layout name after the command.
+t command 'set-option status-fo' '> set-option status-format'
+t command 'select-layout even-h' '> select-layout even-horizontal'
+# Not a session or a window.
+t command 'switch-client -t mainsess' '> switch-client -t mainsess'
 t command 'switch-client -t mainsession:' '> switch-client -t mainsession:'
 # Not in a prompt of another type (the target types of 3.6 are not in 3.8).
 t search 'new-w' '> new-w'
