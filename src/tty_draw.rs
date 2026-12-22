@@ -26,56 +26,6 @@ enum tty_draw_line_state {
     Done,
 }
 
-/// Clear part of the line.
-fn tty_draw_line_clear(
-    tty: &mut tty,
-    px: u32,
-    py: u32,
-    nx: u32,
-    defaults: &grid_cell,
-    bg: u32,
-    wrapped: bool,
-) {
-    // Nothing to clear.
-    if nx == 0 {
-        return;
-    }
-
-    // If genuine BCE is available, can try escape sequences.
-    if !wrapped && nx >= 10 && !tty_fake_bce(tty, defaults, bg) {
-        // Off the end of the line, use EL if available.
-        if px.saturating_add(nx) >= tty.sx && tty.has(tty_code_code::TTYC_EL) {
-            tty_cursor(tty, px, py);
-            tty_putcode(tty, tty_code_code::TTYC_EL);
-            return;
-        }
-
-        // At the start of the line. Use EL1.
-        if px == 0 && tty.has(tty_code_code::TTYC_EL1) {
-            tty_cursor(tty, px + nx - 1, py);
-            tty_putcode(tty, tty_code_code::TTYC_EL1);
-            return;
-        }
-
-        // Section of line. Use ECH if possible.
-        if tty.has(tty_code_code::TTYC_ECH) {
-            tty_cursor(tty, px, py);
-            tty_putcode_i(tty, tty_code_code::TTYC_ECH, nx as i32);
-            return;
-        }
-    }
-
-    // Couldn't use an escape sequence, use spaces.
-    if px != 0 || !wrapped {
-        tty_cursor(tty, px, py);
-    }
-    match nx {
-        1 => tty_putc(tty, b' '),
-        2 => tty_putn(tty, b"  ", 2),
-        _ => tty_repeat_space(tty, nx),
-    }
-}
-
 /// Is this cell empty? Return the number of cells of the line it covers: 0 if the cell is not
 /// empty. A cell is not empty unless the background colour stays the same as that of the cell
 /// before it (`last_bg`); a selected cell is never empty.
@@ -132,7 +82,7 @@ pub fn tty_draw_line(
     let defaults = &style_ctx.defaults;
 
     let gd = s.grid();
-    let mut gc = GRID_DEFAULT_CELL;
+    let mut gc;
     let mut ngc;
     // The cell that `tty_check_codeset` makes when the terminal cannot show a cell.
     let mut codeset = GRID_DEFAULT_CELL;
@@ -178,7 +128,6 @@ pub fn tty_draw_line(
 
     // Start with the default cell as the last cell.
     last.bg = defaults.bg;
-    tty_default_attributes(tty, 8, Some(style_ctx));
 
     'out: {
         // If there is padding at the start, we must have truncated a wide character. Clear
@@ -192,30 +141,23 @@ pub fn tty_draw_line(
             cx += 1;
         }
         if cx != 0 {
-            // Find the previous cell for the background colour.
-            let mut i = px + 1;
-            while i > 0 {
+            // Use the style of the cell that starts this character.
+            let mut lead = *defaults;
+            for i in (1..=px + 1).rev() {
                 gc = grid_view_get_cell(gd, i - 1, py);
                 if !gc.flags.intersects(grid_flag::PADDING) {
+                    lead = gc;
                     break;
                 }
-                i -= 1;
             }
-            let bg = if i == 0 {
-                defaults.bg
-            } else {
-                let mut bg = gc.bg;
-                if gc.flags.intersects(grid_flag::SELECTED) {
-                    ngc = gc;
-                    if screen_select_cell(s, &mut ngc, &gc) {
-                        bg = ngc.bg;
-                    }
+            if lead.flags.intersects(grid_flag::SELECTED) {
+                ngc = lead;
+                if screen_select_cell(s, &mut ngc, &lead) {
+                    lead = ngc;
                 }
-                bg
-            };
-            tty_attributes(tty, &last, Some(style_ctx));
+            }
             log_debug!("tty_draw_line: clearing {} padding cells", cx);
-            tty_draw_line_clear(tty, atx, aty, cx, defaults, bg as u32, false);
+            tty_clear_line(tty, &lead, style_ctx, aty, atx, cx, false);
             if cx == ex {
                 break 'out;
             }
@@ -312,14 +254,13 @@ pub fn tty_draw_line(
             // If the state has changed, flush any collected data.
             if next_state != current_state {
                 if current_state == tty_draw_line_state::Empty {
-                    tty_attributes(tty, &last, Some(style_ctx));
-                    tty_draw_line_clear(
+                    tty_clear_line(
                         tty,
-                        atx + last_i,
+                        &last,
+                        style_ctx,
                         aty,
+                        atx + last_i,
                         i - last_i,
-                        defaults,
-                        last.bg as u32,
                         wrapped,
                     );
                     wrapped = false;

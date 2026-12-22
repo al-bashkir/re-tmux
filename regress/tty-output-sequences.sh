@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: it clears a short part of a line with EL1, not with spaces.
+
 # The bytes that the client writes to its terminal when the pane gets ED1 (erase above, CSI 1 J),
 # ICH (insert characters, CSI @), SD (scroll down, CSI T) and DECALN (the E screen, ESC # 8). The
 # pane is a "cat" of a fifo, so the test controls the bytes. The terminal is a pane of a second
@@ -81,7 +83,7 @@ OFF=$(od -An -v -tx1 "$DIR/log" | tr -d ' \n' | wc -c)
 
 E20=EEEEEEEEEEEEEEEEEEEE
 step ed1 '\033[3;8H\033[1J' \
-	'\033[?2026h\033[1;1H\033[K\r\n\033[K\033[3;8H\033[1K\033[?12l\033[?25h\033[?2026l'
+	'\033[?2026h\033[1;1H\033[K\r\n\033[K\r\n        \010\033[?12l\033[?25h\033[?2026l'
 step ich '\033[2;5H\033[3@' '\033[2;5H\033[3@'
 step sd '\033[2T' '\033[?2026h\033[A\033[2T\n\033[?2026l'
 step decaln '\033#8' \

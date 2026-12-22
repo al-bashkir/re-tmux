@@ -1682,25 +1682,40 @@ pub fn tty_clamp_line(
     true
 }
 
-/// Clear a line.
-pub fn tty_clear_line(tty: &mut tty, defaults: &grid_cell, py: u32, px: u32, nx: u32, bg: u32) {
-    // log_debug("%s: %s, %u at %u,%u", __func__, (*c).name, nx, px, py);
-
+/// Clear a line with the style of the cell `gc`: with an erase sequence if it keeps the style
+/// (only the background), else with spaces. `wrapped` is set for the start of a line that the
+/// terminal has wrapped to.
+pub fn tty_clear_line(
+    tty: &mut tty,
+    gc: &grid_cell,
+    style_ctx: &tty_style_ctx,
+    py: u32,
+    px: u32,
+    nx: u32,
+    wrapped: bool,
+) {
     // Nothing to clear.
     if nx == 0 {
         return;
     }
 
-    // If genuine BCE is available, can try escape sequences.
-    if !tty_fake_bce(tty, defaults, bg) {
+    tty_attributes(tty, gc, Some(style_ctx));
+
+    // Erase sequences preserve the background but discard other styles.
+    if !wrapped
+        && nx >= 10
+        && tty.cell.attr.is_empty()
+        && tty.cell.link == 0
+        && !tty_fake_bce(tty, &style_ctx.defaults, gc.bg as u32)
+    {
         // Off the end of the line, use EL if available.
-        if px + nx >= tty.sx && tty.has(tty_code_code::TTYC_EL) {
+        if px.saturating_add(nx) >= tty.sx && tty.has(tty_code_code::TTYC_EL) {
             tty_cursor(tty, px, py);
             tty_putcode(tty, tty_code_code::TTYC_EL);
             return;
         }
 
-        // At the start of the line. Use EL1.
+        // At the start of the line, use EL1.
         if px == 0 && tty.has(tty_code_code::TTYC_EL1) {
             tty_cursor(tty, px + nx - 1, py);
             tty_putcode(tty, tty_code_code::TTYC_EL1);
@@ -1716,8 +1731,18 @@ pub fn tty_clear_line(tty: &mut tty, defaults: &grid_cell, py: u32, px: u32, nx:
     }
 
     // Couldn't use an escape sequence, use spaces.
-    tty_cursor(tty, px, py);
+    if px != 0 || !wrapped {
+        tty_cursor(tty, px, py);
+    }
     tty_repeat_space(tty, nx);
+}
+
+/// The blank cell of an erase with the background `bg`.
+fn tty_blank_cell(bg: u32) -> grid_cell {
+    grid_cell {
+        bg: bg as i32,
+        ..GRID_DEFAULT_CELL
+    }
 }
 
 /// Clear a line, adjusting to visible part of pane.
@@ -1736,7 +1761,7 @@ pub fn tty_clear_pane_line(tty: &mut tty, ctx: &tty_ctx, py: u32, px: u32, nx: u
     );
 
     if tty_clamp_line(tty, ctx, px, py, nx, &mut i, &mut x, &mut rx, &mut ry) {
-        tty_clear_line(tty, &ctx.style_ctx.defaults, ry, x, rx, bg);
+        tty_clear_line(tty, &tty_blank_cell(bg), &ctx.style_ctx, ry, x, rx, false);
     }
 }
 
@@ -1891,8 +1916,9 @@ pub fn tty_clear_area(tty: &mut tty, ctx: &tty_ctx, py: u32, ny: u32, px: u32, n
     }
 
     // Couldn't use an escape sequence, loop over the lines.
+    let blank = tty_blank_cell(bg);
     for yy in py..(py + ny) {
-        tty_clear_line(tty, defaults, yy, px, nx, bg);
+        tty_clear_line(tty, &blank, &ctx.style_ctx, yy, px, nx, false);
     }
 }
 
