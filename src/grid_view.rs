@@ -95,6 +95,10 @@ pub fn grid_view_scroll_region_up(gd: &mut grid, mut rupper: u32, mut rlower: u3
     } else {
         rupper = grid_view_y(gd, rupper);
         rlower = grid_view_y(gd, rlower);
+        if rupper == rlower {
+            grid_view_discard_line(gd, rupper, bg);
+            return;
+        }
         grid_move_lines(gd, rupper, rupper + 1, rlower - rupper, bg);
     }
 }
@@ -103,7 +107,19 @@ pub fn grid_view_scroll_region_down(gd: &mut grid, mut rupper: u32, mut rlower: 
     rupper = grid_view_y(gd, rupper);
     rlower = grid_view_y(gd, rlower);
 
+    if rupper == rlower {
+        grid_view_discard_line(gd, rupper, bg);
+        return;
+    }
     grid_move_lines(gd, rupper + 1, rupper, rlower - rupper, bg);
+}
+
+/// Clear the line of a scroll region of one line: there is no line to move.
+fn grid_view_discard_line(gd: &mut grid, py: u32, bg: u32) {
+    grid_empty_line(gd, py, bg);
+    if py != 0 {
+        grid_get_line(gd, py - 1).flags &= !grid_line_flag::WRAPPED;
+    }
 }
 
 /// Insert lines in region.
