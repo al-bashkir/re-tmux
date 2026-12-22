@@ -56,14 +56,16 @@ pub const GRID_CLEARED_ENTRY: grid_cell_entry =
 const GRID_ZERO_ENTRY: grid_cell_entry = grid_cell_entry::new(0, 0, 0, 0, grid_flag::empty());
 
 /// Grid line. The cells and the extended entries are owned by the line. The line is a few bytes
-/// longer than the line of C (56 bytes, not 40); the format `history_bytes` counts the size of
+/// longer than the line of C (56 bytes, not 48); the format `history_bytes` counts the size of
 /// C.
 pub struct grid_line {
     /// The cells of the line. There are at least `cellsize` of them; reflow lowers `cellsize`
     /// and keeps the array, so the ones after it are not in use.
     cells: Box<[grid_cell_entry]>,
-    /// The extended entries; a cell with the flag EXTENDED has the offset of its entry.
+    /// The extended entries; a cell with the flag EXTENDED has the offset of its entry. The array
+    /// grows by doubling: `extdsize` entries of it are in use.
     extd: Box<[grid_extd_entry]>,
+    extdsize: u32,
 
     pub(crate) cellused: u16,
     pub(crate) cellsize: u16,
@@ -80,6 +82,7 @@ impl Default for grid_line {
         Self {
             cells: Box::default(),
             extd: Box::default(),
+            extdsize: 0,
             cellused: 0,
             cellsize: 0,
             time: 0,
@@ -94,7 +97,8 @@ impl Clone for grid_line {
     fn clone(&self) -> grid_line {
         grid_line {
             cells: self.cells[..self.cellsize as usize].into(),
-            extd: self.extd.clone(),
+            extd: self.extd[..self.extdsize as usize].into(),
+            extdsize: self.extdsize,
             cellused: self.cellused,
             cellsize: self.cellsize,
             time: self.time,
@@ -140,6 +144,11 @@ impl grid_cell_entry {
 impl grid_line {
     /// The number of extended entries.
     pub(crate) fn extdsize(&self) -> u32 {
+        self.extdsize
+    }
+
+    /// The number of extended entries that the line has room for.
+    pub(crate) fn extdalloc(&self) -> u32 {
         self.extd.len() as u32
     }
 
@@ -155,13 +164,21 @@ impl grid_line {
 
     /// Add an extended entry for the cell at `px`.
     fn get_extended_cell(&mut self, px: usize, flags: grid_flag) {
-        let at = self.extdsize() + 1;
-
-        // One allocation, as realloc of C: the new entry is set by the caller.
-        let mut extd = std::mem::take(&mut self.extd).into_vec();
-        extd.reserve_exact(1);
-        extd.push(grid_extd_entry::default());
-        self.extd = extd.into_boxed_slice();
+        // As C: the room starts at 8 entries and doubles, so most new entries take no
+        // allocation. The new entry is set by the caller.
+        let at = self.extdsize + 1;
+        if at > self.extdalloc() {
+            let alloc = if self.extd.is_empty() {
+                8
+            } else {
+                self.extd.len().saturating_mul(2)
+            };
+            let mut extd = std::mem::take(&mut self.extd).into_vec();
+            extd.reserve_exact(alloc - extd.len());
+            extd.resize(alloc, grid_extd_entry::default());
+            self.extd = extd.into_boxed_slice();
+        }
+        self.extdsize = at;
 
         let gce = &mut self.cells[px];
         gce.set_offset(at - 1);
@@ -222,6 +239,10 @@ impl grid_line {
             .filter(|gce| gce.flags.contains(grid_flag::EXTENDED))
             .count();
 
+        if new_extdsize == self.extdsize as usize && self.extd.len() == new_extdsize {
+            return;
+        }
+        self.extdsize = new_extdsize as u32;
         if new_extdsize == 0 {
             self.extd = Box::default();
             return;
@@ -494,6 +515,14 @@ impl grid_line {
     }
 }
 
+/// Free the unused room for extended cells of the lines `py` to `py + ny` (lines that go into the
+/// history).
+pub fn grid_compact_lines(gd: &mut grid, py: u32, ny: u32) {
+    for gl in gd.linedata.iter_mut().skip(py as usize).take(ny as usize) {
+        gl.compact();
+    }
+}
+
 /// Get line data. This panics if there is no such line. The caller must use the line at once: a
 /// call that adds, removes or moves lines moves the lines.
 pub fn grid_get_line(gd: &mut grid, line: c_uint) -> &mut grid_line {
@@ -738,6 +767,7 @@ pub fn grid_scroll_history_region(gd: &mut grid, upper: c_uint, lower: c_uint, b
     for yy in (hsize + 1..=upper as usize).rev() {
         gd.linedata.swap(yy - 1, yy);
     }
+    gd.linedata[hsize].compact();
     grid_line_set_time(&mut gd.linedata[hsize]);
     grid_empty_line(gd, lower + 1, bg);
 
@@ -1889,6 +1919,7 @@ pub fn grid_reflow(gd: &mut grid, sx: u32) {
         gd.hscrolled = gd.hsize;
     }
     gd.linedata = std::mem::take(&mut target.linedata);
+    grid_compact_lines(gd, 0, gd.hsize);
     gd.scroll_generation = gd.scroll_generation.wrapping_add(1);
 }
 
