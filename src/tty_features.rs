@@ -98,6 +98,10 @@ static TTY_FEATURE_256: tty_feature = tty_feature::new(
     term_flags::TERM_256COLOURS,
 );
 
+/// Terminal supports the separate resets of ECMA-48 third edition.
+static TTY_FEATURE_ECMASGR: tty_feature =
+    tty_feature::new("ecmasgr", &["Esgr"], term_flags::empty());
+
 /// Terminal supports overline.
 static TTY_FEATURE_OVERLINE_CAPABILITIES: &[&str] = &["Smol=\\E[53m"];
 static TTY_FEATURE_OVERLINE: tty_feature = tty_feature::new(
@@ -239,21 +243,23 @@ static TTY_FEATURE_PROGRAMSTATUS: tty_feature =
 static TTY_FEATURE_UTF8: tty_feature = tty_feature::new("utf8", &[], term_flags::empty());
 
 /// Available terminal features.
-static TTY_FEATURES: [&tty_feature; 24] = [
+static TTY_FEATURES: [&tty_feature; 25] = [
     &TTY_FEATURE_256,
     &TTY_FEATURE_APPESC,
     &TTY_FEATURE_BPASTE,
     &TTY_FEATURE_CCOLOUR,
     &TTY_FEATURE_CLIPBOARD,
-    &TTY_FEATURE_HYPERLINKS,
     &TTY_FEATURE_CSTYLE,
+    &TTY_FEATURE_ECMASGR,
     &TTY_FEATURE_EXTKEYS,
     &TTY_FEATURE_FOCUS,
+    &TTY_FEATURE_HYPERLINKS,
     &TTY_FEATURE_IGNOREFKEYS,
     &TTY_FEATURE_MARGINS,
     &TTY_FEATURE_MOUSE,
     &TTY_FEATURE_OSC7,
     &TTY_FEATURE_OVERLINE,
+    &TTY_FEATURE_PROGRAMSTATUS,
     &TTY_FEATURE_PROGRESSBAR,
     &TTY_FEATURE_RECTFILL,
     &TTY_FEATURE_RGB,
@@ -263,7 +269,6 @@ static TTY_FEATURES: [&tty_feature; 24] = [
     &TTY_FEATURE_TITLE,
     &TTY_FEATURE_USSTYLE,
     &TTY_FEATURE_UTF8,
-    &TTY_FEATURE_PROGRAMSTATUS,
 ];
 
 /// Parse a features list, in which the bytes of `sep` split the names (and, as with `strsep`, an
@@ -409,7 +414,7 @@ pub fn tty_default_features(enabled: &mut i32, disabled: &mut i32, name: &CStr, 
     }
     macro_rules! TTY_FEATURES_BASE_MODERN_XTERM {
         () => {
-            "256,RGB,bpaste,clipboard,mouse,strikethrough,title"
+            "256,RGB,bpaste,clipboard,ecmasgr,mouse,strikethrough,title"
         };
     }
 

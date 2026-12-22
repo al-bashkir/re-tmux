@@ -438,6 +438,7 @@ enum tty_code_code {
     TTYC_ENESC,
     TTYC_ENFCS,
     TTYC_ENMG,
+    TTYC_ESGR,
     TTYC_FSL,
     TTYC_HLS,
     TTYC_HOME,
@@ -739,6 +740,16 @@ bitflags::bitflags! {
         const GRID_ATTR_NOATTR = 0x4000;
     }
 }
+
+/// Grid attributes that SGR (ECMA-48 third edition) resets one by one.
+const GRID_ATTR_SEPARATE_RESET: grid_attr = GRID_ATTR_ALL_UNDERSCORE
+    .union(grid_attr::GRID_ATTR_BRIGHT)
+    .union(grid_attr::GRID_ATTR_DIM)
+    .union(grid_attr::GRID_ATTR_BLINK)
+    .union(grid_attr::GRID_ATTR_REVERSE)
+    .union(grid_attr::GRID_ATTR_HIDDEN)
+    .union(grid_attr::GRID_ATTR_ITALICS)
+    .union(grid_attr::GRID_ATTR_STRIKETHROUGH);
 
 /// All underscore attributes.
 const GRID_ATTR_ALL_UNDERSCORE: grid_attr = grid_attr::GRID_ATTR_UNDERSCORE
@@ -2184,6 +2195,10 @@ struct tty_term {
     seq: u64,
     name: Vec<u8>,
     applied_features: i32,
+    /// The capability that writes italics: `sitm`, or `smso` as screen does.
+    italics: tty_code_code,
+    /// The attributes that SGR can reset one by one (none without `Esgr`).
+    separate_reset: grid_attr,
 
     acs: [[u8; 2]; c_uchar::MAX as usize + 1],
 

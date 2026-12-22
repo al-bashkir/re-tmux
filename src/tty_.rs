@@ -889,7 +889,11 @@ pub fn tty_update_features(c: &mut client) {
         term,
     );
     if changed {
-        tty_term_apply_overrides(term, &tty_option_strings("terminal-overrides"));
+        tty_term_apply_overrides(
+            term,
+            &tty_option_strings("terminal-overrides"),
+            &options_global_string("default-terminal"),
+        );
     }
 
     let tty = &mut c.tty;
@@ -1090,18 +1094,6 @@ pub fn tty_putn(tty: &mut tty, mut buf: &[u8], width: u32) {
     } else {
         tty.cx += width;
     }
-}
-
-pub fn tty_set_italics(tty: &mut tty) {
-    if tty.has(tty_code_code::TTYC_SITM) {
-        let s = options_global_string("default-terminal");
-        let screen = s == b"screen" || s.starts_with(b"screen-");
-        if !screen {
-            tty_putcode(tty, tty_code_code::TTYC_SITM);
-            return;
-        }
-    }
-    tty_putcode(tty, tty_code_code::TTYC_SMSO);
 }
 
 /// Set the title of the terminal to the bytes `title`.
@@ -3216,15 +3208,31 @@ pub fn tty_attributes(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_styl
     tty_check_us(tty, palette, &mut gc2);
     tty_check_ncv(tty, &mut gc2);
 
-    // If any bits are being cleared or the underline colour is now default,
-    // reset everything.
-    if tty.cell.attr.intersects(!gc2.attr) || tty.cell.us != gc2.us && gc2.us == 0 {
+    // Use a full reset if a removed attribute has no reset of its own, or the underline colour
+    // is now default, or in place of SGR 39 and SGR 22.
+    let mut removed = tty.cell.attr & !gc2.attr;
+    if !(removed - tty.term().separate_reset).is_empty()
+        || (tty.cell.us != gc2.us && gc2.us == 0)
+        || (removed.intersects(grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_DIM)
+            && !COLOUR_DEFAULT(tty.cell.fg)
+            && COLOUR_DEFAULT(gc2.fg)
+            && COLOUR_DEFAULT(gc2.bg)
+            && COLOUR_DEFAULT(gc2.us)
+            && gc2.attr.is_empty()
+            && tty.cell.link == 0)
+    {
         tty_reset(tty);
     }
 
     // Set the colours. This may call tty_reset() (so it comes next) and
     // may add to (NOT remove) the desired attributes.
     tty_colours(tty, &gc2);
+
+    // Clear any remaining attributes that are no longer needed.
+    removed &= tty.cell.attr;
+    if !removed.is_empty() {
+        tty_attributes_off(tty, removed);
+    }
 
     // Filter out attribute bits already set.
     let changed = gc2.attr & !tty.cell.attr;
@@ -3238,7 +3246,8 @@ pub fn tty_attributes(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_styl
         tty_putcode(tty, tty_code_code::TTYC_DIM);
     }
     if changed.intersects(grid_attr::GRID_ATTR_ITALICS) {
-        tty_set_italics(tty);
+        let italics = tty.term().italics;
+        tty_putcode(tty, italics);
     }
     if changed.intersects(GRID_ATTR_ALL_UNDERSCORE) {
         if changed.intersects(grid_attr::GRID_ATTR_UNDERSCORE) {
@@ -3280,6 +3289,34 @@ pub fn tty_attributes(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_styl
     tty_hyperlink(tty, gc, style_ctx.hyperlinks);
 
     tty.last_cell = gc2;
+}
+
+/// Turn off the attributes `removed` with one SGR sequence. Bold and dim have one reset, and so
+/// have the underscores: they all go.
+fn tty_attributes_off(tty: &mut tty, mut removed: grid_attr) {
+    let mut codes = Vec::with_capacity(8);
+    let intensity = grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_DIM;
+    if removed.intersects(intensity) {
+        codes.push("22");
+        removed |= intensity;
+    }
+    if removed.intersects(GRID_ATTR_ALL_UNDERSCORE) {
+        codes.push("24");
+        removed |= GRID_ATTR_ALL_UNDERSCORE;
+    }
+    for (attr, code) in [
+        (grid_attr::GRID_ATTR_ITALICS, "23"),
+        (grid_attr::GRID_ATTR_BLINK, "25"),
+        (grid_attr::GRID_ATTR_REVERSE, "27"),
+        (grid_attr::GRID_ATTR_HIDDEN, "28"),
+        (grid_attr::GRID_ATTR_STRIKETHROUGH, "29"),
+    ] {
+        if removed.intersects(attr) {
+            codes.push(code);
+        }
+    }
+    tty_puts_(tty, format!("\x1b[{}m", codes.join(";")).as_bytes());
+    tty.cell.attr &= !removed;
 }
 
 pub fn tty_colours(tty: &mut tty, gc: &grid_cell) {
@@ -3842,6 +3879,10 @@ impl TermClient for TermHost<'_> {
 
     fn option_strings(&self, option: &str) -> Vec<Vec<u8>> {
         tty_option_strings(option)
+    }
+
+    fn default_terminal(&self) -> Vec<u8> {
+        options_global_string("default-terminal")
     }
 
     fn parse_features(&mut self, features: &[u8], sep: &[u8]) {
