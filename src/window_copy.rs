@@ -4646,19 +4646,11 @@ pub fn window_copy_scroll_to(id: ModeId, px: u32, py: u32, no_redraw: bool) {
     }
 }
 
-/// Does the cell at px,py of the grid match the cell at spx of the first line of the grid of the
+/// Does the cell `gc` of the grid match the cell at spx of the first line of the grid of the
 /// search string? A tab of the string matches a tab cell; with `cis` an ASCII letter of the grid
 /// is compared in lower case.
 #[inline(always)]
-fn window_copy_search_compare(
-    gd: &grid,
-    px: u32,
-    py: u32,
-    sgd: &grid,
-    spx: u32,
-    cis: bool,
-) -> bool {
-    let gc = grid_get_cell(gd, px, py);
+fn window_copy_search_compare(gc: &grid_cell, sgd: &grid, spx: u32, cis: bool) -> bool {
     let ud = &gc.data;
     let sgc = grid_get_cell(sgd, spx, 0);
     let sud = &sgc.data;
@@ -4718,7 +4710,7 @@ fn window_copy_search_lr(
                 padding += (gc.data.width as u32).saturating_sub(1);
             }
 
-            let matched = window_copy_search_compare(gd, px, pywrap, sgd, bx, cis);
+            let matched = window_copy_search_compare(&gc, sgd, bx, cis);
             if !matched {
                 break;
             }
@@ -4768,7 +4760,7 @@ fn window_copy_search_rl(
                 padding += (gc.data.width as u32).saturating_sub(1);
             }
 
-            let matched = window_copy_search_compare(gd, px, pywrap, sgd, bx, cis);
+            let matched = window_copy_search_compare(&gc, sgd, bx, cis);
             if !matched {
                 break;
             }
@@ -7593,15 +7585,18 @@ mod tests {
     fn search_compare_follows_the_case_and_the_tab_rules() {
         let mut gd = text_grid(4, &[b"aBc "]);
         let sgd = text_grid(1, &[b"b"]);
-        assert!(!window_copy_search_compare(&gd, 1, 0, &sgd, 0, false));
-        assert!(window_copy_search_compare(&gd, 1, 0, &sgd, 0, true));
-        assert!(!window_copy_search_compare(&gd, 0, 0, &sgd, 0, true));
+        let compare = |gd: &grid, px, sgd: &grid, cis| {
+            window_copy_search_compare(&grid_get_cell(gd, px, 0), sgd, 0, cis)
+        };
+        assert!(!compare(&gd, 1, &sgd, false));
+        assert!(compare(&gd, 1, &sgd, true));
+        assert!(!compare(&gd, 0, &sgd, true));
         let sgd = text_grid(1, &[b"\t"]);
-        assert!(!window_copy_search_compare(&gd, 0, 0, &sgd, 0, false));
+        assert!(!compare(&gd, 0, &sgd, false));
         let mut tab = GRID_DEFAULT_CELL;
         tab.flags = grid_flag::TAB;
         grid_set_cell(&mut gd, 0, 0, &tab);
-        assert!(window_copy_search_compare(&gd, 0, 0, &sgd, 0, false));
+        assert!(compare(&gd, 0, &sgd, false));
     }
 
     /// The search from the left finds the first match in a range of positions, the search from
