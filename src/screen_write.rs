@@ -3785,7 +3785,7 @@ impl screen_write_ctx<'_> {
                 hanguljamo_state::HANGULJAMO_STATE_CHOSEONG => return false,
                 hanguljamo_state::HANGULJAMO_STATE_COMPOSABLE => (),
                 hanguljamo_state::HANGULJAMO_STATE_NOT_HANGULJAMO => {
-                    if utf8_should_combine(&last.data, ud) || utf8_should_combine(ud, &last.data) {
+                    if utf8_should_combine(ud, &last.data) {
                         force_wide = true;
                     } else if !utf8_has_zwj(&last.data) {
                         return false;
