@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the split-window usage has the later flag list
 # The usage of a command (list-commands) has the names of the manual page.
 
 PATH=/bin:/usr/bin
@@ -37,7 +38,7 @@ chk send-keys '[-t target-pane] [key ...]'
 chk set-buffer '[-t target-client] [data]'
 chk show-hooks '[-t target-pane] [hook]'
 chk run-shell '[-bCE] [-c start-directory] [-d delay]'
-chk split-window '[-bdefhIklPvWZ]'
+chk split-window '[-bdEfhIkPvWZ]'
 for c in display-popup new-session new-window respawn-pane respawn-window run-shell split-window; do
 	chk $c '[shell-command [argument ...]]'
 done
