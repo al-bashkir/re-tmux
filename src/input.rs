@@ -1176,6 +1176,7 @@ fn input_reset(ictx: &mut input_ctx, clear: i32) {
     input_clear(ictx);
 
     ictx.state = &INPUT_STATE_GROUND;
+    input_ground(ictx);
     ictx.flags = input_flags::empty();
 }
 
@@ -1348,7 +1349,9 @@ fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]
         }
 
         // If not in ground state, save input.
-        if !std::ptr::eq(ictx.state, &raw const INPUT_STATE_GROUND) {
+        if !std::ptr::eq(ictx.state, &raw const INPUT_STATE_GROUND)
+            && ictx.since_ground.len() < INPUT_BUFFER_SIZE.load(Ordering::Relaxed)
+        {
             ictx.since_ground.push(ictx.ch as u8);
         }
     }
