@@ -413,7 +413,7 @@ pub fn tty_default_features(enabled: &mut i32, disabled: &mut i32, name: &CStr, 
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
         entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,progressbar"), version: 0, },
         entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks"), version: 0, },
-        entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,margins,usstyle"), version: 0, },
+        entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,overline,sync,usstyle"), version: 0, },
         entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,margins,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         entry { name: c"Rio", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be
@@ -589,15 +589,16 @@ mod tests {
             "extkeys",
             "focus",
             "hyperlinks",
-            "margins",
+            "overline",
+            "sync",
             "usstyle",
         ] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
-        // No overline in the list of WezTerm.
+        // The margins of WezTerm do not work.
         assert!(
-            !features.split(',').any(|x| x == "overline"),
-            "overline in {features}"
+            !features.split(',').any(|x| x == "margins"),
+            "margins in {features}"
         );
     }
 

@@ -1,8 +1,9 @@
 #!/bin/sh
-
+# Fails on tmux 3.8 on purpose: WezTerm now gets overline and sync and no margins.
+#
 # A terminal that answers the extended device attributes request with
-# "WezTerm " gets the default features of WezTerm, with margins (tmux
-# 3f3a9eb7b9 "Add margins for WezTerm and ghostty") and no overline. The
+# "WezTerm " gets the default features of WezTerm, with overline and sync and
+# without margins (tmux f2ae0579fc "Add overline and sync for WezTerm"). The
 # terminal is a small python program on a pty, so nothing else answers the
 # request first.
 
@@ -46,10 +47,10 @@ sleep 3
 
 got=$($TMUX lsc -F '#{client_termfeatures}')
 for f in 256 RGB bpaste clipboard mouse strikethrough title ccolour cstyle extkeys focus hyperlinks \
-    margins usstyle; do
+    overline sync usstyle; do
 	case ",$got," in *",$f,"*) ;; *) fail "no $f in: $got";; esac
 done
-case ",$got," in *",overline,"*) fail "overline in: $got";; esac
+case ",$got," in *",margins,"*) fail "margins in: $got";; esac
 
 $TMUX kill-server 2>/dev/null
 exit 0
