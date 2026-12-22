@@ -2022,14 +2022,7 @@ impl screen_write_ctx<'_> {
         screen_write_clear_padding(gd, cx, cy);
         grid_view_clear(gd, cx, cy, sx - cx, 1, bg);
 
-        let item = screen_write_citem {
-            x: cx,
-            used: sx - cx,
-            type_: screen_write_citem_type::Clear,
-            bg,
-            ..self.item
-        };
-        self.collect_insert(item);
+        self.collect_insert_clear(cx, cy, sx - cx, bg);
     }
 
     /// Clear to start of line from cursor.
@@ -2058,14 +2051,7 @@ impl screen_write_ctx<'_> {
             grid_view_clear(gd, 0, cy, cx + 1, 1, bg);
         }
 
-        let item = screen_write_citem {
-            x: 0,
-            used: cx + 1,
-            type_: screen_write_citem_type::Clear,
-            bg,
-            ..self.item
-        };
-        self.collect_insert(item);
+        self.collect_insert_clear(0, cy, cx + 1, bg);
     }
 }
 
@@ -2284,15 +2270,14 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        // Can't just clear screen, must avoid floating windows. First the line with the cursor,
-        // then below it to the bottom.
+        // Can't just clear screen, must avoid floating windows: collect clears, which the flush
+        // cuts. First the line with the cursor, then below it to the bottom.
         if cx < sx {
-            self.clear_visible(cx, cy, sx - cx, bg);
+            self.collect_insert_clear(cx, cy, sx - cx, bg);
         }
         for y in (cy + 1)..sy {
-            self.clear_visible(0, y, sx, bg);
+            self.collect_insert_clear(0, y, sx, bg);
         }
-        self.set_cursor(cx as i32, cy as i32);
     }
 
     /// Clear to start of screen.
@@ -2334,14 +2319,12 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        // Can't just clear screen, must avoid floating windows. First the top to above the
-        // cursor, then the line with the cursor. C loops on the cursor line, which the loop
-        // moves, and takes the width of the last line from the moved cursor.
+        // Can't just clear screen, must avoid floating windows: collect clears, which the flush
+        // cuts. First the top to above the cursor, then the line with the cursor.
         for y in 0..cy {
-            self.clear_visible(0, y, sx, bg);
+            self.collect_insert_clear(0, y, sx, bg);
         }
-        self.clear_visible(0, cy, (cx + 1).min(sx), bg);
-        self.set_cursor(cx as i32, cy as i32);
+        self.collect_insert_clear(0, cy, (cx + 1).min(sx), bg);
     }
 
     /// Clear entire screen.
@@ -2379,12 +2362,11 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        // Can't just clear screen, must avoid floating windows. Clear every line.
-        let (cx, cy) = self.cursor();
+        // Can't just clear screen, must avoid floating windows: collect clears, which the flush
+        // cuts.
         for y in 0..sy {
-            self.clear_visible(0, y, sx, bg);
+            self.collect_insert_clear(0, y, sx, bg);
         }
-        self.set_cursor(cx as i32, cy as i32);
     }
 
     /// Clear entire history.
@@ -3493,21 +3475,20 @@ impl screen_write_ctx<'_> {
         log_debug!("screen_write_collect_flush: flushed {items} items ({from})",);
     }
 
-    /// Insert an item on current line. It becomes a redraw while output is kept pending.
-    fn collect_insert(&mut self, mut ci: screen_write_citem) {
-        let (_, cy) = self.cursor();
-
+    /// Insert an item on line `y`. It becomes a redraw while output is kept pending.
+    fn collect_insert(&mut self, y: u32, mut ci: screen_write_citem) {
         if self.keep_pending() {
             ci.type_ = screen_write_citem_type::Redraw;
         }
         if let Some(list) = self.screen_mut().write_list.as_deref_mut() {
-            list.insert(cy, ci);
+            list.insert(y, ci);
         }
         self.item = screen_write_citem::default();
     }
 
-    /// Insert a clear for part of a line.
-    fn collect_insert_clear(&mut self, px: u32, nx: u32, bg: u32) {
+    /// Insert a clear for part of line `y`. The flush cuts it to the visible cells (not covered
+    /// by a floating pane).
+    fn collect_insert_clear(&mut self, px: u32, y: u32, nx: u32, bg: u32) {
         if nx != 0 {
             let item = screen_write_citem {
                 x: px,
@@ -3516,16 +3497,7 @@ impl screen_write_ctx<'_> {
                 bg,
                 ..self.item
             };
-            self.collect_insert(item);
-        }
-    }
-
-    /// Clear the visible cells (not covered by a floating pane) of the `nx` cells of line `y` from
-    /// column `cx`. The clears are collected, so they are written at the next flush.
-    fn clear_visible(&mut self, cx: u32, y: u32, nx: u32, bg: u32) {
-        self.set_cursor(-1, y as i32);
-        for &(px, n) in self.visible_ranges(cx, y, nx).iter() {
-            self.collect_insert_clear(px, n, bg);
+            self.collect_insert(y, item);
         }
     }
 }
