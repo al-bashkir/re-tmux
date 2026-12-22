@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: a zoomed floating pane keeps its floating flag
 # Moving, resizing and reordering an over-zoom float must leave the tiled
 # pane zoomed, and the changes must survive an explicit unzoom.
 
@@ -137,10 +138,10 @@ run kill-pane -t "$hidden"
 run kill-pane -t "$back"
 
 # Explicit zoom toggling and operations on tiled panes retain their
-# existing behaviour. The over-zoom flag alone does not make a pane a float:
-# zooming the float itself gives it a tiled cell until unzoom.
+# existing behaviour. A zoomed float keeps its floating flag, although the cell
+# that shows it is tiled.
 run resize-pane -Z -t "$float"
-check "$float" '#{pane_zoomed_flag}:#{pane_floating_flag}' '1:0'
+check "$float" '#{pane_zoomed_flag}:#{pane_floating_flag}' '1:1'
 run resize-pane -t "$float" -x 25
 check "$float" '#{window_zoomed_flag}:#{pane_floating_flag}:#{pane_width}' \
     '0:1:23'
