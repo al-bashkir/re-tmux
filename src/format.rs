@@ -5335,6 +5335,12 @@ where
 /// the operator, the flags (`f` for floating point numbers) and the number of digits after the
 /// point. The text is the two numbers with a `,` between them. None if the text or an argument is
 /// not valid.
+/// Truncate a value to an integer: none if it is NaN or does not fit in an i64.
+fn format_truncate_integer(v: f64) -> Option<f64> {
+    // i64::MAX as f64 is 2^63, which does not fit; -2^63 does.
+    (v >= i64::MIN as f64 && v < i64::MAX as f64).then_some((v as i64) as f64)
+}
+
 fn format_replace_expression(
     mexp: &FormatModifier,
     es: &mut format_expand_state,
@@ -5432,8 +5438,18 @@ fn format_replace_expression(
     }
 
     if !use_fp {
-        mleft = (mleft as c_longlong) as f64;
-        mright = (mright as c_longlong) as f64;
+        let (Some(left), Some(right)) = (
+            format_truncate_integer(mleft),
+            format_truncate_integer(mright),
+        ) else {
+            format_log!(
+                es,
+                "format_replace_expression",
+                "expression side is out of range"
+            );
+            return None;
+        };
+        (mleft, mright) = (left, right);
     }
     // Like printf, a negative precision means the default of 6 digits.
     let prec = if prec < 0 { 6 } else { prec as usize };
@@ -5466,11 +5482,19 @@ fn format_replace_expression(
         Operator::LessThanEqual => (mleft <= mright) as i32 as f64,
     };
 
-    let value = if use_fp {
-        format!("{result:.prec$}")
+    let result = if use_fp {
+        result
+    } else if let Some(result) = format_truncate_integer(result) {
+        result
     } else {
-        format!("{:.*}", prec, (result as c_longlong) as f64)
+        format_log!(
+            es,
+            "format_replace_expression",
+            "expression result is out of range"
+        );
+        return None;
     };
+    let value = format!("{result:.prec$}");
     format_log!(
         es,
         "format_replace_expression",
