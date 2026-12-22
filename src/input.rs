@@ -3477,18 +3477,18 @@ fn input_time() -> time_t {
 }
 
 /// Parse the OSC 133 D exit status.
-fn input_osc_133_exit_status(s: &[u8]) -> i32 {
+fn input_osc_133_exit_status(s: &[u8]) -> Option<u8> {
     if s.get(1) != Some(&b';') || s.len() < 3 {
-        return 0;
+        return None;
     }
     let arg = &s[2..];
     let arg = &arg[..arg.iter().position(|&b| b == b';').unwrap_or(arg.len())];
     if arg.is_empty() || arg.contains(&b'=') {
-        return 0;
+        return None;
     }
     match std::str::from_utf8(arg).map(|arg| crate::compat::strtonum_(arg, 0, 255)) {
-        Ok(Ok(status)) => status,
-        _ => 255,
+        Ok(Ok(status)) => Some(status),
+        _ => Some(255),
     }
 }
 
@@ -3612,15 +3612,17 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
                     st.panes.with_mut_any(pane, |wp| {
                         wp.cmd_end_time = now;
                         wp.flags &= !window_pane_flags::PANE_CMDRUNNING;
-                        wp.cmd_status = status;
+                        wp.cmd_status = status.map_or(0, i32::from);
                     })
                 });
                 input_fire_command_event(pane, "pane-command-finished");
             }
             on_line(sctx, &mut |gl, cx| {
                 gl.flags |= grid_line_flag::END_OUTPUT;
+                gl.flags
+                    .set(grid_line_flag::END_OUTPUT_STATUS, status.is_some());
                 gl.osc133_data.out_end_col = cx;
-                gl.osc133_data.exit_status = status as u8;
+                gl.osc133_data.exit_status = status.unwrap_or(0);
             });
         }
         _ => (),
@@ -4207,21 +4209,21 @@ mod tests {
     #[test]
     fn osc_133_exit_status() {
         for (seq, want) in [
-            (&b"D"[..], 0),
-            (b"D;", 0),
-            (b"D;0", 0),
-            (b"D;7", 7),
-            (b"D;255", 255),
-            (b"D;7;aid=1", 7),
-            (b"D;;x", 0),
-            (b"D;=1", 0),
-            (b"D;7=1", 0),
-            (b"D;aid=1", 0),
-            (b"D;256", 255),
-            (b"D;-1", 255),
-            (b"D;x", 255),
-            (b"D;\xff", 255),
-            (b"Dx7", 0),
+            (&b"D"[..], None),
+            (b"D;", None),
+            (b"D;0", Some(0)),
+            (b"D;7", Some(7)),
+            (b"D;255", Some(255)),
+            (b"D;7;aid=1", Some(7)),
+            (b"D;;x", None),
+            (b"D;=1", None),
+            (b"D;7=1", None),
+            (b"D;aid=1", None),
+            (b"D;256", Some(255)),
+            (b"D;-1", Some(255)),
+            (b"D;x", Some(255)),
+            (b"D;\xff", Some(255)),
+            (b"Dx7", None),
         ] {
             assert_eq!(input_osc_133_exit_status(seq), want, "{seq:?}");
         }

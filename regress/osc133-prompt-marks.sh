@@ -16,5 +16,10 @@ start_pane_history first 40 5 'ab\033]133;A\007cd\033]133;P;k=s\007\033]133;B\00
 check_raw_matches first \
     'L 0 .*flags=START_PROMPT,START_COMMAND,START_OUTPUT.*osc133=2,4,6,0,0'
 
+# A command that ends without a status has no status mark.
+start_pane_history status 40 5 'a\033]133;D\007\r\nb\033]133;D;0\007'
+check_raw_matches status 'L 0 .*flags=END_OUTPUT\[.*osc133=0,0,0,1,0'
+check_raw_matches status 'L 1 .*flags=END_OUTPUT,END_OUTPUT_STATUS\[.*osc133=0,0,0,1,0'
+
 $TMUX kill-server 2>/dev/null
 exit $exit_status

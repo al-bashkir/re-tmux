@@ -1650,6 +1650,9 @@ fn grid_reflow_move_osc133(
         from.flags &= !flag;
         *src_col = 0;
         if flag == grid_line_flag::END_OUTPUT {
+            to.flags.remove(grid_line_flag::END_OUTPUT_STATUS);
+            to.flags |= from.flags & grid_line_flag::END_OUTPUT_STATUS;
+            from.flags.remove(grid_line_flag::END_OUTPUT_STATUS);
             dst.exit_status = src.exit_status;
             src.exit_status = 0;
         }
@@ -2103,6 +2106,10 @@ pub fn grid_line_flags_string(flags: grid_line_flag) -> String {
             "START_OUTPUT",
         ),
         (flags.intersects(grid_line_flag::END_OUTPUT), "END_OUTPUT"),
+        (
+            flags.intersects(grid_line_flag::END_OUTPUT_STATUS),
+            "END_OUTPUT_STATUS",
+        ),
         (flags.intersects(grid_line_flag::HYPERLINK), "HYPERLINK"),
     ])
 }
@@ -2172,7 +2179,7 @@ mod tests {
         );
         assert_eq!(
             grid_line_flags_string(grid_line_flag::OSC133_FLAGS),
-            "START_PROMPT,SECOND_PROMPT,START_COMMAND,START_OUTPUT,END_OUTPUT"
+            "START_PROMPT,SECOND_PROMPT,START_COMMAND,START_OUTPUT,END_OUTPUT,END_OUTPUT_STATUS"
         );
         assert_eq!(grid_cell_flags_string(grid_flag::empty()), "NONE");
         assert_eq!(

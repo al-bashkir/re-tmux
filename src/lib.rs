@@ -788,13 +788,16 @@ bitflags::bitflags! {
         const START_OUTPUT  = 1 << 6; // 0x40
         const END_OUTPUT    = 1 << 7; // 0x80
         const HYPERLINK     = 1 << 8; // 0x100
+        /// The OSC 133 D of the line gave an exit status.
+        const END_OUTPUT_STATUS = 1 << 9; // 0x200
 
         /// All OSC 133 flags.
         const OSC133_FLAGS = Self::START_PROMPT.bits()
             | Self::SECOND_PROMPT.bits()
             | Self::START_COMMAND.bits()
             | Self::START_OUTPUT.bits()
-            | Self::END_OUTPUT.bits();
+            | Self::END_OUTPUT.bits()
+            | Self::END_OUTPUT_STATUS.bits();
     }
 }
 
