@@ -95,8 +95,8 @@ pub static CMD_DISPLAY_PANES_ENTRY: cmd_entry = cmd_entry {
     name: "display-panes",
     alias: Some("displayp"),
 
-    args: args_parse::new("d:kNs:t:Z", 0, 1, Some(cmd_choose_tree_args_parse)),
-    usage: "[-kNZ] [-d duration] [-s source-window] [-t target-pane] [template]",
+    args: args_parse::new("d:kNPs:t:Z", 0, 1, Some(cmd_choose_tree_args_parse)),
+    usage: "[-kNPZ] [-d duration] [-s source-window] [-t target-pane] [template]",
 
     source: cmd_entry_flag::new(
         b's',
@@ -159,7 +159,15 @@ fn cmd_choose_tree_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     // The mode copies the state and reads the arguments in its `init` (it keeps neither).
-    window_pane_set_mode_id(wp, None, mode, Some(item), Some(&target), Some(args));
+    let set = window_pane_set_mode_id(wp, None, mode, Some(item), Some(&target), Some(args));
+    // display-panes -P for a client that shows no window waits: the pane goes to its output.
+    if set == 0
+        && std::ptr::eq(mode, &raw const WINDOW_PANES_MODE)
+        && args.has(b'P')
+        && window_panes_print_waits(cmdq_get_client_id(item))
+    {
+        return cmd_retval::CMD_RETURN_WAIT;
+    }
     cmd_retval::CMD_RETURN_NORMAL
 }
 

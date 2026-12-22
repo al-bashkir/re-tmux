@@ -74,6 +74,10 @@ pub struct PanesMode {
 
     /// The state to make the command for the chosen pane. It leaves the data while it makes one.
     state: Option<args_command_state<'static>>,
+    /// With -P: the client that started the mode, which gets the chosen pane. Holds a reference.
+    client: Option<ClientId>,
+    /// With -P: the item that waits for the mode to end.
+    item: Option<CmdqItemId>,
     ignore_keys: bool,
     /// None with -Z (the window is left as it is); else if the window was zoomed before.
     zoomed: Option<bool>,
@@ -1222,15 +1226,16 @@ fn window_panes_start(mode: ModeId, item: Option<CmdqItemId>, args: Option<&args
     } else {
         (session, target.w?)
     };
+    let client = cmdq_get_client_id(item).filter(|_| args.has(b'P'));
+    let waits = args.has(b'P') && window_panes_print_waits(cmdq_get_client_id(item));
+    // With -P the pane is printed: there is no default command.
+    let template: &[u8] = if args.has(b'P') {
+        b""
+    } else {
+        b"select-pane -t \"%%%\""
+    };
     let state = cmdq_with_cmd(item, |self_| {
-        args_command_state::new(
-            self_,
-            item,
-            0,
-            Some(b"select-pane -t \"%%%\""),
-            false,
-            false,
-        )
+        args_command_state::new(self_, item, 0, Some(template), waits, false)
     })?;
 
     // The screen is needed before the zoom, which resizes the pane and so the mode.
@@ -1249,6 +1254,8 @@ fn window_panes_start(mode: ModeId, item: Option<CmdqItemId>, args: Option<&args
         preview: None,
         timer,
         state: Some(state),
+        client,
+        item: waits.then_some(item),
         ignore_keys: args.has(b'N'),
         zoomed: None,
         areas: Vec::new(),
@@ -1265,6 +1272,10 @@ fn window_panes_start(mode: ModeId, item: Option<CmdqItemId>, args: Option<&args
     .flatten();
     drop(slot);
     kept?;
+    // The free of the mode gives the reference back.
+    if let Some(client) = client {
+        with_state(|st| st.clients.with_mut_any(client, |c| c.references += 1));
+    }
 
     if !args.has(b'Z') {
         let zoomed = with_state(|st| {
@@ -1311,6 +1322,12 @@ fn window_panes_free(mode: ModeId) {
     }
 
     drop(data.state.take());
+    if let Some(item) = data.item {
+        cmdq_continue_id(item);
+    }
+    if let Some(client) = data.client {
+        server_client_unref(client);
+    }
     if let Some(mut preview) = data.preview.take() {
         screen_free(&mut preview);
     }
@@ -1329,28 +1346,69 @@ fn window_panes_resize(mode: ModeId, sx: u32, sy: u32) {
     window_panes_draw_screen(mode);
 }
 
-/// Run the template for the pane, for the client that pressed the key.
+/// Does `display-panes -P` from this client wait until the mode ends? A client that shows no
+/// window gets the pane on its standard output.
+pub fn window_panes_print_waits(c: Option<ClientId>) -> bool {
+    c.is_none_or(|c| {
+        with_state(|st| {
+            st.clients.with_any(c, |cl| {
+                client_session_id(cl).is_none() || cl.flags.intersects(client_flag::CONTROL)
+            })
+        })
+        .unwrap_or(true)
+    })
+}
+
+/// Run the template for the pane, for the client that pressed the key (with -P, for the client
+/// that started the mode, which also gets the pane).
 fn window_panes_run_command(mode: ModeId, c: Option<ClientId>, wp: PaneId) {
+    let Some((client, mut waiting)) = with_data(mode, |data| (data.client, data.item)) else {
+        return;
+    };
+    let c = client.or(c);
     // The state leaves the data while it makes the commands (it parses them).
     let Some(mut state) = with_data(mode, |data| data.state.take()).flatten() else {
         return;
     };
     let expanded = format!("%{}", wp.0).into_bytes();
+
+    // The commands run after the print, before what follows display-panes if it waits.
+    let mut shared = None;
+    if waiting.is_some() || client.is_some() {
+        let pane = expanded.clone();
+        let print = cmdq_new_callback("window_panes_print", move |item| {
+            cmdq_print_bytes_id(item, &pane);
+            cmd_retval::CMD_RETURN_NORMAL
+        });
+        match waiting {
+            Some(item) => {
+                shared = cmdq_get_state_id(item);
+                waiting = cmdq_insert_after_id(item, print);
+            }
+            None => {
+                cmdq_append_id(c, print);
+            }
+        }
+    }
+
     let made = state.make_commands(&[&expanded]);
     let mut back = Some(state);
     with_data(mode, |data| data.state = back.take());
     drop(back);
 
-    match made {
-        Err(error) => {
-            let item = cmdq_new_callback("cmdq_error_callback", move |item| {
-                cmdq_error_bytes_id(item, &error);
-                cmd_retval::CMD_RETURN_NORMAL
-            });
-            cmdq_append_id(c, item);
+    let new = match made {
+        Err(error) => cmdq_new_callback("cmdq_error_callback", move |item| {
+            cmdq_error_bytes_id(item, &error);
+            cmd_retval::CMD_RETURN_NORMAL
+        }),
+        Ok(cmdlist) => cmdq_new_commands(&cmdlist, shared.as_ref()),
+    };
+    match waiting {
+        Some(item) => {
+            cmdq_insert_after_id(item, new);
         }
-        Ok(cmdlist) => {
-            cmdq_append_id(c, cmdq_new_commands(&cmdlist, None));
+        None => {
+            cmdq_append_id(c, new);
         }
     }
 }

@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: display-panes takes -P
 # display-panes as panes-mode: the flags that go (-b) and are checked, the keys
 # (letters for pane 10 and up, any other key closes, -N ignores keys, q always
 # closes), the time option, a click on a pane, the hooks, and the drawing of
@@ -91,7 +92,7 @@ case "$out" in
 *) fail "display-panes -d abc said '$out'" ;;
 esac
 $TMUX list-commands display-panes | grep -F -q \
-    '[-kNZ] [-d duration] [-s source-window] [-t target-pane] [template]' ||
+    '[-kNPZ] [-d duration] [-s source-window] [-t target-pane] [template]' ||
 	fail "display-panes usage is wrong"
 wait_format m:0.0 '#{pane_in_mode}' 0
 

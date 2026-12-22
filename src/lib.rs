@@ -272,7 +272,7 @@ use crate::{
     window_clock::{ClockMode, WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
     window_copy::*,
     window_customize::{CustomizeMode, WINDOW_CUSTOMIZE_MODE},
-    window_panes_::{PanesMode, WINDOW_PANES_MODE},
+    window_panes_::{PanesMode, WINDOW_PANES_MODE, window_panes_print_waits},
     window_switch::{SwitchMode, WINDOW_SWITCH_MODE, window_switch_set_input, window_switch_zoom},
     window_tree::{TreeMode, WINDOW_TREE_MODE},
     window_visible::*,
