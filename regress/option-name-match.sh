@@ -50,7 +50,7 @@ out 5 show -gv history-limit
 # An exact name wins over the start of another name.
 out on show -gv status
 out 'invalid option: invalidopt' set -g invalidopt 1
-out 'invalid option: ambiguous' set -g ambiguous 1
+out 'invalid option: histories' set -g histories 1
 out '' set -gq invalidopt 1
 out 'invalid option: @nosuch' show -gv @nosuch
 out '' show -gqv @nosuch
