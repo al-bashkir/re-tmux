@@ -3867,10 +3867,6 @@ impl screen_write_ctx<'_> {
             grid_view_insert_cells(gd, px, cy, ins_width, 8);
             skip = false;
         }
-        self.initctx(&mut ttyctx, 0, 0);
-        if old_width != 0 {
-            ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_INVALIDATE;
-        }
 
         // Clear tabs and wide characters cut by either end of the write. The line is read once:
         // if nothing changes it below (skip stays true), these are still what the line holds at
@@ -3941,9 +3937,6 @@ impl screen_write_ctx<'_> {
             skip = false;
         }
 
-        // Get visible ranges for the character before moving the cursor.
-        let ranges = self.visible_ranges(cx, cy, width);
-
         // Move the cursor. If not wrapping, stick at the last character and
         // replace it.
         let not_wrap = !(mode.intersects(mode_flag::MODE_WRAP)) as i32;
@@ -3955,34 +3948,40 @@ impl screen_write_ctx<'_> {
             self.set_cursor(sx as i32 - not_wrap, -1);
         }
 
-        // Create space for character in insert mode.
-        if mode.intersects(mode_flag::MODE_INSERT) && ins_width != 0 {
-            self.collect_flush(0, "screen_write_cell");
-            if self.pane_is_obscured() {
-                if self.should_draw_line(cy) {
-                    self.redraw_line(&mut ttyctx, cy);
-                }
-                return;
-            }
-            ttyctx.ocx += width - ins_width;
-            ttyctx.data = tty_ctx_data::N(ins_width);
-            if self.should_draw_line(cy) {
-                self.tty_send(tty_cmd_insertcharacter, &mut ttyctx);
-            }
-            ttyctx.ocx -= width - ins_width;
-        }
-
         // If not writing, done now.
         if skip {
             return;
         }
-        let draw = if redraw {
+        let insert = mode.intersects(mode_flag::MODE_INSERT) && ins_width != 0;
+        let draw = if insert {
+            self.collect_flush(0, "screen_write_cell");
+            self.should_draw_line(cy)
+        } else if redraw {
             self.should_draw_line(cy)
         } else {
-            self.should_draw_cells(ttyctx.ocx, cy, width, 1)
+            self.should_draw_cells(cx, cy, width, 1)
         };
         if !draw {
             return;
+        }
+
+        // The command is for the column that was written, not for the cursor.
+        self.initctx(&mut ttyctx, 0, 0);
+        ttyctx.ocx = cx;
+        if old_width != 0 {
+            ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_INVALIDATE;
+        }
+
+        // Create space for character in insert mode.
+        if insert {
+            if self.pane_is_obscured() {
+                self.redraw_line(&mut ttyctx, cy);
+                return;
+            }
+            ttyctx.ocx += width - ins_width;
+            ttyctx.data = tty_ctx_data::N(ins_width);
+            self.tty_send(tty_cmd_insertcharacter, &mut ttyctx);
+            ttyctx.ocx -= width - ins_width;
         }
 
         // Do a full line redraw if needed.
@@ -3999,6 +3998,7 @@ impl screen_write_ctx<'_> {
         }
 
         // If the cell is fully visible, it can be written entirely.
+        let ranges = self.visible_ranges(cx, cy, width);
         let vis: u32 = ranges.iter().map(|&(_, n)| n).sum();
         if vis >= width {
             self.tty_send_cell(tty_cmd_cell, &mut ttyctx, &tmp_gc);
