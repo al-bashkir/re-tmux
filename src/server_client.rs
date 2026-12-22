@@ -2058,18 +2058,17 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                             break 'out;
                         }
 
-                        // No match, try the ANY key.
-                        if key0 != keyc::KEYC_ANY as u64 {
-                            key0 = keyc::KEYC_ANY as u64;
-                            continue 'try_again;
-                        }
-
-                        // Binding movement keys is useless since we only turn them on when the
-                        // application requests, so don't let them exit the prefix table.
+                        // No match, try the ANY key, unless this is a mouse move. A move is
+                        // only reported when an application asks for it, so it does not exit
+                        // the prefix table.
                         if key & KEYC_MASK_TYPE
                             == KEYC_SHIFT_TYPE(key_code_type::KEYC_TYPE_MOUSEMOVE)
                         {
                             break 'forward_key;
+                        }
+                        if key0 != keyc::KEYC_ANY as u64 {
+                            key0 = keyc::KEYC_ANY as u64;
+                            continue 'try_again;
                         }
 
                         // No match in this table. If not in the root table or if repeating
