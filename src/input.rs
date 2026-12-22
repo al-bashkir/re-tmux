@@ -1314,8 +1314,9 @@ fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]
         // an optimization to avoid checking if the attributes have
         // changed for every character. It will stop unnecessarily for
         // sequences that don't make a terminal change, but they should
-        // be the minority.
-        if !itr.handler_is_input_print {
+        // be the minority. A collection starts only in the ground state, so it
+        // is stopped where the parser leaves it.
+        if !itr.handler_is_input_print && std::ptr::eq(current, &raw const INPUT_STATE_GROUND) {
             sctx.collect_end();
         }
 
