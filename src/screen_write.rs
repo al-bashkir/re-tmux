@@ -104,6 +104,16 @@ impl screen_write_cline {
         }
     }
 
+    /// `put` for a run of bytes.
+    fn put_run(&mut self, sx: u32, at: usize, run: &[u8]) {
+        if self.data.is_empty() {
+            self.make_data(sx);
+        }
+        if let Some(slot) = self.data.get_mut(at..at + run.len()) {
+            slot.copy_from_slice(run);
+        }
+    }
+
     /// Make the data of the line: `sx` bytes of zero (once per line, so it stays out of `put`).
     #[cold]
     #[inline(never)]
@@ -3513,6 +3523,47 @@ impl screen_write_ctx<'_> {
             grid_view_set_cells(gd, cx, cy, &ci.gc, bytes);
         }
         self.set_cursor(end as i32, -1);
+    }
+
+    /// Collect the printable ASCII at the start of `data` that fits before the next wrap or a
+    /// cell that `collect_add` has to handle. Returns the number of bytes taken.
+    pub fn collect_multiple(&mut self, gc: &grid_cell, data: &[u8]) -> usize {
+        let (sx, _) = self.size();
+        let s = self.screen();
+        let (cx, cy, mode) = (s.cx, s.cy, s.mode);
+        if gc.flags.intersects(grid_flag::TAB)
+            || gc.attr.intersects(grid_attr::GRID_ATTR_CHARSET)
+            || mode.intersects(mode_flag::MODE_INSERT)
+            || s.sel.is_some()
+            || cx >= sx
+            || self.item.used >= sx - cx
+        {
+            return 0;
+        }
+        let mut available = sx - cx - self.item.used;
+        if !mode.intersects(mode_flag::MODE_WRAP) {
+            // The last column goes through `cell`.
+            available -= 1;
+        }
+        let data = &data[..data.len().min(available as usize)];
+        let n = data
+            .iter()
+            .position(|c| !(0x20..=0x7e).contains(c))
+            .unwrap_or(data.len());
+        let Some(run) = data.get(..n).filter(|run| !run.is_empty()) else {
+            return 0;
+        };
+
+        if self.item.used == 0 {
+            self.item.gc = *gc;
+            utf8_set(&mut self.item.gc.data, run[0]);
+        }
+        let at = (cx + self.item.used) as usize;
+        if let Some(cl) = self.lines_mut().get_mut(cy as usize) {
+            cl.put_run(sx, at, run);
+        }
+        self.item.used += n as u32;
+        n
     }
 
     /// Write cell data, collecting if necessary.

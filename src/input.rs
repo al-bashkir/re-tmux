@@ -1246,6 +1246,29 @@ fn input_put(owner: InputOwner, ictx: Box<input_ctx>) {
     }
 }
 
+/// Collect a run of printable ASCII characters at the start of `buf` in one step. Returns the
+/// number of bytes taken: 0 if the first byte must go the normal way.
+fn input_try_multiple(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]) -> usize {
+    let set = if ictx.cell.set == 0 {
+        ictx.cell.g0set
+    } else {
+        ictx.cell.g1set
+    };
+    if ictx.utf8started != 0 || set == 1 {
+        return 0;
+    }
+
+    let n = sctx.collect_multiple(&ictx.cell.cell, buf);
+    let Some(&last) = n.checked_sub(1).and_then(|i| buf.get(i)) else {
+        return 0;
+    };
+    ictx.ch = i32::from(last);
+    utf8_set(&mut ictx.cell.cell.data, last);
+    utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
+    ictx.flags |= input_flags::INPUT_LAST;
+    n
+}
+
 /// Parse data. The writer of the parse is made for the buffer by the caller, and the caller stops it
 /// after the parse.
 fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]) {
@@ -1254,7 +1277,9 @@ fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]
     let mut found: Option<&'static input_transition> = None;
 
     // Parse the input.
-    for &byte in buf {
+    let mut off = 0;
+    while let Some(&byte) = buf.get(off) {
+        off += 1;
         let ch = byte as i32;
         ictx.ch = ch;
 
@@ -1276,6 +1301,14 @@ fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]
         };
         found = Some(itr);
         state = Some(current);
+
+        if itr.handler_is_input_print {
+            let n = input_try_multiple(ictx, sctx, &buf[off - 1..]);
+            if n != 0 {
+                off += n - 1;
+                continue;
+            }
+        }
 
         // Any state except print stops the current collection. This is
         // an optimization to avoid checking if the attributes have
