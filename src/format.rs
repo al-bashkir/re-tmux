@@ -2176,6 +2176,16 @@ pub fn format_cb_pane_command_end_time(ft: &format_tree) -> format_table_type {
         .unwrap_or_default()
 }
 
+/// Callback for `pane_command_line`.
+pub fn format_cb_pane_command_line(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        wp.cmd_line.clone().map_or(format_table_type::None, |line| {
+            format_table_type::String(line.into())
+        })
+    })
+    .unwrap_or_default()
+}
+
 /// Callback for `pane_command_running`.
 pub fn format_cb_pane_command_running(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
@@ -3166,6 +3176,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_bottom", format_cb_pane_bottom),
     format_table_entry::safe("pane_command_duration", format_cb_pane_command_duration),
     format_table_entry::safe("pane_command_end_time", format_cb_pane_command_end_time),
+    format_table_entry::safe("pane_command_line", format_cb_pane_command_line),
     format_table_entry::safe("pane_command_running", format_cb_pane_command_running),
     format_table_entry::safe("pane_command_start_time", format_cb_pane_command_start_time),
     format_table_entry::safe("pane_command_status", format_cb_pane_command_status),

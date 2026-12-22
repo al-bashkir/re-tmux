@@ -2156,6 +2156,7 @@ impl window_pane {
             cmd_start_time: 0,
             cmd_end_time: 0,
             cmd_status: -1,
+            cmd_line: None,
             event: None,
             fd: None,
             offset: window_pane_offset { used: 0 },

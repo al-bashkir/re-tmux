@@ -669,7 +669,7 @@ pub fn utf8_isvalid(mut s: &[u8]) -> bool {
     let mut ud = utf8_data::default();
     while let Some(&first) = s.first() {
         let (next, used) = utf8_decode(s, &mut ud);
-        if next == Utf8Next::Byte && !(0x20..=0x7e).contains(&first) {
+        if next == Utf8Next::Byte && !matches!(first, b'\t' | b'\n' | 0x20..=0x7e) {
             return false;
         }
         s = &s[used..];
@@ -1097,13 +1097,13 @@ mod tests {
     #[test]
     fn isvalid_takes_utf8_and_printable_ascii() {
         utf8_locale();
-        for ok in ["", "abc", "a b~", "\u{e9}", "\u{4e2d}x", "\u{1f600}"] {
+        for ok in ["", "abc", "a b~", "\t\n","\u{e9}", "\u{4e2d}x", "\u{1f600}"] {
             assert!(utf8_isvalid(ok.as_bytes()), "{ok:?}");
         }
         for bad in [
             &b"a\x01"[..],
             b"a\x7f",
-            b"\t",
+            b"\r",
             b"\xff",
             b"\x80",
             b"\xc3",

@@ -51,13 +51,13 @@ while [ $i -lt 50 ]; do
 done
 check "$got" 't:i.t|k:k.f' "title and window name from a program"
 
-# A name with a control character is refused; nothing is changed.
-# The client prints the tab as _ unless the locale is UTF-8.
-tab=$(printf '\t')
-out=$($TMUX rename-window -t "$SID" "a${tab}b" 2>&1) && fail "rename-window with a tab: not refused"
-case "$out" in "invalid window name: a_b"|"invalid window name: a${tab}b") ;; *) fail "rename-window with a tab: '$out'";; esac
-out=$($TMUX rename-session -t "$SID" "a${tab}b" 2>&1) && fail "rename-session with a tab: not refused"
-case "$out" in "invalid session name: a_b"|"invalid session name: a${tab}b") ;; *) fail "rename-session with a tab: '$out'";; esac
+# A name with a control character other than a tab or a newline is refused;
+# nothing is changed. The client prints it as _ unless the locale is UTF-8.
+cr=$(printf '\r')
+out=$($TMUX rename-window -t "$SID" "a${cr}b" 2>&1) && fail "rename-window with a CR: not refused"
+case "$out" in "invalid window name: a_b"|"invalid window name: a${cr}b") ;; *) fail "rename-window with a CR: '$out'";; esac
+out=$($TMUX rename-session -t "$SID" "a${cr}b" 2>&1) && fail "rename-session with a CR: not refused"
+case "$out" in "invalid session name: a_b"|"invalid session name: a${cr}b") ;; *) fail "rename-session with a CR: '$out'";; esac
 check "$($TMUX list-sessions -F '#S' | sort | paste -sd,)" 'n1,p.q,x:y' "sessions after the refusals"
 
 $TMUX kill-server 2>/dev/null

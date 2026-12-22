@@ -1628,6 +1628,8 @@ struct window_pane {
     cmd_start_time: time_t,
     cmd_end_time: time_t,
     cmd_status: i32,
+    /// The command line that OSC 133 C reported, escaped as a name.
+    cmd_line: Option<String>,
 
     /// The event of the pty, set with `fd` and cleared with it: none if the pty is closed. It is
     /// before `fd`, so that a drop of the pane frees the event before the descriptor closes.

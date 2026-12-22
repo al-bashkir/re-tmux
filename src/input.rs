@@ -3308,9 +3308,10 @@ fn input_osc_112(sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
 
 /// Fire an OSC 133 command event, with the status, the times and the duration of the command.
 fn input_fire_command_event(pane: PaneId, name: &str) {
-    let Some((tstart, tend, status, running)) = with_state(|st| {
+    let Some((line, tstart, tend, status, running)) = with_state(|st| {
         st.panes.with_any(pane, |wp| {
             (
+                wp.cmd_line.clone(),
                 wp.cmd_start_time,
                 wp.cmd_end_time,
                 wp.cmd_status,
@@ -3342,6 +3343,9 @@ fn input_fire_command_event(pane: PaneId, name: &str) {
     events_set_window_of_pane(&mut ep, "window", pane);
     event_payload_set_pane_id(&mut ep, "pane", pane);
 
+    if let Some(line) = line {
+        event_payload_set_string(&mut ep, "command_line", line.as_bytes());
+    }
     if status != -1 {
         event_payload_set_int(&mut ep, "command_status", status);
     }
@@ -3385,6 +3389,39 @@ fn input_osc_133_exit_status(s: &[u8]) -> i32 {
         Ok(Ok(status)) => status,
         _ => 255,
     }
+}
+
+/// The most bytes of a decoded OSC 133 command line.
+const INPUT_COMMAND_LINE_MAX: usize = 16384;
+
+/// The command line of OSC 133 C (`C;...;cmdline_url=...`), URL decoded and escaped as a name:
+/// none if there is none, or if it is too long, has a bad escape, a NUL or bytes that a name
+/// cannot have.
+fn input_osc_133_command_line(p: &[u8]) -> Option<String> {
+    let args = p.get(1..)?.strip_prefix(b";")?;
+    let mut url = args
+        .split(|&b| b == b';')
+        .find_map(|arg| arg.strip_prefix(b"cmdline_url="))?;
+    let mut line = Vec::new();
+    while let Some((&ch, rest)) = url.split_first() {
+        if line.len() == INPUT_COMMAND_LINE_MAX {
+            return None;
+        }
+        url = rest;
+        if ch != b'%' {
+            line.push(ch);
+            continue;
+        }
+        let (hex, rest) = url.split_first_chunk::<2>()?;
+        let digit = |b: u8| char::from(b).to_digit(16);
+        let ch = (digit(hex[0])? * 16 + digit(hex[1])?) as u8;
+        if ch == 0 {
+            return None;
+        }
+        line.push(ch);
+        url = rest;
+    }
+    crate::tmux::clean_name_bytes(&line, true)
 }
 
 /// Handle the OSC 133 sequence.
@@ -3436,8 +3473,10 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
             });
             if let Some(pane) = pane {
                 let now = input_time();
+                let line = input_osc_133_command_line(p);
                 with_state(|st| {
                     st.panes.with_mut_any(pane, |wp| {
+                        wp.cmd_line = line;
                         wp.cmd_start_time = now;
                         wp.cmd_end_time = 0;
                         wp.flags |= window_pane_flags::PANE_CMDRUNNING;
@@ -3972,6 +4011,14 @@ mod tests {
     use progress_bar_state::*;
 
     use super::*;
+
+    #[test]
+    fn osc_133_command_line_has_a_length_limit() {
+        let seq = |n| [b"C;cmdline_url=".to_vec(), vec![b'a'; n]].concat();
+        let line = |n| input_osc_133_command_line(&seq(n)).map(|line| line.len());
+        assert_eq!(line(INPUT_COMMAND_LINE_MAX), Some(INPUT_COMMAND_LINE_MAX));
+        assert_eq!(line(INPUT_COMMAND_LINE_MAX + 1), None);
+    }
 
     #[test]
     fn osc_133_exit_status() {

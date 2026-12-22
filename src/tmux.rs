@@ -701,9 +701,11 @@ mod tests {
     // utf8_isvalid does not take C0 characters or DEL (no escape sequences in a name).
     #[test]
     fn clean_name_refuses_control_characters() {
-        for bad in [&b"a\x01b"[..], b"a\tb", b"a\nb", b"a\x1b[31mb", b"a\x7fb"] {
+        for bad in [&b"a\x01b"[..], b"a\rb", b"a\x1b[31mb", b"a\x7fb"] {
             assert_eq!(clean(bad, false), None, "{bad:?}");
         }
+        // A tab and a newline are taken and escaped.
+        assert_eq!(clean(b"a\tb\nc", false), Some("a\\tb\\nc".into()));
     }
 
     #[test]
@@ -724,7 +726,8 @@ mod tests {
         assert!(check(b"a:b.c"));
         assert!(check(b""));
         assert!(!check(b"a\xffb"));
-        assert!(!check(b"a\tb"));
+        assert!(!check(b"a\rb"));
+        assert!(check(b"a\tb\n"));
     }
 
     #[test]
