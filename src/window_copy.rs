@@ -575,7 +575,10 @@ impl window_copy_mode_data {
             } else {
                 format_add!(ft, "selection_active", "0");
             }
-            if self.endselx != self.selx || self.endsely != self.sely {
+            if self.modekeys == modekey::MODEKEY_VI
+                || self.endselx != self.selx
+                || self.endsely != self.sely
+            {
                 format_add!(ft, "selection_present", "1");
             } else {
                 format_add!(ft, "selection_present", "0");
@@ -1046,7 +1049,7 @@ impl window_copy_mode_data {
         };
 
         // Trim ex to end of line.
-        let ey_last = grid_line_length(gd, ey);
+        let (ey_last, wrapped) = window_copy_copy_line_length(gd, ey);
         if ex > ey_last {
             ex = ey_last;
         }
@@ -1110,8 +1113,6 @@ impl window_copy_mode_data {
             return None;
         }
         // Remove final \n (unless at end in vi mode).
-        let wrapped =
-            grid_peek_line(gd, ey).is_some_and(|gl| gl.flags.intersects(grid_line_flag::WRAPPED));
         if (emacs || lastex <= ey_last) && (!wrapped || lastex != ey_last) {
             buf.pop();
         }
@@ -3920,9 +3921,16 @@ struct window_copy_cmd_table_entry {
 
 /// The commands a read-only client may not use (C 3.8 has a flag for the others in its table):
 /// copying, pipes, selections, jumps, searches and the scroll exit switches.
-const WINDOW_COPY_CMD_NOT_READONLY: [&str; 46] = [
+const WINDOW_COPY_CMD_NOT_READONLY: [&str; 53] = [
     "append-selection",
     "append-selection-and-cancel",
+    "copy-output",
+    "copy-pipe-output",
+    "open-output",
+    "open-selection",
+    "pipe-output",
+    "pipe-selection",
+    "select-output",
     "begin-selection",
     "clear-selection",
     "copy-end-of-line",
@@ -3969,7 +3977,7 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 46] = [
     "stop-selection",
 ];
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 99] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 106] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -4077,6 +4085,18 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 99] = [
         args: args_parse::new("CP", 0, 2, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_pipe_and_cancel,
+    },
+    window_copy_cmd_table_entry {
+        command: "copy-pipe-output",
+        args: args_parse::new("aCP", 0, 2, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_copy_pipe_output,
+    },
+    window_copy_cmd_table_entry {
+        command: "copy-output",
+        args: args_parse::new("aCP", 0, 1, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_copy_output,
     },
     window_copy_cmd_table_entry {
         command: "copy-selection-no-clear",
@@ -4301,6 +4321,18 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 99] = [
         f: window_copy_cmd_other_end,
     },
     window_copy_cmd_table_entry {
+        command: "open-output",
+        args: args_parse::new("a", 0, 1, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_open_output,
+    },
+    window_copy_cmd_table_entry {
+        command: "open-selection",
+        args: args_parse::new("", 0, 1, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_open_selection,
+    },
+    window_copy_cmd_table_entry {
         command: "page-down",
         args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
@@ -4335,6 +4367,18 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 99] = [
         args: args_parse::new("", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_pipe_and_cancel,
+    },
+    window_copy_cmd_table_entry {
+        command: "pipe-output",
+        args: args_parse::new("a", 0, 1, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_pipe_output,
+    },
+    window_copy_cmd_table_entry {
+        command: "pipe-selection",
+        args: args_parse::new("", 0, 1, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_pipe,
     },
     window_copy_cmd_table_entry {
         command: "previous-matching-bracket",
@@ -4515,6 +4559,12 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 99] = [
         args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_reverse,
+    },
+    window_copy_cmd_table_entry {
+        command: "select-output",
+        args: args_parse::new("a", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_select_output,
     },
     window_copy_cmd_table_entry {
         command: "select-line",
@@ -6848,6 +6898,15 @@ pub fn window_copy_pipe_run(
     cmd: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     let buf = window_copy_get_selection(id);
+    if let Some(buf) = &buf {
+        window_copy_pipe_buffer(s, cmd, buf);
+    }
+    buf
+}
+
+/// Write `buf` to the input of a command (the option copy-command if there is no command, or it is
+/// empty).
+fn window_copy_pipe_buffer(s: Option<SessionId>, cmd: Option<&[u8]>, buf: &[u8]) {
     let global = options_global_string("copy-command");
     let cmd = cmd
         .filter(|cmd| !cmd.is_empty())
@@ -6865,10 +6924,166 @@ pub fn window_copy_pipe_run(
             sy: -1,
         };
         if let Some(job) = job_start(&spec, Rc::new(CopyPipeJob)) {
-            job_write_id(job, buf.as_deref().unwrap_or_default());
+            job_write_id(job, buf);
         }
     }
-    buf
+}
+
+/// The range of the current command output as (sx, sy, ex, ey), or of the whole grid with `all`.
+fn window_copy_get_output_range(id: ModeId, all: bool) -> Option<(u32, u32, u32, u32)> {
+    window_copy_with(id, |data, gd| {
+        if !all {
+            let cy = data.cursor_line(gd);
+            return grid_reader::new(gd, data.cx, cy).output_range();
+        }
+        let ey = gd.hsize + gd.sy - 1;
+        let ex = grid_peek_line(gd, ey).map_or(0, |gl| u32::from(gl.cellused));
+        Some((0, 0, ex, ey))
+    })
+    .flatten()
+}
+
+/// The text from sx,sy up to ex,ey, or none if there is none.
+fn window_copy_get_grid_range(
+    id: ModeId,
+    (sx, sy, ex, ey): (u32, u32, u32, u32),
+) -> Option<Vec<u8>> {
+    let mut buf = window_copy_with(id, |_, gd| {
+        let mut buf = Vec::new();
+        for i in sy..=ey {
+            let first = if i == sy { sx } else { 0 };
+            let last = if i == ey { ex } else { gd.sx };
+            window_copy_copy_line(gd, &mut buf, i, first, last);
+        }
+        buf
+    })?;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    Some(buf).filter(|buf| !buf.is_empty())
+}
+
+/// The text of the current command output (see `window_copy_get_output_range`).
+fn window_copy_get_output(id: ModeId, all: bool) -> Option<Vec<u8>> {
+    window_copy_get_grid_range(id, window_copy_get_output_range(id, all)?)
+}
+
+fn window_copy_cmd_select_output(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    let id = cs.id;
+    // An empty output selects nothing.
+    let Some(range) = window_copy_get_output_range(id, cs.wargs.has(b'a'))
+        .filter(|&range| window_copy_get_grid_range(id, range).is_some())
+    else {
+        return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+    };
+    let (sx, sy, mut ex, mut ey) = range;
+
+    window_copy_clear_selection(id);
+    window_copy_with(id, |data, _| {
+        data.lineflag = line_sel::LINE_SEL_NONE;
+        data.rectflag = false;
+        data.selflag = selflag::SEL_CHAR;
+    });
+    window_copy_scroll_to(id, sx, sy, true);
+    window_copy_start_selection(id);
+
+    // The end is inclusive in vi mode, so step back onto the last cell.
+    if window_copy_vi(id) {
+        window_copy_with(id, |_, gd| {
+            ex = ex.min(window_copy_copy_line_length(gd, ey).0);
+            if ex == 0 && ey > 0 {
+                ey -= 1;
+                let (length, wrapped) = window_copy_copy_line_length(gd, ey);
+                ex = length - u32::from(wrapped && length > 0);
+            } else {
+                let mut gr = grid_reader::new(gd, ex, ey);
+                gr.cursor_left(1);
+                (ex, ey) = gr.get_cursor();
+            }
+        });
+    }
+    window_copy_scroll_to(id, ex, ey, true);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+}
+
+fn window_copy_cmd_copy_output(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    let set_paste = !cs.wargs.has(b'P');
+    let set_clip = !cs.wargs.has(b'C');
+    let prefix = cs.wargs.string(0).map(|arg| window_copy_expand(cs, arg));
+
+    if cs.s.is_some()
+        && let Some(buf) = window_copy_get_output(cs.id, cs.wargs.has(b'a'))
+    {
+        window_copy_copy_buffer(cs.id, prefix.as_deref(), &buf, set_paste, set_clip);
+    }
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+}
+
+fn window_copy_cmd_copy_pipe_output(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    let set_paste = !cs.wargs.has(b'P');
+    let set_clip = !cs.wargs.has(b'C');
+    let prefix = cs.wargs.string(1).map(|arg| window_copy_expand(cs, arg));
+    let command = cs
+        .wargs
+        .string(0)
+        .filter(|arg| cs.s.is_some() && !arg.is_empty())
+        .map(|arg| window_copy_expand(cs, arg));
+
+    if cs.s.is_some()
+        && let Some(buf) = window_copy_get_output(cs.id, cs.wargs.has(b'a'))
+    {
+        window_copy_pipe_buffer(cs.s, command.as_deref(), &buf);
+        window_copy_copy_buffer(cs.id, prefix.as_deref(), &buf, set_paste, set_clip);
+    }
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+}
+
+fn window_copy_cmd_pipe_output(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    let command = cs
+        .wargs
+        .string(0)
+        .filter(|arg| cs.s.is_some() && !arg.is_empty())
+        .map(|arg| window_copy_expand(cs, arg));
+
+    if cs.s.is_some()
+        && let Some(buf) = window_copy_get_output(cs.id, cs.wargs.has(b'a'))
+    {
+        window_copy_pipe_buffer(cs.s, command.as_deref(), &buf);
+    }
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+}
+
+/// Open the text in an editor: the command of the argument, or the option editor. The new text of
+/// the editor is not used.
+fn window_copy_open_buffer(cs: &window_copy_cmd_state, c: ClientId, buf: &[u8]) {
+    let editor = cs
+        .wargs
+        .string(0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| window_copy_expand(cs, arg));
+    spawn_editor(c, buf, editor.as_deref(), Box::new(|_| {}));
+}
+
+fn window_copy_cmd_open_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    if let Some(c) = cs.c
+        && window_copy_with(cs.id, |data, _| data.selection_active()) == Some(true)
+        && let Some(buf) = window_copy_get_selection(cs.id)
+    {
+        window_copy_open_buffer(cs, c, &buf);
+    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+}
+
+fn window_copy_cmd_open_output(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    if let Some(c) = cs.c
+        && let Some(buf) = window_copy_get_output(cs.id, cs.wargs.has(b'a'))
+    {
+        window_copy_open_buffer(cs, c, &buf);
+    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
 }
 
 /// Write the selection to the input of a command, and copy it as `window_copy_copy_buffer` does.
@@ -6927,25 +7142,26 @@ fn window_copy_acs_text(ch: u8) -> Option<&'static [u8]> {
     (s.len() <= UTF8_SIZE).then_some(s)
 }
 
+/// The length of a line for a copy, and if the line was wrapped at the screen edge and all of it
+/// is on the screen: such a line keeps its spaces (its full length).
+fn window_copy_copy_line_length(gd: &grid, sy: u32) -> (u32, bool) {
+    match grid_peek_line(gd, sy) {
+        Some(gl)
+            if gl.flags.intersects(grid_line_flag::WRAPPED) && u32::from(gl.cellsize) <= gd.sx =>
+        {
+            (u32::from(gl.cellsize), true)
+        }
+        _ => (grid_line_length(gd, sy), false),
+    }
+}
+
 /// Append the text of the cells from `sx` up to `ex` (not included) of a line of the grid to `buf`,
 /// and a new line if the line was not wrapped.
 fn window_copy_copy_line(gd: &grid, buf: &mut Vec<u8>, sy: u32, mut sx: u32, mut ex: u32) {
-    if sx > ex {
+    if sx > ex || grid_peek_line(gd, sy).is_none() {
         return;
     }
-
-    // Work out if the line was wrapped at the screen edge and all of it is on screen.
-    let Some(gl) = grid_peek_line(gd, sy) else {
-        return;
-    };
-    let wrapped = gl.flags.intersects(grid_line_flag::WRAPPED) && gl.cellsize as u32 <= gd.sx;
-
-    // If the line was wrapped, don't strip spaces (use the full length).
-    let xx = if wrapped {
-        gl.cellsize as u32
-    } else {
-        grid_line_length(gd, sy)
-    };
+    let (xx, wrapped) = window_copy_copy_line_length(gd, sy);
 
     if ex > xx {
         ex = xx;

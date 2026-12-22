@@ -1362,6 +1362,61 @@ fn grid_reflow_move(target: &mut grid, from: &mut grid_line) -> c_uint {
     to
 }
 
+/// Move the OSC 133 markers of the first `count` columns of `from` to column `to_col` of `to`
+/// (all of them if `last`). The columns of the markers that stay move back by `count`.
+fn grid_reflow_move_osc133(
+    to: &mut grid_line,
+    from: &mut grid_line,
+    to_col: u32,
+    count: u32,
+    last: bool,
+) {
+    if !from.flags.intersects(grid_line_flag::OSC133_FLAGS) {
+        return;
+    }
+    let src = &mut from.osc133_data;
+    let dst = &mut to.osc133_data;
+    for (mask, src_col, dst_col) in [
+        (
+            grid_line_flag::START_PROMPT | grid_line_flag::SECOND_PROMPT,
+            &mut src.prompt_col,
+            &mut dst.prompt_col,
+        ),
+        (
+            grid_line_flag::START_COMMAND,
+            &mut src.cmd_col,
+            &mut dst.cmd_col,
+        ),
+        (
+            grid_line_flag::START_OUTPUT,
+            &mut src.out_start_col,
+            &mut dst.out_start_col,
+        ),
+        (
+            grid_line_flag::END_OUTPUT,
+            &mut src.out_end_col,
+            &mut dst.out_end_col,
+        ),
+    ] {
+        let flag = from.flags & mask;
+        if flag.is_empty() {
+            continue;
+        }
+        if !last && u32::from(*src_col) >= count {
+            *src_col -= count as u16;
+            continue;
+        }
+        *dst_col = (to_col + u32::from(*src_col)) as u16;
+        to.flags |= flag;
+        from.flags &= !flag;
+        *src_col = 0;
+        if flag == grid_line_flag::END_OUTPUT {
+            dst.exit_status = src.exit_status;
+            src.exit_status = 0;
+        }
+    }
+}
+
 /// Join line below onto this one.
 fn grid_reflow_join(
     target: &mut grid,
@@ -1396,15 +1451,22 @@ fn grid_reflow_join(
         let line = yy + 1 + lines;
         let next = &gd.linedata[line as usize];
 
-        // If next line is empty, skip it
+        // Consume empty lines, including any markers
         if !next.flags.intersects(grid_line_flag::WRAPPED) {
             wrapped = false;
         }
         if next.cellused == 0 {
+            if !wrapped && !next.flags.intersects(grid_line_flag::OSC133_FLAGS) {
+                break;
+            }
+            from = Some(line);
+            want = 0;
+            let next = &mut gd.linedata[line as usize];
+            grid_reflow_move_osc133(&mut target.linedata[to as usize], next, at, 0, true);
+            lines += 1;
             if !wrapped {
                 break;
             }
-            lines += 1;
             continue;
         }
 
@@ -1431,6 +1493,15 @@ fn grid_reflow_join(
             at += 1;
             want += 1;
         }
+        let next = &mut gd.linedata[line as usize];
+        let all = want == next.cellused as u32;
+        grid_reflow_move_osc133(
+            &mut target.linedata[to as usize],
+            next,
+            at - want,
+            want,
+            all,
+        );
         lines += 1;
 
         // If line wasn't wrapped or we didn't consume entire line,
@@ -1472,7 +1543,7 @@ fn grid_reflow_join(
 
 /// Split this line into several new ones
 fn grid_reflow_split(target: &mut grid, gd: &mut grid, sx: u32, yy: u32, at: u32) {
-    let gl = &gd.linedata[yy as usize];
+    let mut gl = std::mem::take(&mut gd.linedata[yy as usize]);
     let used = gl.cellused as u32;
     let flags = gl.flags;
 
@@ -1497,6 +1568,10 @@ fn grid_reflow_split(target: &mut grid, gd: &mut grid, sx: u32, yy: u32, at: u32
     let mut line = target.sy + 1;
     let first = grid_reflow_add(target, lines);
 
+    // The first line keeps only the markers within its first `at` cells.
+    let mut markers = grid_line::default();
+    grid_reflow_move_osc133(&mut markers, &mut gl, 0, at, false);
+
     // Copy sections from original line
     let mut width = 0;
     let mut xx = 0;
@@ -1504,6 +1579,7 @@ fn grid_reflow_split(target: &mut grid, gd: &mut grid, sx: u32, yy: u32, at: u32
         let gc = gl.get_cell1(i);
         if width + gc.data.width as u32 > sx {
             target.linedata[line as usize].flags |= grid_line_flag::WRAPPED;
+            grid_reflow_move_osc133(&mut target.linedata[line as usize], &mut gl, 0, xx, false);
 
             line += 1;
             width = 0;
@@ -1517,13 +1593,16 @@ fn grid_reflow_split(target: &mut grid, gd: &mut grid, sx: u32, yy: u32, at: u32
         target.linedata[line as usize].flags |= grid_line_flag::WRAPPED;
     }
 
+    grid_reflow_move_osc133(&mut target.linedata[line as usize], &mut gl, 0, xx, true);
+
     // Move remainder of original line
-    let gl = &mut gd.linedata[yy as usize];
     gl.cellsize = at as u16;
     gl.cellused = at as u16;
-    gl.flags |= grid_line_flag::WRAPPED;
-    target.linedata[first as usize] = std::mem::take(gl);
-    grid_reflow_dead(gl);
+    gl.flags &= !grid_line_flag::OSC133_FLAGS;
+    gl.flags |= markers.flags | grid_line_flag::WRAPPED;
+    gl.osc133_data = markers.osc133_data;
+    target.linedata[first as usize] = gl;
+    grid_reflow_dead(&mut gd.linedata[yy as usize]);
 
     // Adjust scroll position
     if yy <= gd.hscrolled {

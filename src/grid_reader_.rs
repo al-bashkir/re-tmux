@@ -385,6 +385,161 @@ impl<'a> grid_reader<'a> {
         self.cx = oldx;
         self.cy = oldy;
     }
+
+    /// The end of the last used line.
+    fn output_end(&self) -> (u32, u32) {
+        let gd = self.gd;
+        let used = |y| grid_peek_line(gd, y).map_or(0, |gl| u32::from(gl.cellused));
+        let mut last = gd.hsize + gd.sy - 1;
+        while last > 0 && used(last) == 0 {
+            last -= 1;
+        }
+        (used(last), last)
+    }
+
+    /// The most recent complete output at or before the cursor, as (sx, sy, ex, ey).
+    fn previous_output_range(&self) -> Option<(u32, u32, u32, u32)> {
+        let (cursor_x, cursor_y) = (self.cx, self.cy);
+        let total = self.gd.hsize + self.gd.sy;
+        let mut start = None;
+        let mut found = None;
+        let mut have_prompt = false;
+
+        // Scan from the top because markers arrive in their natural order, C then D. The last
+        // complete output found is the one wanted.
+        for y in (0..total).take_while(|&y| y <= cursor_y) {
+            let Some(gl) = grid_peek_line(self.gd, y) else {
+                break;
+            };
+            let od = gl.osc133_data;
+            let (out_start, out_end) = (u32::from(od.out_start_col), u32::from(od.out_end_col));
+
+            // On the cursor's line, ignore markers after the cursor.
+            let has_start = gl.flags.intersects(grid_line_flag::START_OUTPUT)
+                && (y != cursor_y || out_start <= cursor_x);
+            let has_end = gl.flags.intersects(grid_line_flag::END_OUTPUT)
+                && (y != cursor_y || out_end <= cursor_x);
+
+            // An end before the start ends the previous output.
+            let end_first = has_start && has_end && out_end < out_start;
+
+            // A C marker starts an output that is pending until its D.
+            if has_start && !end_first {
+                start = Some((out_start, y));
+            }
+
+            // The output may have cleared its C marker from the screen.
+            if start.is_none()
+                && !have_prompt
+                && gl.flags.intersects(grid_line_flag::END_OUTPUT)
+                && !(gl.flags.intersects(grid_line_flag::START_PROMPT)
+                    && od.out_end_col > od.prompt_col)
+            {
+                start = Some((0, 0));
+            }
+
+            // A D marker completes the pending output.
+            if has_end && let Some((sx, sy)) = start.take() {
+                found = Some((sx, sy, out_end, y));
+            }
+            if end_first {
+                start = Some((out_start, y));
+            }
+
+            // A prompt drops an unfinished output.
+            if gl.flags.intersects(grid_line_flag::START_PROMPT) {
+                if !has_start || od.out_start_col < od.prompt_col {
+                    start = None;
+                }
+                have_prompt = true;
+            }
+        }
+        found
+    }
+
+    /// The output of the command at the cursor, from its C marker to its D marker, as
+    /// (sx, sy, ex, ey). A prompt with no output yet gives the previous output.
+    pub fn output_range(&self) -> Option<(u32, u32, u32, u32)> {
+        let (cursor_x, cursor_y) = (self.cx, self.cy);
+        let total = self.gd.hsize + self.gd.sy;
+
+        // Find the last prompt at or before the cursor.
+        let mut prompt = None;
+        for y in 0..total {
+            let Some(gl) = grid_peek_line(self.gd, y) else {
+                break;
+            };
+            if !gl.flags.intersects(grid_line_flag::START_PROMPT) {
+                continue;
+            }
+            let col = u32::from(gl.osc133_data.prompt_col);
+            if y > cursor_y || (y == cursor_y && col > cursor_x) {
+                break;
+            }
+            prompt = Some((col, y));
+        }
+
+        // With no prompt, its A marker may have left history, so start at 0.
+        let mut start = None;
+        let mut end = None;
+        let mut stopped = false;
+        for y in prompt.map_or(0, |(_, y)| y)..total {
+            let Some(gl) = grid_peek_line(self.gd, y) else {
+                break;
+            };
+            let od = gl.osc133_data;
+            let (out_start, out_end) = (u32::from(od.out_start_col), u32::from(od.out_end_col));
+            let on_prompt = prompt.filter(|&(_, py)| y == py);
+            let next_prompt =
+                on_prompt.is_none() && gl.flags.intersects(grid_line_flag::START_PROMPT);
+
+            // Output before the next prompt on its line is ours.
+            let in_range = match on_prompt {
+                Some((px, _)) => out_start >= px,
+                None => !next_prompt || od.out_start_col < od.prompt_col,
+            };
+            if gl.flags.intersects(grid_line_flag::START_OUTPUT) && in_range {
+                start = Some((out_start, y));
+            }
+
+            // Both A and C may have left history while D remains.
+            if start.is_none()
+                && prompt.is_none()
+                && gl.flags.intersects(grid_line_flag::END_OUTPUT)
+                && (!next_prompt || od.out_end_col <= od.prompt_col)
+            {
+                start = Some((0, 0));
+            }
+
+            // An output may end on the same line or the next prompt's.
+            if let Some((sx, sy)) = start
+                && gl.flags.intersects(grid_line_flag::END_OUTPUT)
+                && !on_prompt.is_some_and(|(px, _)| out_end < px)
+                && !(y == sy && out_end < sx)
+            {
+                end = Some((out_end, y));
+                break;
+            }
+            if next_prompt {
+                stopped = true;
+                break;
+            }
+        }
+
+        // The cursor is on a prompt with no output yet.
+        let Some((sx, sy)) = start else {
+            return self.previous_output_range();
+        };
+
+        // Without a D marker the command is still running, so its output runs to the last used
+        // line. If the next prompt came first, it has no usable end.
+        let (ex, ey) = match end {
+            Some(end) => end,
+            None if stopped => return None,
+            None => self.output_end(),
+        };
+        Some((sx, sy, ex, ey))
+    }
 }
 
 #[cfg(test)]

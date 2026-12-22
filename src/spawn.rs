@@ -1056,7 +1056,12 @@ pub fn spawn_editor_finish(wp: PaneId) {
 /// Run the editor on a copy of `buf` in a floating pane of the current window of the session of
 /// the client `client`. When it has exited, `done` gets the new text. Return the pane of the
 /// editor, or none if the editor could not be started (`done` is dropped then).
-pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<PaneId> {
+pub fn spawn_editor(
+    client: ClientId,
+    buf: &[u8],
+    editor: Option<&[u8]>,
+    done: EditDone,
+) -> Option<PaneId> {
     let s = with_state(|st| st.clients.with(client, client_session_id)).flatten()?;
     let wl = session_curw(s)?;
     let w = winlink_window(wl)?;
@@ -1065,7 +1070,7 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
         return None;
     }
 
-    let editor = options_global_string("editor");
+    let editor = editor.map_or_else(|| options_global_string("editor"), <[u8]>::to_vec);
     if editor.is_empty() {
         return None;
     }
@@ -1111,9 +1116,9 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
     };
 
     // The command is the editor and the file. The file name has only letters and digits.
-    let cmd = format!("{} {}", String::from_utf8_lossy(&editor), es.path);
+    let cmd = [until_nul(&editor), b" ", es.path.as_bytes()].concat();
     // A C string ends at its first NUL.
-    let cmd = CString::new(until_nul(cmd.as_bytes())).unwrap_or_default();
+    let cmd = CString::new(cmd).unwrap_or_default();
     let spec = PaneSpec {
         item: None,
         s,

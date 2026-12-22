@@ -3493,7 +3493,6 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     match p.first().copied().unwrap_or(0) {
         b'A' | b'N' => {
             on_line(sctx, &mut |gl, cx| {
-                gl.osc133_data = osc133_data::default();
                 gl.osc133_data.prompt_col = cx;
                 gl.flags |= grid_line_flag::START_PROMPT;
             });
