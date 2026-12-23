@@ -35,6 +35,16 @@ pub enum KeyDelivery {
     Consumed,
 }
 
+/// The guard lines of a command for a control client. A command with `CMD_DEFERGUARD` writes
+/// `%begin` only when it first prints or when it ends, so that pane output and notifications reach
+/// the client while it waits.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CmdqGuard {
+    None,
+    Pending,
+    Open,
+}
+
 // Command queue item type.
 #[repr(i32)]
 #[derive(Copy, Clone)]
@@ -68,6 +78,7 @@ pub struct cmdq_item {
 
     number: u32,
     time: time_t,
+    guard: CmdqGuard,
 
     flags: i32,
 
@@ -106,6 +117,7 @@ impl cmdq_item {
             group,
             number: 0,
             time: 0,
+            guard: CmdqGuard::None,
             flags: 0,
             state,
             source: cmd_find_state::EMPTY,
@@ -528,6 +540,9 @@ pub fn cmdq_insert_hook_id(
 /// Let a waiting item go on: the queue takes it from the front at its next run. An item that is
 /// gone is left alone.
 pub fn cmdq_continue_id(id: CmdqItemId) {
+    if with_item(id, |item| item.guard != CmdqGuard::None) == Some(true) {
+        cmdq_close_guard(id, c"end");
+    }
     with_state(|st| {
         st.cmdq_items
             .with_mut(id, |item| item.flags &= !CMDQ_WAITING)
@@ -748,7 +763,13 @@ fn cmdq_fire_command(id: CmdqItemId) -> cmd_retval {
             log_debug!("{} {}: ({}) {}", __func__, name, group, _b(&cmd.print()));
         }
 
-        cmdq_guard_id(id, c"begin", control);
+        if entry.flags.intersects(cmd_flag::CMD_DEFERGUARD)
+            && saved.is_some_and(|c| client_flags_of(c).intersects(client_flag::CONTROL))
+        {
+            with_item_mut(id, |item| item.guard = CmdqGuard::Pending);
+        } else {
+            cmdq_guard_id(id, c"begin", control);
+        }
 
         // Also the commands that a control client of a read-only client runs through others.
         if control
@@ -829,14 +850,44 @@ fn cmdq_fire_command(id: CmdqItemId) -> cmd_retval {
     if client != saved {
         with_item_mut(id, |item| item.client = saved);
     }
+    // A command that waits and has written nothing has its reply at `cmdq_continue_id`.
+    if retval == cmd_retval::CMD_RETURN_WAIT
+        && with_item(id, |item| item.guard == CmdqGuard::Pending) == Some(true)
+    {
+        return retval;
+    }
+
     if retval == cmd_retval::CMD_RETURN_ERROR {
         let fs = cmdq_hook_state(id, saved);
         cmdq_insert_hook_id(id, fs.as_ref(), format_args!("command-error"));
-        cmdq_guard_id(id, c"error", control);
+        cmdq_close_guard(id, c"error");
     } else {
-        cmdq_guard_id(id, c"end", control);
+        cmdq_close_guard(id, c"end");
     }
     retval
+}
+
+/// Write the `%begin` of a deferred reply, if it is not written yet.
+fn cmdq_open_guard(id: CmdqItemId) {
+    let Some((CmdqGuard::Pending, state_flags)) =
+        with_item(id, |item| (item.guard, item.state.flags))
+    else {
+        return;
+    };
+    with_item_mut(id, |item| item.guard = CmdqGuard::Open);
+    let control = state_flags.intersects(cmdq_state_flags::CMDQ_STATE_CONTROL);
+    cmdq_guard_id(id, c"begin", control);
+}
+
+/// End the reply of a command, with a `%begin` first if it was deferred and the reply is empty.
+fn cmdq_close_guard(id: CmdqItemId, guard: &CStr) {
+    cmdq_open_guard(id);
+    let Some(state_flags) = with_item(id, |item| item.state.flags) else {
+        return;
+    };
+    let control = state_flags.intersects(cmdq_state_flags::CMDQ_STATE_CONTROL);
+    cmdq_guard_id(id, guard, control);
+    with_item_mut(id, |item| item.guard = CmdqGuard::None);
 }
 
 /// Make an item in the slab that is not in a queue yet. The caller sets its state, command and
@@ -1086,6 +1137,7 @@ pub fn cmdq_print_id_(item: CmdqItemId, args: std::fmt::Arguments) {
 /// Print a message as it is, without a check that it is valid UTF-8: to the standard output of
 /// the client of the item, to its control output, or to the view mode of its pane.
 pub fn cmdq_print_bytes_id(item: CmdqItemId, msg: &[u8]) {
+    cmdq_open_guard(item);
     server_client_print(cmdq_get_client_id(item), true, msg);
 }
 
@@ -1115,6 +1167,8 @@ pub fn cmdq_error_id_(item: CmdqItemId, args: std::fmt::Arguments) {
 /// read-only callbacks of the server and of the key bindings) is appended to the queue of a
 /// client, so its item has that client.
 pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
+    cmdq_open_guard(item);
+
     // The file and the line of the command. C reads a null command (an item of a callback) here
     // as if it were a command.
     let Some((client, file, line)) = with_item(item, |item| {

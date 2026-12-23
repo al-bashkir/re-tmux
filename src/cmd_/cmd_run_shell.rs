@@ -34,7 +34,7 @@ pub static CMD_RUN_SHELL_ENTRY: cmd_entry = cmd_entry {
         cmd_find_flags::CMD_FIND_CANFAIL,
     ),
 
-    flags: cmd_flag::empty(),
+    flags: cmd_flag::CMD_DEFERGUARD,
     exec: CmdExec::Safe(cmd_run_shell_exec),
     source: cmd_entry_flag::zeroed(),
 };

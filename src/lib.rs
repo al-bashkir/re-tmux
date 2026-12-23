@@ -2736,6 +2736,7 @@ bitflags::bitflags! {
         const CMD_CLIENT_CFLAG = 0x8;
         const CMD_CLIENT_TFLAG = 0x10;
         const CMD_CLIENT_CANFAIL = 0x20;
+        const CMD_DEFERGUARD = 0x40;
     }
 }
 
