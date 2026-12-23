@@ -1670,7 +1670,7 @@ pub fn window_unzoom_id(w: WindowId, notify: bool) -> i32 {
 
 /// The pane the window is zoomed on: the last tiled pane in the z-order, or none if the window is
 /// not zoomed.
-fn window_zoomed_pane_id(w: WindowId) -> Option<PaneId> {
+pub fn window_zoomed_pane_id(w: WindowId) -> Option<PaneId> {
     if !window_is_zoomed_id(w) {
         return None;
     }

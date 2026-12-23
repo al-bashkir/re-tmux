@@ -233,6 +233,37 @@ assert_visible "$p1" 1
 wait_for_output "|V:$p1" $INNER show-options -gqv @log ||
 	fail "kill floated bp hook wrong: $($INNER show-options -gqv @log)"
 
+# Joining a detached pane as a full-screen float with join-pane -W updates
+# visibility for both panes, and breaking it back out to a detached session
+# immediately updates #{pane_visible} in the same command sequence.
+jp=$($INNER new-session -d -s stash -x 80 -y 24 -PF '#{pane_id}' \
+	'exec sleep 100') || fail "new-session stash failed"
+assert_visible "$jp" 0
+$INNER set-option -g @log '' || fail "reset @log failed"
+$INNER join-pane -W -x 80 -y 24 -X 0 -Y 0 -s "$jp" -t "$p1" ||
+	fail "join-pane -W failed"
+assert_visible "$p1" 0
+assert_visible "$jp" 1
+wait_until hook_pair_is "I:$p1" "V:$jp" ||
+	fail "join-pane -W hooks wrong: $($INNER show-options -gqv @log)"
+
+$INNER new-session -d -s stash -x 80 -y 24 'exec sleep 100' ||
+	fail "recreate stash failed"
+$INNER set-option -g @log '' || fail "reset @log failed"
+$INNER set-option -g @ifvis '' || fail "reset @ifvis failed"
+$INNER break-pane -d -s "$jp" -t stash: \; \
+	if-shell -t "$jp" -F '#{pane_visible}' \
+	'set-option -g @ifvis 1' 'set-option -g @ifvis 0' ||
+	fail "break-pane -d; if-shell failed"
+ifvis=$($INNER show-options -gqv @ifvis)
+[ "$ifvis" = "0" ] ||
+	fail "break-pane -d; if-shell pane_visible expected 0, got '$ifvis'"
+assert_visible "$p1" 1
+assert_visible "$jp" 0
+wait_until hook_pair_is "V:$p1" "I:$jp" ||
+	fail "break-pane -d hooks wrong: $($INNER show-options -gqv @log)"
+$INNER kill-session -t stash || fail "kill-session stash failed"
+
 # Replacing an active linked window with new-window -k hides the displaced
 # window and shows the new one.
 $INNER new-session -d -s backup -x 80 -y 24 'exec sleep 100' ||
