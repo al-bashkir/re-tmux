@@ -377,6 +377,10 @@ impl LayoutTree {
 
         for item in &lc.cells {
             let child = self.get(item.id)?;
+            // A floating pane lies over the tiled cells: it has no border with them.
+            if child.flags & LAYOUT_CELL_FLOATING != 0 {
+                continue;
+            }
 
             if x as i32 >= child.g.xoff
                 && (x as i32) < child.g.xoff + child.g.sx as i32
