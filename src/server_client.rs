@@ -1014,6 +1014,14 @@ struct MouseStep {
     clear_drag_status: bool,
 }
 
+/// Is this a move of the mouse with no button?
+fn server_client_is_mouse_move(m: &mouse_event) -> bool {
+    if m.sgr_type != b' ' as u32 {
+        return MOUSE_DRAG(m.sgr_b) && MOUSE_RELEASE(m.sgr_b);
+    }
+    MOUSE_DRAG(m.b) && MOUSE_RELEASE(m.b) && MOUSE_RELEASE(m.lb)
+}
+
 /// Work out what a mouse event is (as `server_client_check_mouse` does at its start), with no
 /// effect on the client. None for a drag that did not move: it is not a key.
 fn mouse_step(m: &mouse_event, key: key_code, state: &MouseState) -> Option<MouseStep> {
@@ -1033,12 +1041,7 @@ fn mouse_step(m: &mouse_event, key: key_code, state: &MouseState) -> Option<Mous
         step.type_ = key_code_type::KEYC_TYPE_DOUBLECLICK;
         (step.x, step.y, step.b, step.ignore) = (x, y, m.b, 1);
         log_debug!("double-click at {},{}", step.x, step.y);
-    } else if (m.sgr_type != b' ' as u32 && MOUSE_DRAG(m.sgr_b) && MOUSE_RELEASE(m.sgr_b))
-        || (m.sgr_type == b' ' as u32
-            && MOUSE_DRAG(m.b)
-            && MOUSE_RELEASE(m.b)
-            && MOUSE_RELEASE(m.lb))
-    {
+    } else if server_client_is_mouse_move(m) {
         step.type_ = key_code_type::KEYC_TYPE_MOUSEMOVE;
         (step.x, step.y, step.b) = (x, y, 0);
         log_debug!("move at {},{}", step.x, step.y);
@@ -2329,9 +2332,11 @@ pub fn server_client_offer_key(id: ClientId, ev: &key_event, delivered: KeyDeliv
         return false;
     }
 
+    // A move of the mouse leaves the message.
     let message = with_client(id, |c| {
         c.message_string.is_some().then_some(c.message_ignore_keys)
-    });
+    })
+    .filter(|_| ev.key != keyc::KEYC_MOUSE as u64 || !server_client_is_mouse_move(&ev.m));
     if let Some(Some(ignore)) = message {
         if ignore != 0 {
             return true;
