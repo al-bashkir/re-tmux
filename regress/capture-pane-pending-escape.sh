@@ -30,9 +30,9 @@ cleanup()
 }
 trap cleanup EXIT
 
-# The pane has the start of an OSC string with a byte of 255, a backslash and a
-# byte of 128.
-$TMUX new-session -d -x 20 -y 3 -s c 'printf "\033]0;x\377y\\\\\200"; sleep 100' || fail "new-session failed"
+# The pane has the start of an OSC string with a byte of 255, a backslash, a
+# byte of 128 and DEL.
+$TMUX new-session -d -x 20 -y 3 -s c 'printf "\033]0;x\377y\\\\\200\177"; sleep 100' || fail "new-session failed"
 
 # hex ARGS...: the output of capture-pane, as hex.
 hex()
@@ -42,14 +42,14 @@ hex()
 
 # Wait until the parser has the bytes.
 n=0
-until [ "$(hex -P)" = '1b5d303b78ff795c800a' ]; do
+until [ "$(hex -P)" = '1b5d303b78ff795c807f0a' ]; do
 	n=$((n + 1))
 	[ $n -le 50 ] || fail "the parser of the pane has not the bytes: '$(hex -P)'"
 	sleep 0.1
 done
 
-# The text is \033]0;x\377y\134\200 and a newline.
+# The text is \033]0;x\377y\134\200\177 and a newline.
 got=$(hex -P -C)
-[ "$got" = '5c3033335d303b785c333737795c3133345c3230300a' ] || fail "-P -C: got '$got'"
+[ "$got" = '5c3033335d303b785c333737795c3133345c3230305c3137370a' ] || fail "-P -C: got '$got'"
 
 exit 0
