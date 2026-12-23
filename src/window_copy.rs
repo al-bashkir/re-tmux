@@ -392,7 +392,11 @@ pub struct window_copy_mode_data {
 
     viewmode: i32, // view mode entered
 
+    /// The first column of the backing grid that is shown, and the width of the line numbers left
+    /// of it. With line numbers the view moves sideways to keep the cursor visible.
+    ox: u32,
     oy: u32, // number of lines scrolled up
+    line_width: u32,
 
     selx: u32, // beginning of selection
     sely: u32,
@@ -492,7 +496,9 @@ impl window_copy_mode_data {
             sync_generation: 0,
             sync_resize_generation: 0,
             viewmode: 0,
+            ox: 0,
             oy: 0,
+            line_width: 0,
             selx: 0,
             sely: 0,
             endselx: 0,
@@ -964,8 +970,8 @@ impl window_copy_mode_data {
     }
 
     /// Whether the position x,y on the screen is in the selection, and which end of the selection
-    /// is the nearer: (inside, `on_start`, `on_end`). `width` is the width of the line numbers.
-    fn mouse_in_selection(&self, gd: &grid, width: u32, x: u32, y: u32) -> (bool, bool, bool) {
+    /// is the nearer: (inside, `on_start`, `on_end`).
+    fn mouse_in_selection(&self, gd: &grid, x: u32, y: u32) -> (bool, bool, bool) {
         let (sx, sy) = (self.screen.grid().sx, self.screen.grid().sy);
 
         if self.screen.sel.is_none() {
@@ -973,26 +979,26 @@ impl window_copy_mode_data {
         }
 
         let screeny = gd.hsize.wrapping_sub(self.oy);
+        let mx = window_copy_unoffset(self.line_width, self.ox, x);
+        // The line numbers are not part of the text.
+        let text = x >= self.line_width;
 
-        let selx = window_copy_offset(width, self.selx, sx);
         let sely = self.sely.wrapping_sub(screeny);
-        if self.sely >= screeny && sely < sy && x == selx && y == sely {
+        if self.sely >= screeny && sely < sy && text && mx == self.selx && y == sely {
             return (true, true, false);
         }
 
-        let endselx = window_copy_offset(width, self.endselx, sx);
         let endsely = self.endsely.wrapping_sub(screeny);
-        if self.endsely >= screeny && endsely < sy && x == endselx && y == endsely {
+        if self.endsely >= screeny && endsely < sy && text && mx == self.endselx && y == endsely {
             return (true, false, true);
         }
 
-        let cursorx = window_copy_offset(width, self.cx, sx);
+        let cursorx = window_copy_offset(self.line_width, self.ox, self.cx, sx);
         let cursory = self.cy;
         if (x != cursorx || y != cursory) && !screen_check_selection(&self.screen, x, y) {
             return (false, false, false);
         }
 
-        let mx = window_copy_unoffset(width, x, sx);
         let my = screeny.wrapping_add(y);
         let mpos = i64::from(my) * (i64::from(sx) + 1) + i64::from(mx);
         let spos = i64::from(self.sely) * (i64::from(sx) + 1) + i64::from(self.selx);
@@ -1114,32 +1120,35 @@ impl window_copy_mode_data {
 }
 
 /// Column on the screen of column `cx` of the text, when the line numbers are `width` wide (0:
-/// there are none) and the screen is `sx` wide.
-fn window_copy_offset(width: u32, cx: u32, sx: u32) -> u32 {
+/// there are none), the text starts at its column `ox` and the screen is `sx` wide.
+fn window_copy_offset(width: u32, ox: u32, cx: u32, sx: u32) -> u32 {
     if width == 0 {
         return cx;
     }
-    let content = window_copy_content_sx(width, sx);
-    if cx >= content {
-        return sx.saturating_sub(1);
+    if cx < ox {
+        return width;
     }
-    width + cx
+    (cx - ox).saturating_add(width).min(sx.saturating_sub(1))
 }
 
 /// Column of the text of column `vx` of the screen, as `window_copy_offset` (the other way).
-fn window_copy_unoffset(width: u32, mut vx: u32, sx: u32) -> u32 {
-    if width == 0 {
-        return vx;
+fn window_copy_unoffset(width: u32, ox: u32, vx: u32) -> u32 {
+    ox.saturating_add(vx.saturating_sub(width))
+}
+
+/// The column of the text that a view with line numbers starts at, for a cursor at the column
+/// `cx`: what is to be seen ends before `right`. `ox` is the column that the view starts at now,
+/// and `content` the number of columns for the text. The view keeps the right edge until the
+/// cursor moves off the left, and moves at most `width` columns.
+fn window_copy_pan(width: u32, ox: u32, cx: u32, right: u32, content: u32) -> u32 {
+    let mut ox = ox.min(width);
+    if cx < ox {
+        ox = 0;
     }
-    let content = window_copy_content_sx(width, sx);
-    if vx < width {
-        return 0;
+    if right > ox.saturating_add(content) {
+        ox = width.min(cx);
     }
-    vx -= width;
-    if vx >= content {
-        return content - 1;
-    }
-    vx
+    ox
 }
 
 /// A move of the cursor of copy mode over the cells of the backing grid.
@@ -1435,7 +1444,7 @@ fn window_copy_start(id: ModeId, args: Option<&args>) -> Option<()> {
         return None;
     }
     // The clone and the sync run no server code: they read the pane and change the data only.
-    let (cx, sx) = window_copy_with_source(id, |base, own_pane| {
+    let cx = window_copy_with_source(id, |base, own_pane| {
         window_copy_with_data(id, |data| {
             data.backing =
                 window_copy_clone_screen(base, &data.screen, Some(&mut cursor), !own_pane);
@@ -1460,11 +1469,12 @@ fn window_copy_start(id: ModeId, args: Option<&args>) -> Option<()> {
                 }
                 data.screen.hyperlinks = Some(hyperlinks_copy(base_hl));
             }
-            (data.cx, data.screen.size_x())
+            data.cx
         })
     })??;
-    // The column reads the line numbers of the mode, so it is set after the scope.
-    let offset = window_copy_cursor_offset(id, cx, sx);
+    // The view reads the line numbers of the mode, so it is set after the scope.
+    window_copy_update_view(id);
+    let offset = window_copy_cursor_offset(id, cx);
     window_copy_with_data(id, |data| {
         data.screen.cx = offset;
         data.screen.cy = data.cy;
@@ -1478,7 +1488,7 @@ fn window_copy_start(id: ModeId, args: Option<&args>) -> Option<()> {
         for i in 0..sy {
             window_copy_write_line(id, &mut ctx, i);
         }
-        ctx.cursormove(window_copy_cursor_offset(id, cx, sx) as i32, cy as i32, 0);
+        ctx.cursormove(window_copy_cursor_offset(id, cx) as i32, cy as i32, 0);
         ctx.stop();
     }
 
@@ -2039,8 +2049,13 @@ fn window_copy_pagedown1(id: ModeId, half_page: bool, scroll_exit: bool) -> bool
 /// wrapped flags (the screen of the mode does not). It gives none if the mode is gone.
 pub fn window_copy_get_word(id: ModeId, x: u32, y: u32) -> Option<Vec<u8>> {
     window_copy_with(id, |data, gd| {
-        format_grid_word_of(gd, x, gd.hsize.wrapping_add(y).wrapping_sub(data.oy))
+        // The line numbers are no part of the text.
+        (x >= data.line_width).then(|| {
+            let x = window_copy_unoffset(data.line_width, data.ox, x);
+            format_grid_word_of(gd, x, gd.hsize.wrapping_add(y).wrapping_sub(data.oy))
+        })
     })
+    .flatten()
 }
 
 /// The line at a place of the view of a mode (`window_copy_get_line`), or none if the mode is gone.
@@ -2082,8 +2097,7 @@ pub fn window_copy_cursor_hyperlink_cb(ft: &format_tree) -> format_table_type {
     };
     let v = window_copy_view(id);
     // The cursor is on the screen right of the line numbers.
-    let sx = window_copy_with_data(id, |data| data.screen.size_x()).unwrap_or_default();
-    let x = window_copy_cursor_offset(id, v.cx, sx);
+    let x = window_copy_cursor_offset(id, v.cx);
     window_copy_get_hyperlink(id, x, v.cy).map_or_default(Into::into)
 }
 
@@ -2092,8 +2106,11 @@ pub fn window_copy_cursor_word_cb(ft: &format_tree) -> format_table_type {
     let Some(id) = window_copy_tree_mode(ft) else {
         return format_table_type::None;
     };
-    let v = window_copy_view(id);
-    window_copy_get_word(id, v.cx, v.cy).map_or_default(Into::into)
+    // The cursor is a place of the text, not of the screen.
+    window_copy_with(id, |data, gd| {
+        format_grid_word_of(gd, data.cx, data.cursor_line(gd))
+    })
+    .map_or_default(Into::into)
 }
 
 /// Callback for `copy_cursor_line`: the line of the cursor.
@@ -2170,9 +2187,10 @@ pub fn window_copy_size_changed(id: ModeId) {
         return;
     };
 
-    window_copy_clear_selection(id);
     window_copy_clear_marks(id);
     window_copy_with_data(id, |data| data.searchindex = searchindex);
+    window_copy_clear_selection(id);
+    window_copy_update_view(id);
 
     let Some((timeout, regex)) = window_copy_with_data(id, |data| (data.timeout, data.searchregex))
     else {
@@ -6312,11 +6330,13 @@ fn window_copy_write_one(
 
     // The cells are read in one scope of the table, and written after it: a write runs server
     // code. The writes change the screen of the mode, which the styles of the cells do not read.
+    // The columns ox to ox + nx of the line.
     let Some(cells) = window_copy_with(id, |data, gd| {
-        (0..nx)
+        let end = data.ox.saturating_add(nx);
+        (data.ox..end)
             .map(|fx| {
                 let mut gc = grid_get_cell(gd, fx, fy);
-                let draw = window_copy_cell_draw(&gc, fx, nx);
+                let draw = window_copy_cell_draw(&gc, fx, end);
                 if draw != CellDraw::Blank {
                     data.update_style(gd, fx, fy, &mut gc, st, emacs);
                 }
@@ -6328,16 +6348,16 @@ fn window_copy_write_one(
     };
 
     ctx.cursormove(px as i32, py as i32, 0);
-    for (fx, (draw, mut gc)) in (0..nx).zip(cells) {
+    for (at, (draw, mut gc)) in (px..).zip(cells) {
         match draw {
             CellDraw::Blank => ctx.putc(&GRID_DEFAULT_CELL, b' '),
             CellDraw::Padding => {
                 // The padding cell is drawn as a space only if the character before it did
                 // not move the cursor past it.
                 let (cx, cy) = (ctx.screen().cx, ctx.screen().cy);
-                if cy == py && cx <= px + fx {
+                if cy == py && cx <= at {
                     gc.flags &= !grid_flag::PADDING;
-                    ctx.cursormove((px + fx) as i32, py as i32, 0);
+                    ctx.cursormove(at as i32, py as i32, 0);
                     ctx.putc(&gc, b' ');
                 }
             }
@@ -6461,32 +6481,70 @@ fn window_copy_cursor_line_active(id: ModeId) -> bool {
     .unwrap_or(false)
 }
 
-/// Width of the line numbers and the space after them, 0 if there are none.
+/// Width of the line numbers and the space after them, 0 if there are none or if the screen would
+/// have fewer than 2 columns left for the text.
 fn window_copy_line_number_width(id: ModeId) -> u32 {
     let mode = window_copy_line_number_mode(id);
-    window_copy_with(id, |_, gd| mode.width(gd.hsize, gd.sy)).unwrap_or(0)
+    window_copy_with(id, |data, gd| {
+        let width = mode.width(gd.hsize, gd.sy);
+        if data.screen.grid().sx < width.saturating_add(2) {
+            0
+        } else {
+            width
+        }
+    })
+    .unwrap_or(0)
 }
 
-/// The columns of the text on a screen that is `sx` wide, with line numbers that are `width` wide
-/// (0: there are none).
-fn window_copy_content_sx(width: u32, sx: u32) -> u32 {
-    if width >= sx {
-        1
-    } else if width != 0 {
-        sx - width
-    } else {
-        sx
-    }
+/// Move the view of a mode with line numbers sideways, so that the cursor and the search match at
+/// it are seen. It gives true if the view or the width of the line numbers changed.
+fn window_copy_update_view(id: ModeId) -> bool {
+    let width = window_copy_line_number_width(id);
+    window_copy_with(id, |data, gd| {
+        let mut ox = 0;
+        if width != 0 {
+            let mut cx = data.cx;
+            let py = data.cursor_line(gd);
+            let mut gc = grid_get_cell(gd, cx, py);
+            while cx > 0 && gc.flags.intersects(grid_flag::PADDING) {
+                cx -= 1;
+                gc = grid_get_cell(gd, cx, py);
+            }
+            let mut right = cx + u32::from(gc.data.width).max(1);
+            if data.searchmark.is_some()
+                && let Some(at) = data.search_mark_at(gd, data.cx, py)
+                && data.mark_at(at as usize) != 0
+            {
+                let (_, last) = data.match_start_end(gd, at);
+                right = right.max((data.cx + last - at + 1).min(gd.sx));
+            }
+            let content = data.screen.grid().sx.saturating_sub(width);
+            ox = window_copy_pan(width, data.ox, cx, right, content);
+        }
+        if ox == data.ox && width == data.line_width {
+            return false;
+        }
+        data.ox = ox;
+        data.line_width = width;
+        screen_set_selection_offset(&mut data.screen, width, ox);
+        true
+    }) == Some(true)
 }
 
-/// Column on the screen of column cx of the text (sx is the width of the screen).
-fn window_copy_cursor_offset(id: ModeId, cx: u32, sx: u32) -> u32 {
-    window_copy_offset(window_copy_line_number_width(id), cx, sx)
+/// Column on the screen of column cx of the text.
+fn window_copy_cursor_offset(id: ModeId, cx: u32) -> u32 {
+    window_copy_with_data(id, |data| {
+        window_copy_offset(data.line_width, data.ox, cx, data.screen.size_x())
+    })
+    .unwrap_or(cx)
 }
 
-/// Column of the text of column vx of the screen (sx is the width of the screen).
-fn window_copy_cursor_unoffset(id: ModeId, vx: u32, sx: u32) -> u32 {
-    window_copy_unoffset(window_copy_line_number_width(id), vx, sx)
+/// Column of the text of column vx of the screen.
+fn window_copy_cursor_unoffset(id: ModeId, vx: u32) -> u32 {
+    window_copy_with_data(id, |data| {
+        window_copy_unoffset(data.line_width, data.ox, vx)
+    })
+    .unwrap_or(vx)
 }
 
 /// Turn the line numbers of the copy mode of a pane on or off (nothing happens if the first mode
@@ -6579,11 +6637,11 @@ pub fn window_copy_write_line(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u3
     let Some(w) = pane_window_id(pane) else {
         return;
     };
-    let Some((sx, hsize, backing_sy, cy, oy)) = window_copy_with_data(id, |data| {
+    let Some((sx, hsize, width, cy, oy)) = window_copy_with_data(id, |data| {
         (
             data.screen.size_x(),
             data.backing.hsize(),
-            data.backing.size_y(),
+            data.line_width,
             data.cy,
             data.oy,
         )
@@ -6592,8 +6650,7 @@ pub fn window_copy_write_line(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u3
     };
 
     let mode = window_copy_line_number_mode(id);
-    let width = mode.width(hsize, backing_sy);
-    let content_sx = window_copy_content_sx(width, sx);
+    let content_sx = sx.saturating_sub(width);
 
     let mut ft = FormatTree::defaulted(None, None, None, None, Some(pane));
     let st = CopyStyles::new(w, &mut ft, width != 0);
@@ -6641,8 +6698,9 @@ pub fn window_copy_write_line(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u3
         }
     }
 
-    if py == cy && cx >= content_sx {
-        ctx.cursormove(window_copy_cursor_offset(id, cx, sx) as i32, py as i32, 0);
+    // With line numbers the view moves to the cursor instead.
+    if width == 0 && py == cy && cx >= sx {
+        ctx.cursormove(sx.saturating_sub(1) as i32, py as i32, 0);
         ctx.putc(&GRID_DEFAULT_CELL, b'$');
     }
 }
@@ -6669,34 +6727,26 @@ fn window_copy_write_lines_and_cursor(
     for i in py..(py + ny) {
         window_copy_write_line(id, ctx, i);
     }
-    let Some((cx, cy, sx)) =
-        window_copy_with_data(id, |data| (data.cx, data.cy, data.screen.size_x()))
-    else {
+    let Some((cx, cy)) = window_copy_with_data(id, |data| (data.cx, data.cy)) else {
         return;
     };
-    ctx.cursormove(window_copy_cursor_offset(id, cx, sx) as i32, cy as i32, 0);
+    ctx.cursormove(window_copy_cursor_offset(id, cx) as i32, cy as i32, 0);
 }
 
-pub fn window_copy_redraw_lines(id: ModeId, py: u32, ny: u32) {
+pub fn window_copy_redraw_lines(id: ModeId, mut py: u32, mut ny: u32) {
     let Some(pane) = window_copy_pane_id(id) else {
         return;
     };
 
-    if window_copy_line_number_width(id) != 0 {
-        let Some(mut ctx) = window_copy_start_ctx(id, ModeCtx::Screen) else {
-            return;
-        };
-        window_copy_write_lines_and_cursor(id, &mut ctx, py, ny);
-        ctx.stop();
-        window_pane_set_flags_id(
-            pane,
-            window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
-        );
-        return;
+    // A view that moved sideways changes all the lines.
+    if window_copy_update_view(id) {
+        (py, ny) = (0, window_copy_view(id).sy);
     }
+    let numbers = window_copy_with_data(id, |data| data.line_width != 0) == Some(true);
 
-    // Under an overlay scrollbar the pane is redrawn by the scene, not written to the tty.
-    let ctx = if window_pane_scrollbar_overlay_visible_id(pane) {
+    // With line numbers, and under an overlay scrollbar, the pane is redrawn by the scene, not
+    // written to the tty.
+    let ctx = if numbers || window_pane_scrollbar_overlay_visible_id(pane) {
         window_copy_start_ctx(id, ModeCtx::Screen)
     } else {
         screen_write_start_pane_id(pane)
@@ -6707,7 +6757,14 @@ pub fn window_copy_redraw_lines(id: ModeId, py: u32, ny: u32) {
     window_copy_write_lines_and_cursor(id, &mut ctx, py, ny);
     ctx.stop();
 
-    window_pane_scrollbar_redraw_id(pane);
+    if numbers {
+        window_pane_set_flags_id(
+            pane,
+            window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
+        );
+    } else {
+        window_pane_scrollbar_redraw_id(pane);
+    }
 }
 
 pub fn window_copy_redraw_screen(id: ModeId) {
@@ -6753,10 +6810,6 @@ fn window_copy_cursor_redraw(
 
     if numbers != 0 {
         if selecting || old_cy != cy {
-            return [Some(CursorRedraw::Screen), None];
-        }
-        let content_sx = window_copy_content_sx(numbers, sx);
-        if old_cx >= content_sx || cx >= content_sx {
             return [Some(CursorRedraw::Screen), None];
         }
         return [Some(CursorRedraw::CursorOnly), None];
@@ -6812,12 +6865,10 @@ fn window_copy_move_pane_cursor(id: ModeId) {
     let Some(wp) = window_copy_pane_id(id) else {
         return;
     };
-    let Some((cx, cy, sx)) =
-        window_copy_with(id, |data, _| (data.cx, data.cy, data.screen.grid().sx))
-    else {
+    let Some((cx, cy)) = window_copy_with(id, |data, _| (data.cx, data.cy)) else {
         return;
     };
-    screen_write_pane_cursormove(wp, window_copy_cursor_offset(id, cx, sx) as i32, cy as i32);
+    screen_write_pane_cursormove(wp, window_copy_cursor_offset(id, cx) as i32, cy as i32);
 }
 
 pub fn window_copy_update_cursor(id: ModeId, cx: u32, cy: u32) {
@@ -6838,8 +6889,13 @@ fn window_copy_update_cursor_keeping(id: ModeId, cx: u32, cy: u32, keep_column: 
     }) else {
         return;
     };
+    // A view that moved sideways changes all the lines.
+    if window_copy_update_view(id) {
+        window_copy_redraw_screen(id);
+        return;
+    }
     let steps = window_copy_cursor_redraw(
-        window_copy_line_number_width(id),
+        window_copy_with_data(id, |data| data.line_width).unwrap_or(0),
         selecting,
         window_copy_cursor_line_active(id),
         old,
@@ -6901,8 +6957,7 @@ fn window_copy_update_selection_view(id: ModeId, may_redraw: i32, no_reset: i32)
 /// Whether x,y (a position on the screen) is inside the selection, and which end of the selection
 /// is the nearer: (inside, `on_start`, `on_end`).
 fn window_copy_mouse_in_selection(id: ModeId, x: u32, y: u32) -> (bool, bool, bool) {
-    let width = window_copy_line_number_width(id);
-    window_copy_with(id, |data, gd| data.mouse_in_selection(gd, width, x, y)).unwrap_or_default()
+    window_copy_with(id, |data, gd| data.mouse_in_selection(gd, x, y)).unwrap_or_default()
 }
 
 pub fn window_copy_set_selection(id: ModeId, may_redraw: i32, no_reset: i32) -> i32 {
@@ -6943,19 +6998,8 @@ pub fn window_copy_set_selection(id: ModeId, may_redraw: i32, no_reset: i32) -> 
     }
     drop(ft);
     gc.flags |= grid_flag::NOPALETTE;
-    let width = window_copy_line_number_width(id);
-    let numbers = window_copy_line_numbers_active(id);
     let Some(redraw) = window_copy_with(id, |data, _| {
-        let screen_sx = data.screen.grid().sx;
-        let mut clipx = width;
-        if clipx >= screen_sx {
-            clipx = screen_sx - 1;
-        }
-        let (mut sx, mut endsx) = (sx, endsx);
-        if numbers {
-            sx = window_copy_offset(width, sx, screen_sx);
-            endsx = window_copy_offset(width, endsx, screen_sx);
-        }
+        // The selection has the columns of the text; the screen shows them from its offset.
         screen_set_selection(
             &mut data.screen,
             sx,
@@ -6963,10 +7007,10 @@ pub fn window_copy_set_selection(id: ModeId, may_redraw: i32, no_reset: i32) -> 
             endsx,
             endsy,
             data.rectflag as u32,
-            clipx,
             data.modekeys,
             &gc,
         );
+        screen_set_selection_offset(&mut data.screen, data.line_width, data.ox);
         (data.rectflag, data.cy, data.cursordrag)
     }) else {
         return 0;
@@ -7444,8 +7488,6 @@ struct CopyView {
     keepflag: bool,
     /// There is no selection, or it is not a rectangle.
     norectsel: bool,
-    /// The columns of the screen of the mode.
-    sx: u32,
     /// The lines of the screen of the mode.
     sy: u32,
     /// The columns of the backing grid.
@@ -7473,7 +7515,6 @@ fn window_copy_view(id: ModeId) -> CopyView {
         rectflag: data.rectflag,
         keepflag: data.keepflag,
         norectsel: data.screen.sel.is_none() || !data.rectflag,
-        sx: data.screen.grid().sx,
         sy: data.screen.grid().sy,
         bsx: gd.sx,
     })
@@ -7641,11 +7682,11 @@ fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
         return;
     };
 
-    if window_copy_cursor_line_active(id) {
+    if window_copy_update_view(id) || window_copy_cursor_line_active(id) {
         window_copy_redraw_screen(id);
         return;
     }
-    let numbers = window_copy_line_numbers_active(id);
+    let numbers = window_copy_with_data(id, |data| data.line_width != 0) == Some(true);
     if numbers
         && window_copy_line_number_mode(id)
             != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
@@ -7655,11 +7696,10 @@ fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
     }
     // The writes of the lines change neither the size, nor the selection, nor the cursor of the
     // mode.
-    let Some((sy, selecting, sx, cx, cy)) = window_copy_with_data(id, |data| {
+    let Some((sy, selecting, cx, cy)) = window_copy_with_data(id, |data| {
         (
             data.screen.size_y(),
             data.screen.sel.is_some(),
-            data.screen.size_x(),
             data.cx,
             data.cy,
         )
@@ -7683,7 +7723,7 @@ fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
     for line in window_copy_scrolled_lines(up, sy, ny, selecting) {
         window_copy_write_line(id, &mut ctx, line);
     }
-    ctx.cursormove(window_copy_cursor_offset(id, cx, sx) as i32, cy as i32, 0);
+    ctx.cursormove(window_copy_cursor_offset(id, cx) as i32, cy as i32, 0);
     ctx.stop();
     if numbers {
         window_pane_set_flags_id(
@@ -7773,7 +7813,7 @@ fn window_copy_move_mouse(m: &mouse_event) {
         return;
     };
 
-    let x = window_copy_cursor_unoffset(id, x, window_copy_view(id).sx);
+    let x = window_copy_cursor_unoffset(id, x);
     window_copy_update_cursor(id, x, y);
 }
 
@@ -7798,7 +7838,7 @@ pub fn window_copy_start_drag(c: Option<ClientId>, m: &mouse_event) {
     });
 
     let (inside_selection, on_start, on_end) = window_copy_mouse_in_selection(id, x, y);
-    x = window_copy_cursor_unoffset(id, x, window_copy_view(id).sx);
+    x = window_copy_cursor_unoffset(id, x);
     let Some(sel) = window_copy_with(id, |data, gd| {
         let yg = gd.hsize + y - data.oy;
         // A drag from the first word or line of a word or line selection keeps its kind.
@@ -7876,7 +7916,7 @@ pub fn window_copy_drag_update(c: Option<ClientId>, m: &mouse_event) {
         return;
     };
     let v = window_copy_view(id);
-    let x = window_copy_cursor_unoffset(id, x, v.sx);
+    let x = window_copy_cursor_unoffset(id, x);
     let (old_cx, old_cy) = (v.cx, v.cy);
 
     window_copy_update_cursor(id, x, y);
@@ -8287,7 +8327,6 @@ mod tests {
             2,
             2,
             0,
-            0,
             modekey::MODEKEY_VI,
             &GRID_DEFAULT_CELL,
         );
@@ -8350,7 +8389,6 @@ mod tests {
             sy,
             ex,
             ey,
-            0,
             0,
             modekey::MODEKEY_VI,
             &GRID_DEFAULT_CELL,
@@ -8494,36 +8532,56 @@ mod tests {
         let gd = text_grid(10, &[b"hello wor", b"abc", b"def"]);
         let mut d = copy_data(&gd);
         // No selection.
-        assert_eq!(d.mouse_in_selection(&gd, 0, 1, 0), (false, false, false));
+        assert_eq!(d.mouse_in_selection(&gd, 1, 0), (false, false, false));
         select(&mut d, 2, 0, 5, 0);
         d.cx = 5;
         // On the start, on the end, nearer the start, nearer the end, and outside.
-        assert_eq!(d.mouse_in_selection(&gd, 0, 2, 0), (true, true, false));
-        assert_eq!(d.mouse_in_selection(&gd, 0, 5, 0), (true, false, true));
-        assert_eq!(d.mouse_in_selection(&gd, 0, 3, 0), (true, true, false));
-        assert_eq!(d.mouse_in_selection(&gd, 0, 4, 0), (true, false, true));
-        assert_eq!(d.mouse_in_selection(&gd, 0, 8, 0), (false, false, false));
-        assert_eq!(d.mouse_in_selection(&gd, 0, 3, 2), (false, false, false));
-        // The line numbers move the columns: the start is at 3 + 2 on the screen.
-        assert_eq!(d.mouse_in_selection(&gd, 3, 5, 0), (true, true, false));
+        assert_eq!(d.mouse_in_selection(&gd, 2, 0), (true, true, false));
+        assert_eq!(d.mouse_in_selection(&gd, 5, 0), (true, false, true));
+        assert_eq!(d.mouse_in_selection(&gd, 3, 0), (true, true, false));
+        assert_eq!(d.mouse_in_selection(&gd, 4, 0), (true, false, true));
+        assert_eq!(d.mouse_in_selection(&gd, 8, 0), (false, false, false));
+        assert_eq!(d.mouse_in_selection(&gd, 3, 2), (false, false, false));
+        // The line numbers move the columns: the start is at 3 + 2 on the screen, or at 3 + 1
+        // when the view starts at column 1.
+        d.line_width = 3;
+        assert_eq!(d.mouse_in_selection(&gd, 5, 0), (true, true, false));
+        d.ox = 1;
+        assert_eq!(d.mouse_in_selection(&gd, 4, 0), (true, true, false));
     }
 
     #[test]
     fn the_columns_of_the_text_and_of_the_screen_follow_the_line_numbers() {
         // With no line numbers: the same column.
-        assert_eq!(window_copy_offset(0, 7, 10), 7);
-        assert_eq!(window_copy_unoffset(0, 7, 10), 7);
+        assert_eq!(window_copy_offset(0, 0, 7, 10), 7);
+        assert_eq!(window_copy_unoffset(0, 0, 7), 7);
         // The line numbers are 4 wide, the text has 6 columns.
-        assert_eq!(window_copy_offset(4, 0, 10), 4);
-        assert_eq!(window_copy_offset(4, 5, 10), 9);
-        assert_eq!(window_copy_offset(4, 6, 10), 9);
-        assert_eq!(window_copy_unoffset(4, 3, 10), 0);
-        assert_eq!(window_copy_unoffset(4, 6, 10), 2);
-        assert_eq!(window_copy_unoffset(4, 20, 10), 5);
-        // A screen that is not wider than the numbers has one column of text.
-        assert_eq!(window_copy_offset(4, 0, 4), 4);
-        assert_eq!(window_copy_offset(4, 3, 4), 3);
-        assert_eq!(window_copy_unoffset(4, 9, 4), 0);
+        assert_eq!(window_copy_offset(4, 0, 0, 10), 4);
+        assert_eq!(window_copy_offset(4, 0, 5, 10), 9);
+        assert_eq!(window_copy_offset(4, 0, 6, 10), 9);
+        assert_eq!(window_copy_unoffset(4, 0, 3), 0);
+        assert_eq!(window_copy_unoffset(4, 0, 6), 2);
+        // The view starts at column 3.
+        assert_eq!(window_copy_offset(4, 3, 2, 10), 4);
+        assert_eq!(window_copy_offset(4, 3, 5, 10), 6);
+        assert_eq!(window_copy_unoffset(4, 3, 3), 3);
+        assert_eq!(window_copy_unoffset(4, 3, 6), 5);
+    }
+
+    #[test]
+    fn the_view_moves_to_keep_the_cursor_and_the_right_edge() {
+        // 6 columns of text, line numbers 4 wide. Arguments: ox, cx, right.
+        let pan = |ox, cx, right| window_copy_pan(4, ox, cx, right, 6);
+        assert_eq!(pan(0, 0, 1), 0);
+        assert_eq!(pan(0, 5, 6), 0);
+        // Past the right edge: the view moves by the width of the line numbers, not past cx.
+        assert_eq!(pan(0, 6, 7), 4);
+        assert_eq!(pan(0, 2, 8), 2);
+        // It stays until the cursor moves off the left.
+        assert_eq!(pan(4, 4, 5), 4);
+        assert_eq!(pan(4, 3, 4), 0);
+        // Never more than the width.
+        assert_eq!(pan(9, 30, 31), 4);
     }
 
     #[test]
@@ -8912,10 +8970,6 @@ mod tests {
         assert_eq!(WINDOW_COPY_LINE_NUMBERS_DEFAULT.width(975, 24), 5);
         assert_eq!(WINDOW_COPY_LINE_NUMBERS_ABSOLUTE.width(9998, 1), 6);
         assert_eq!(WINDOW_COPY_LINE_NUMBERS_ABSOLUTE.width(u32::MAX, 24), 11);
-        assert_eq!(window_copy_content_sx(0, 80), 80);
-        assert_eq!(window_copy_content_sx(4, 80), 76);
-        assert_eq!(window_copy_content_sx(80, 80), 1);
-        assert_eq!(window_copy_content_sx(90, 80), 1);
     }
 
     #[test]
@@ -9030,15 +9084,13 @@ mod tests {
         let plan = |numbers, selecting, cursor_line, old, new| {
             window_copy_cursor_redraw(numbers, selecting, cursor_line, old, new, 80)
         };
-        // With line numbers: the cursor only, if it stays on its line and in the text.
+        // With line numbers: the cursor only, if it stays on its line (the view does not move).
         assert_eq!(
             plan(4, false, false, (2, 3), (5, 3)),
             [Some(CursorOnly), None]
         );
         assert_eq!(plan(4, true, false, (2, 3), (5, 3)), [Some(Screen), None]);
         assert_eq!(plan(4, false, false, (2, 3), (2, 4)), [Some(Screen), None]);
-        assert_eq!(plan(4, false, false, (2, 3), (76, 3)), [Some(Screen), None]);
-        assert_eq!(plan(4, false, false, (76, 3), (2, 3)), [Some(Screen), None]);
         // With no line numbers: the lines with a style for the cursor line.
         assert_eq!(
             plan(0, false, true, (2, 3), (2, 4)),

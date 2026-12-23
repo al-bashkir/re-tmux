@@ -29,7 +29,10 @@ pub struct screen_sel {
     pub ex: u32,
     pub ey: u32,
 
+    /// The first column of the screen that can be selected (the line numbers are left of it).
     pub clipx: u32,
+    /// The column of the selection that is shown at `clipx`.
+    pub offx: u32,
 
     pub cell: grid_cell,
 }
@@ -605,10 +608,10 @@ pub fn screen_set_selection(
     ex: u32,
     ey: u32,
     rectangle: u32,
-    clipx: u32,
     modekeys: modekey,
     gc: &grid_cell,
 ) {
+    let (clipx, offx) = s.sel.as_deref().map_or((0, 0), |sel| (sel.clipx, sel.offx));
     let new = screen_sel {
         hidden: 0,
         rectangle: rectangle as i32,
@@ -618,11 +621,20 @@ pub fn screen_set_selection(
         ex,
         ey,
         clipx,
+        offx,
         cell: *gc,
     };
     match s.sel.as_deref_mut() {
         Some(sel) => *sel = new,
         None => s.sel = Some(Box::new(new)),
+    }
+}
+
+/// Say where the selection is shown: its column `offx` is at the column `clipx` of the screen.
+pub fn screen_set_selection_offset(s: &mut screen, clipx: u32, offx: u32) {
+    if let Some(sel) = s.sel.as_deref_mut() {
+        sel.clipx = clipx;
+        sel.offx = offx;
     }
 }
 
@@ -651,6 +663,7 @@ pub fn screen_check_selection(s: &screen, px: u32, py: u32) -> bool {
     if px < sel.clipx {
         return false;
     }
+    let px = px - sel.clipx + sel.offx;
 
     if sel.rectangle != 0 {
         match sel.sy.cmp(&sel.ey) {
@@ -1048,12 +1061,12 @@ mod tests {
         assert!(screen_set_path(&mut s, b"/p", false));
         screen_push_title(&mut s);
         let gc = GRID_DEFAULT_CELL;
-        screen_set_selection(&mut s, 1, 2, 3, 4, 1, 0, modekey::MODEKEY_VI, &gc);
+        screen_set_selection(&mut s, 1, 2, 3, 4, 1, modekey::MODEKEY_VI, &gc);
         assert!(s.sel.is_some());
         screen_hide_selection(&mut s);
         assert_eq!(s.sel.as_ref().map(|sel| sel.hidden), Some(1));
         // A new selection shows the selection again.
-        screen_set_selection(&mut s, 5, 6, 7, 8, 0, 0, modekey::MODEKEY_VI, &gc);
+        screen_set_selection(&mut s, 5, 6, 7, 8, 0, modekey::MODEKEY_VI, &gc);
         let sel = s.sel.as_ref().unwrap();
         assert_eq!(
             (sel.hidden, sel.rectangle, sel.sx, sel.sy, sel.ex, sel.ey),
@@ -1098,10 +1111,10 @@ mod tests {
             ex,
             ey,
             rectangle,
-            clipx,
             modekeys,
             &GRID_DEFAULT_CELL,
         );
+        screen_set_selection_offset(&mut s, clipx, 0);
         s
     }
 
@@ -1162,6 +1175,10 @@ mod tests {
         // The cells before clipx are out, and a hidden selection has no cell.
         let mut s = selection_screen(0, 1, 9, 1, 0, 4, VI);
         assert_eq!(selected_columns(&s, 1), "....xxxxxx");
+        // The column offx of the selection is at clipx.
+        screen_set_selection(&mut s, 8, 1, 9, 1, 0, VI, &GRID_DEFAULT_CELL);
+        screen_set_selection_offset(&mut s, 4, 6);
+        assert_eq!(selected_columns(&s, 1), "......xx..");
         screen_hide_selection(&mut s);
         assert_eq!(selected_columns(&s, 1), "..........");
         screen_clear_selection(&mut s);
