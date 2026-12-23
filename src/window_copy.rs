@@ -2227,12 +2227,18 @@ fn window_copy_mode_resize(id: ModeId, sx: u32, sy: u32) {
         }
         let mut cy = data.backing.hsize() + data.cy - data.oy;
         let reflow = data.backing.size_x() != sx;
+        let mut mark = (0, 0);
         if reflow {
-            (wx, wy) = grid_wrap_position(data.backing.grid(), cx, cy);
+            let gd = data.backing.grid();
+            // A refresh can shorten history.
+            data.my = data.my.min(gd.hsize + gd.sy - 1);
+            (wx, wy) = grid_wrap_position(gd, cx, cy);
+            mark = grid_wrap_position(gd, data.mx, data.my);
         }
         screen_resize_cursor(&mut data.backing, sx, sy, true, false, false);
         if reflow {
             (cx, cy) = grid_unwrap_position(data.backing.grid(), wx, wy);
+            (data.mx, data.my) = grid_unwrap_position(data.backing.grid(), mark.0, mark.1);
         }
 
         data.cx = cx;
