@@ -827,6 +827,11 @@ fn client_dispatch_wait(msg: &ServerMessage) {
             with_client(|c| c.attached = true);
             let _ = client_send(msgtype::MSG_RESIZE, &[]);
         }
+        msgtype::MSG_HELLO => {
+            if !data.is_empty() {
+                fatalx("bad MSG_HELLO size");
+            }
+        }
         msgtype::MSG_VERSION => {
             if !data.is_empty() {
                 fatalx("bad MSG_VERSION size");

@@ -8,6 +8,7 @@ pub const PROTOCOL_VERSION: i32 = 8;
 pub enum msgtype {
     MSG_ZERO = 0, // TODO rust added so not ub on static init
     MSG_VERSION = 12,
+    MSG_HELLO,
 
     MSG_IDENTIFY_FLAGS = 100,
     MSG_IDENTIFY_TERM,
@@ -63,6 +64,7 @@ impl TryFrom<u32> for msgtype {
         Ok(match value {
             0 => msgtype::MSG_ZERO,
             12 => msgtype::MSG_VERSION,
+            13 => msgtype::MSG_HELLO,
             100 => msgtype::MSG_IDENTIFY_FLAGS,
             101 => msgtype::MSG_IDENTIFY_TERM,
             102 => msgtype::MSG_IDENTIFY_TTYNAME,

@@ -318,7 +318,11 @@ pub fn server_client_create(fd: std::os::fd::OwnedFd) -> ClientId {
 
     let mut cn = client::new(NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed));
     let id = ClientId(cn.id);
-    cn.peer = Some(proc_add_peer(fd, PeerDispatch::ServerClient(id)));
+    let peer = proc_add_peer(fd, PeerDispatch::ServerClient(id));
+    cn.peer = Some(peer);
+    // The first message to a new client. C frees the client if it cannot queue it, which a new
+    // peer cannot fail to do.
+    let _ = proc_send_id(peer, msgtype::MSG_HELLO, None, &[]);
 
     status_init(&mut cn);
 
@@ -3991,6 +3995,7 @@ fn server_client_dispatch_message(id: ClientId, msg: &mut Imsg) {
     };
     // A message which is not valid disconnects the client, the server does not exit.
     let valid = match type_ {
+        msgtype::MSG_HELLO => datalen == 0,
         msgtype::MSG_IDENTIFY_CLIENTPID
         | msgtype::MSG_IDENTIFY_CWD
         | msgtype::MSG_IDENTIFY_ENVIRON
