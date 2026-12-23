@@ -828,7 +828,17 @@ fn server_client_update_scrollbar_hover(c: ClientId, type_: key_code_type, px: i
     }
 }
 
-/// Work out where a position in the window is: pane, scrollbar, border or nowhere.
+/// The position is on a border of the pane: on a control or range of its status line, or else on
+/// the border itself.
+fn server_client_mouse_border(wp: PaneId, px: u32, py: u32) -> key_code_mouse_location {
+    log_debug!("mouse on pane %%{} border", wp.0);
+    window_pane_status_get_range_id(wp, px, py)
+        .map_or(key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER, |sr| {
+            keyc_mouse_location_control(sr.argument)
+        })
+}
+
+/// Work out where a position in the window is: pane, scrollbar, border or control, or nowhere.
 fn server_client_check_mouse_in_pane(
     wp: PaneId,
     px: u32,
@@ -847,6 +857,7 @@ fn server_client_check_mouse_in_pane(
     // Positions are signed (like the ints of C): a border can be at -1.
     let (xoff, yoff) = (geom.xoff, geom.yoff);
     let (psx, psy) = (geom.sx, geom.sy);
+    let border_at = (px, py);
     let (px, py) = (px as i64, py as i64);
     let floating = pane_is_floating_id(wp);
     let separate = w.is_some_and(window_border_type_is_separate_id);
@@ -932,7 +943,7 @@ fn server_client_check_mouse_in_pane(
             && (px == bdr_left || py == yoff - 1 || py == yoff + psy)
         {
             // Floating or separate left, bottom or top border.
-            KEYC_MOUSE_LOCATION_BORDER
+            server_client_mouse_border(wp, border_at.0, border_at.1)
         } else {
             // Must be inside the pane.
             KEYC_MOUSE_LOCATION_PANE
@@ -982,7 +993,7 @@ fn server_client_check_mouse_in_pane(
             })
         });
         if border {
-            KEYC_MOUSE_LOCATION_BORDER
+            server_client_mouse_border(wp, border_at.0, border_at.1)
         } else {
             KEYC_MOUSE_LOCATION_NOWHERE
         }
@@ -1460,11 +1471,6 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
 
                 if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
                     log_debug!("mouse {},{} on pane %%{}", x, y, wp.0);
-                } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
-                    if let Some(sr) = window_pane_status_get_range_id(wp, px, py) {
-                        loc = keyc_mouse_location_control(sr.argument);
-                    }
-                    log_debug!("mouse on pane %%{} border", wp.0);
                 } else if matches!(
                     loc,
                     key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_UP
