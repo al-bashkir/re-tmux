@@ -552,6 +552,10 @@ pub fn server_client_lost_id(id: ClientId) {
 
     // The entry is closed, not freed: the client holds a reference to itself until the unref at
     // the end, so it is in the table for all the calls below, and no scope is open.
+    // The panes that this client showed may lose the focus now.
+    if let Some(w) = client_window(id) {
+        window_update_focus_id(w);
+    }
     cmd_wait_for_client_lost(id);
     cmdq_next_in(Some(id));
 
