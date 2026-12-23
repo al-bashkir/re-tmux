@@ -2719,6 +2719,23 @@ pub fn mode_tree_expand_current_id(mode: ModeId) {
     }
 }
 
+/// Close the item on the current line, and build the tree again if it was open.
+pub fn mode_tree_collapse_current_id(mode: ModeId) {
+    let closed = mode_tree_with_mut(mode, |t| {
+        let line = t.line_list.get(t.current as usize);
+        match line.map(|line| line.item) {
+            Some(id) if t.children.get(id).expanded => {
+                t.children.get_mut(id).expanded = false;
+                true
+            }
+            _ => false,
+        }
+    });
+    if closed == Some(true) {
+        mode_tree_build_id(mode);
+    }
+}
+
 /// Make the item with a tag the current one. The result is true if the tree shows the item.
 pub fn mode_tree_set_current_id(mode: ModeId, tag: u64) -> bool {
     mode_tree_with_mut(mode, |t| t.set_current(tag)).unwrap_or(false)
