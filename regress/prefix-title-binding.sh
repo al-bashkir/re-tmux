@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the binding sets the title with select-pane -n
 # Prefix T opens a command prompt for the title of the pane, filled with the
 # current title (tmux 641e75e6e2 "Add T key to change pane title").
 
@@ -17,7 +18,7 @@ fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/nul
 $TMUX new -d -x60 -y10 cat || exit 1
 $TMUX select-pane -T first || exit 1
 
-[ "$($TMUX list-keys -T prefix T)" = 'bind-key  -T prefix T command-prompt -I "#T" { select-pane -T "%%" }' ] ||
+[ "$($TMUX list-keys -T prefix T)" = 'bind-key  -T prefix T command-prompt -I "#T" { select-pane -n -T "%%" }' ] ||
     fail "T binding: $($TMUX list-keys -T prefix T)"
 $TMUX list-keys -N -T prefix | grep -q '^C-b T  *Change the pane title$' || fail "T has no note"
 
