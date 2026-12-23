@@ -42,6 +42,8 @@ struct wait_event_item {
     name: String,
     filter: Option<Vec<u8>>,
     verbose: bool,
+    /// The waiter prints an event: an event that the print makes is not for it.
+    firing: bool,
 }
 
 /// The key of a `wait_event_item`, in the bits of the data of its sink.
@@ -165,16 +167,25 @@ fn cmd_wait_for_event_cb(_name: &str, ep: &event_payload, data: *mut c_void) {
     let Some((item, sink, verbose, filter)) = WAIT_EVENT_ITEMS.with_borrow(|items| {
         items
             .iter()
-            .find(|wei| wei.id == key.0)
+            .find(|wei| wei.id == key.0 && !wei.firing)
             .map(|wei| (wei.item, wei.sink, wei.verbose, wei.filter.clone()))
     }) else {
         return;
     };
 
     if verbose {
+        let set_firing = |firing| {
+            WAIT_EVENT_ITEMS.with_borrow_mut(|items| {
+                if let Some(wei) = items.iter_mut().find(|wei| wei.id == key.0) {
+                    wei.firing = firing;
+                }
+            });
+        };
+        set_firing(true);
         for (name, value) in event_payload_texts(ep) {
             cmdq_print_id!(item, "{}={}", name, String::from_utf8_lossy(&value));
         }
+        set_firing(false);
     }
 
     if let Some(filter) = filter {
@@ -252,6 +263,7 @@ fn cmd_wait_for_event(self_: &cmd, item: CmdqItemId, name: &[u8]) -> cmd_retval 
             name: name.to_string(),
             filter: filter.map(<[u8]>::to_vec),
             verbose: args.has(b'v'),
+            firing: false,
         });
     });
     cmd_retval::CMD_RETURN_WAIT
