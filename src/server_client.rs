@@ -2664,7 +2664,7 @@ pub fn server_client_offer_key(id: ClientId, ev: &key_event, delivered: KeyDeliv
     let message = with_client(id, |c| {
         c.message_string.is_some().then_some(c.message_ignore_keys)
     })
-    .filter(|_| ev.key != keyc::KEYC_MOUSE as u64 || !server_client_is_mouse_move(&ev.m));
+    .filter(|_| key != keyc::KEYC_MOUSE as u64 || !server_client_is_mouse_move(&ev.m));
     if let Some(Some(ignore)) = message {
         if ignore != 0 {
             return true;
