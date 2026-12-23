@@ -1223,10 +1223,10 @@ mod tests {
         assert_eq!(s.title(), b"a#(b)");
 
         assert!(screen_set_path(&mut s, b"/tmp/a\\b\0c", false));
-        assert_eq!(s.path(), Some(&b"/tmp/a\\\\b"[..]));
+        assert_eq!(s.path(), Some(&b"/tmp/a\\b"[..]));
         assert!(!screen_set_path(&mut s, b"\xff", false));
-        assert_eq!(s.path(), Some(&b"/tmp/a\\\\b"[..]));
-        assert_eq!(s.path().unwrap_or_default(), b"/tmp/a\\\\b");
+        assert_eq!(s.path(), Some(&b"/tmp/a\\b"[..]));
+        assert_eq!(s.path().unwrap_or_default(), b"/tmp/a\\b");
     }
 
     // The stack gives the titles back newest first, keeps ten, and a pop on an empty stack does

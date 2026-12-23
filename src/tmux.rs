@@ -341,8 +341,19 @@ pub fn monotonic_ms() -> u64 {
 /// Clean a name or title: None if it is not valid UTF-8, otherwise the non-printable characters
 /// are escaped (so no C0 characters get through). A name from a program (`untrusted`) has every
 /// `#(` changed to `_(`: it runs a command; `#[` is a style and is useful. An empty name is a name.
-/// The name ends at its first NUL.
+/// A backslash is not doubled, so a name that is cleaned again stays. The name ends at its first
+/// NUL.
 pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
+    clean_name_with(name, untrusted, vis_flags::VIS_NOSLASH)
+}
+
+/// `clean_name_bytes` for text of a program that a script can want to decode (a command line, a
+/// program status): a backslash is doubled.
+pub fn clean_name_reversible(name: &[u8]) -> Option<String> {
+    clean_name_with(name, true, vis_flags::empty())
+}
+
+fn clean_name_with(name: &[u8], untrusted: bool, flags: vis_flags) -> Option<String> {
     let name = until_nul(name);
     if !utf8_isvalid(name) {
         return None;
@@ -357,7 +368,11 @@ pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
     }
     let new_name = utf8_stravis(
         &copy,
-        vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+        flags
+            | vis_flags::VIS_OCTAL
+            | vis_flags::VIS_CSTYLE
+            | vis_flags::VIS_TAB
+            | vis_flags::VIS_NL,
     );
     Some(String::from_utf8_lossy(&new_name).into_owned())
 }
@@ -680,8 +695,9 @@ mod tests {
         for untrusted in [false, true] {
             assert_eq!(clean(b"abc", untrusted), Some("abc".into()));
             assert_eq!(clean(b"a#b:c.d", untrusted), Some("a#b:c.d".into()));
-            assert_eq!(clean(b"a\\b", untrusted), Some("a\\\\b".into()));
+            assert_eq!(clean(b"a\\b", untrusted), Some("a\\b".into()));
         }
+        assert_eq!(clean_name_reversible(b"a\\b"), Some("a\\\\b".into()));
     }
 
     // Only #( is changed in an untrusted name: it runs a command. #[ is a style, #{ is not

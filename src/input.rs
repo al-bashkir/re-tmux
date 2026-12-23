@@ -3585,7 +3585,7 @@ fn input_osc_133_command_line(p: &[u8]) -> Option<String> {
         line.push(ch);
         url = rest;
     }
-    crate::tmux::clean_name_bytes(&line, true)
+    crate::tmux::clean_name_reversible(&line)
 }
 
 /// Record the first primary or secondary (`k=s`, `k=c`) prompt marker on a line.
@@ -3717,7 +3717,7 @@ fn input_program_message(value: &[u8]) -> Option<String> {
     if decoded.len() > 2048 || decoded.contains(&0) {
         return None;
     }
-    clean_name_bytes(&decoded, true)
+    clean_name_reversible(&decoded)
 }
 
 /// The status of a report `key=value:...`. `Err` is a report that changes nothing, `Ok(None)` is
@@ -3740,14 +3740,14 @@ fn input_program_status_parse(payload: &[u8]) -> Result<Option<program_status>, 
                 kind = if value.is_empty() || value.len() > 32 {
                     None
                 } else {
-                    clean_name_bytes(value, true)
+                    clean_name_reversible(value)
                 };
             }
             b"app" => {
                 if value.len() > 32 {
                     return Err(());
                 }
-                name = clean_name_bytes(value, true);
+                name = clean_name_reversible(value);
             }
             b"msg" => message = Some(input_program_message(value).ok_or(())?),
             _ => (),

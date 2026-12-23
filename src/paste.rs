@@ -568,7 +568,7 @@ mod tests {
         );
         // A name is cleaned as other names are.
         paste_set_bytes(b"x", Some(b"c\\d")).unwrap();
-        assert_eq!(list(), ["c\\\\d", "a", "b"]);
+        assert_eq!(list(), ["c\\d", "a", "b"]);
     }
 
     #[test]
