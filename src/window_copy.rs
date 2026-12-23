@@ -1700,9 +1700,10 @@ fn window_copy_slider_delta(
 
 impl window_copy_mode_data {
     /// Remember the column of the cursor if the cursor is not at the end of its line, with the
-    /// length of the line (`lastcx`, `lastsx`): a move to other lines goes back to that column.
-    fn note_column(&mut self, gd: &grid) {
-        let ox = grid_line_length(gd, self.cursor_line(gd));
+    /// last column of the line (`lastcx`, `lastsx`): a move to other lines goes back to that
+    /// column. `onemore` is set with emacs keys, where the end is after the text.
+    fn note_column(&mut self, gd: &grid, onemore: bool) {
+        let ox = window_copy_line_limit(gd, self.cursor_line(gd), onemore);
 
         if self.keepflag || self.cx != ox {
             self.lastcx = self.cx;
@@ -1719,11 +1720,11 @@ impl window_copy_mode_data {
     /// After a move of the view or of the cursor: is the cursor past the end of its line, or past
     /// the column that it had before (it must go to the end of the line then)? A rectangle
     /// selection may have the cursor anywhere.
-    fn cursor_past_end(&self, gd: &grid) -> bool {
+    fn cursor_past_end(&self, gd: &grid, onemore: bool) -> bool {
         if self.screen.sel.is_some() && self.rectflag {
             return false;
         }
-        let px = grid_line_length(gd, self.cursor_line(gd));
+        let px = window_copy_line_limit(gd, self.cursor_line(gd), onemore);
         self.follows_end_of_line(px)
     }
 
@@ -1914,8 +1915,9 @@ pub fn window_copy_scroll(wp: PaneId, c: ClientId, my: u32, scroll_exit: bool) {
     let delta = window_copy_slider_delta(sl_mpos, my, tty_oy, yoff, sy, sb_slider_h, offset, size);
 
     // Move pane view around based on delta relative to the cursor, maintaining the selection.
+    let onemore = !window_copy_vi(id);
     let Some(past_end) = window_copy_with(id, |data, gd| {
-        data.note_column(gd);
+        data.note_column(gd, onemore);
         data.cx = data.lastcx;
 
         if delta >= 0 {
@@ -1927,7 +1929,7 @@ pub fn window_copy_scroll(wp: PaneId, c: ClientId, my: u32, scroll_exit: bool) {
         // Don't also drag tail when dragging a scrollbar, it looks weird.
         data.cursordrag = cursordrag::CURSORDRAG_NONE;
 
-        data.cursor_past_end(gd)
+        data.cursor_past_end(gd, onemore)
     }) else {
         return;
     };
@@ -1961,14 +1963,15 @@ pub fn window_copy_pageup(wp: PaneId, half_page: bool) {
 }
 
 fn window_copy_pageup1(id: ModeId, half_page: bool) {
+    let onemore = !window_copy_vi(id);
     let past_end = window_copy_with(id, |data, gd| {
-        data.note_column(gd);
+        data.note_column(gd, onemore);
         data.cx = data.lastcx;
 
         let n = window_copy_page_lines(data.screen.grid().sy, half_page);
         data.view_up(gd, n);
 
-        data.cursor_past_end(gd)
+        data.cursor_past_end(gd, onemore)
     });
 
     if past_end == Some(true) {
@@ -1997,14 +2000,15 @@ pub fn window_copy_pagedown(wp: PaneId, half_page: bool, scroll_exit: bool) {
 /// Move the view down by a page. It gives true, and does no more, if the mode is to end (the view
 /// is at the bottom with `scroll_exit`): the caller ends it.
 fn window_copy_pagedown1(id: ModeId, half_page: bool, scroll_exit: bool) -> bool {
+    let onemore = !window_copy_vi(id);
     let past_end = window_copy_with(id, |data, gd| {
-        data.note_column(gd);
+        data.note_column(gd, onemore);
         data.cx = data.lastcx;
 
         let n = window_copy_page_lines(data.screen.grid().sy, half_page);
         data.view_down(gd.sy, n);
 
-        data.cursor_past_end(gd)
+        data.cursor_past_end(gd, onemore)
     });
 
     if past_end == Some(true) {
@@ -2585,6 +2589,13 @@ fn window_copy_cmd_centre_horizontal(cs: &mut window_copy_cmd_state) -> window_c
 
 fn window_copy_cmd_end_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     window_copy_cursor_move(cs.id, CursorMove::EndOfLine, 0);
+    // The next moves to other lines follow the ends of the lines.
+    window_copy_with(cs.id, |data, _| {
+        if data.screen.sel.is_none() || !data.rectflag {
+            data.lastcx = data.cx;
+            data.lastsx = data.cx;
+        }
+    });
     window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
@@ -6493,11 +6504,12 @@ fn window_copy_cmd_line_numbers_off(cs: &mut window_copy_cmd_state) -> window_co
 
 /// Set or clear the kept column. The column of the cursor now is the one to keep.
 fn window_copy_keep_column_set(id: ModeId, keepflag: bool) {
+    let onemore = !window_copy_vi(id);
     window_copy_with(id, |data, gd| {
         if data.keepflag != keepflag {
             data.keepflag = keepflag;
             data.lastcx = data.cx;
-            data.lastsx = grid_line_length(gd, data.cursor_line(gd));
+            data.lastsx = window_copy_line_limit(gd, data.cursor_line(gd), onemore);
         }
     });
 }
@@ -7456,7 +7468,7 @@ fn window_copy_redraw_cursor_line(id: ModeId, sy: u32) {
 fn window_copy_cursor_fix(id: ModeId, norectsel: bool) {
     if norectsel {
         let v = window_copy_view(id);
-        let px = window_copy_find_length(id, v.line);
+        let px = window_copy_cursor_limit(id, v.line, false);
         if window_copy_with(id, |data, _| data.follows_end_of_line(px)) == Some(true) {
             window_copy_update_cursor(id, px, v.cy);
             if window_copy_update_selection(id, 1, 0) != 0 {
@@ -7488,7 +7500,7 @@ fn window_copy_cursor_fix(id: ModeId, norectsel: bool) {
 /// end of its line, the column and the length of the line are the last ones. It gives the view.
 fn window_copy_cursor_note(id: ModeId) -> CopyView {
     let v = window_copy_view(id);
-    let ox = window_copy_find_length(id, v.line);
+    let ox = window_copy_cursor_limit(id, v.line, false);
     window_copy_with(id, |data, _| {
         if v.norectsel && (data.keepflag || data.cx != ox) {
             data.lastcx = data.cx;
@@ -9193,24 +9205,24 @@ mod tests {
         let mut d = copy_data(&gd);
         // Not at the end of the line: its column and the length are remembered.
         d.cx = 3;
-        d.note_column(&gd);
+        d.note_column(&gd, true);
         assert_eq!((d.lastcx, d.lastsx), (3, 6));
         // At the end of the line: the old column stays.
         d.cx = 6;
-        d.note_column(&gd);
+        d.note_column(&gd, true);
         assert_eq!((d.lastcx, d.lastsx), (3, 6));
         // On the short line: past its end, or at the column after the end of the line before.
         d.cy = 1;
         d.cx = 5;
-        assert!(d.cursor_past_end(&gd));
+        assert!(d.cursor_past_end(&gd, true));
         d.cx = 1;
-        assert!(!d.cursor_past_end(&gd));
+        assert!(!d.cursor_past_end(&gd, true));
         d.cx = 6;
-        assert!(d.cursor_past_end(&gd));
+        assert!(d.cursor_past_end(&gd, true));
         // A rectangle selection lets the cursor stay.
         d.rectflag = true;
         select(&mut d, 0, 0, 1, 1);
-        assert!(!d.cursor_past_end(&gd));
+        assert!(!d.cursor_past_end(&gd, true));
     }
 
     #[test]
