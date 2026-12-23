@@ -1366,6 +1366,7 @@ pub fn redraw_invalidate_scene_id(w: WindowId) {
     with_state(|st| {
         st.windows.with_mut_any(w, |w| {
             w.redraw_scene_generation = w.redraw_scene_generation.wrapping_add(1);
+            w.flags |= window_flag::UPDATEPOINTER;
         })
     });
 }

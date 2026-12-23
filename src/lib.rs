@@ -622,6 +622,7 @@ enum tty_code_code {
     TTYC_SMULX,
     TTYC_SMXX,
     TTYC_SPB,
+    TTYC_SPT,
     TTYC_SXL,
     TTYC_SS,
     TTYC_SWD,
@@ -1795,6 +1796,8 @@ bitflags::bitflags! {
         const ZOOMED = 0x8;
         const WASZOOMED = 0x10;
         const RESIZE = 0x20;
+        /// What is under the mouse may have changed: its pointer shape is set again.
+        const UPDATEPOINTER = 0x40;
     }
 }
 const WINDOW_ALERTFLAGS: window_flag = window_flag::BELL
@@ -2121,6 +2124,7 @@ const MOUSE_MASK_SHIFT: u32 = 4;
 const MOUSE_MASK_META: u32 = 8;
 const MOUSE_MASK_CTRL: u32 = 16;
 const MOUSE_MASK_DRAG: u32 = 32;
+const MOUSE_MASK_MODIFIERS: u32 = MOUSE_MASK_SHIFT | MOUSE_MASK_META | MOUSE_MASK_CTRL;
 
 // Mouse wheel type.
 const MOUSE_WHEEL_UP: u32 = 64;
@@ -2406,6 +2410,10 @@ struct tty {
     mouse_last_x: u32,
     mouse_last_y: u32,
     mouse_last_b: u32,
+    /// The modifiers of the last mouse event; -1 if the position is not known.
+    mouse_last_modifiers: i32,
+    /// The pointer shape that the terminal has, if tmux set one.
+    pointer: Option<Vec<u8>>,
     mouse_drag_flag: i32,
     mouse_drag_status: i32,
     /// Where the drag started.

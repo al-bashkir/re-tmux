@@ -259,6 +259,8 @@ impl tty {
             mouse_last_x: 0,
             mouse_last_y: 0,
             mouse_last_b: 0,
+            mouse_last_modifiers: 0,
+            pointer: None,
             mouse_drag_flag: 0,
             mouse_drag_status: 0,
             mouse_drag_location: key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE,
@@ -717,6 +719,7 @@ pub fn tty_start_tty(c: &mut client) {
     tty.mouse_scrolling_flag = 0;
     tty.mouse_slider_mpos = -1;
     tty.mouse_last_pane = -1;
+    tty.mouse_last_modifiers = -1;
 }
 
 pub fn tty_send_requests(tty: &mut tty) {
@@ -790,6 +793,8 @@ pub fn tty_stop_tty(c: &mut client) {
     }
     tty.flags &= !tty_flags::TTY_STARTED;
 
+    let reset_pointer = tty.pointer.take().is_some();
+
     tty.start_timer.del();
     tty.clipboard_timer.del();
     tty.flags &= !(TTY_WINSIZE_FLAGS | tty_flags::TTY_WINSZAPPLY);
@@ -856,6 +861,9 @@ pub fn tty_stop_tty(c: &mut client) {
     if tty.has(tty_code_code::TTYC_KMOUS) {
         tty_raw(fd, b"\x1b[?1000l\x1b[?1002l\x1b[?1003l");
         tty_raw(fd, b"\x1b[?1006l\x1b[?1005l");
+    }
+    if reset_pointer {
+        tty_raw(fd, &tty.term().string_s(tty_code_code::TTYC_SPT, b""));
     }
     if tty.has(tty_code_code::TTYC_DSBP) {
         tty_raw(fd, tty.term().string(tty_code_code::TTYC_DSBP));
@@ -1199,6 +1207,30 @@ pub fn tty_set_path(tty: &mut tty, path: &[u8]) {
     tty_putcode(tty, tty_code_code::TTYC_FSL);
 }
 
+/// Set the shape of the mouse pointer (OSC 22). The name can come from a format, so only
+/// letters, digits, - and _ go to the terminal.
+pub fn tty_set_pointer(tty: &mut tty, shape: &[u8]) {
+    if !tty.has(tty_code_code::TTYC_SPT)
+        || shape.is_empty()
+        || !shape
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || tty.pointer.as_deref() == Some(shape)
+    {
+        return;
+    }
+    tty.pointer = Some(shape.to_vec());
+    tty_putcode_s(tty, tty_code_code::TTYC_SPT, shape);
+}
+
+/// Give the terminal back its own mouse pointer, if tmux set one.
+pub fn tty_reset_pointer(tty: &mut tty) {
+    if tty.pointer.is_some() {
+        tty_putcode_s(tty, tty_code_code::TTYC_SPT, b"");
+        tty.pointer = None;
+    }
+}
+
 pub fn tty_force_cursor_colour(tty: &mut tty, mut c: i32) {
     if c != -1 {
         c = tty_map_theme_colour(tty, c);
@@ -1363,6 +1395,14 @@ pub fn tty_update_mode(tty: &mut tty, mut mode: mode_flag, s: Option<&screen>) {
             tty_puts_(tty, b"\x1b[?1000h\x1b[?1002h");
         } else if mode.intersects(mode_flag::MODE_MOUSE_STANDARD) {
             tty_puts_(tty, b"\x1b[?1000h");
+        }
+        // The terminal can lose the pointer shape when its mouse modes change.
+        if mode.intersects(ALL_MOUSE_MODES)
+            && tty.has(tty_code_code::TTYC_SPT)
+            && let Some(shape) = tty.pointer.take()
+        {
+            tty_putcode_s(tty, tty_code_code::TTYC_SPT, &shape);
+            tty.pointer = Some(shape);
         }
     }
     tty.mode = mode;

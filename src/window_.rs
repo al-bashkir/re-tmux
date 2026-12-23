@@ -2973,6 +2973,14 @@ pub fn window_pane_set_mode_id(
     0
 }
 
+/// What is under the mouse in the window may have changed.
+pub fn window_set_update_pointer(w: WindowId) {
+    with_state(|st| {
+        st.windows
+            .with_mut_any(w, |win| win.flags |= window_flag::UPDATEPOINTER)
+    });
+}
+
 /// After a mode was set or reset: ask for a redraw of the pane, fix the layout, and redraw the
 /// borders and the status lines that show the pane.
 fn window_pane_mode_redraw(id: PaneId) {
@@ -2989,6 +2997,7 @@ fn window_pane_mode_redraw(id: PaneId) {
         return;
     };
     layout_fix_panes(w, None);
+    window_set_update_pointer(w);
 
     server_redraw_window_borders_id(w);
     server_status_window_id(w);

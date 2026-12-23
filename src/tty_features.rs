@@ -239,11 +239,19 @@ static TTY_FEATURE_PROGRESSBAR: tty_feature = tty_feature::new(
 static TTY_FEATURE_PROGRAMSTATUS: tty_feature =
     tty_feature::new("programstatus", &[], term_flags::TERM_PROGRAMSTATUS);
 
+/// Terminal supports setting the mouse pointer shape with OSC 22.
+static TTY_FEATURE_POINTER_CAPABILITIES: &[&str] = &["Spt=\\E]22;%p1%s\\a"];
+static TTY_FEATURE_POINTER: tty_feature = tty_feature::new(
+    "pointer",
+    TTY_FEATURE_POINTER_CAPABILITIES,
+    term_flags::empty(),
+);
+
 /// Terminal supports UTF-8.
 static TTY_FEATURE_UTF8: tty_feature = tty_feature::new("utf8", &[], term_flags::empty());
 
 /// Available terminal features.
-static TTY_FEATURES: [&tty_feature; 25] = [
+static TTY_FEATURES: [&tty_feature; 26] = [
     &TTY_FEATURE_256,
     &TTY_FEATURE_APPESC,
     &TTY_FEATURE_BPASTE,
@@ -260,6 +268,7 @@ static TTY_FEATURES: [&tty_feature; 25] = [
     &TTY_FEATURE_OSC7,
     &TTY_FEATURE_OVERLINE,
     &TTY_FEATURE_PROGRAMSTATUS,
+    &TTY_FEATURE_POINTER,
     &TTY_FEATURE_PROGRESSBAR,
     &TTY_FEATURE_RECTFILL,
     &TTY_FEATURE_RGB,
@@ -424,15 +433,15 @@ pub fn tty_default_features(enabled: &mut i32, disabled: &mut i32, name: &CStr, 
         entry { name: c"mintty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",appesc,ccolour,cstyle,extkeys,margins,overline,usstyle"), version: 0, },
         entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,usstyle,hyperlinks,progressbar"), version: 0, },
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
-        entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,progressbar"), version: 0, },
-        entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks"), version: 0, },
+        entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,pointer,progressbar"), version: 0, },
+        entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks,pointer"), version: 0, },
         entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,overline,sync,usstyle"), version: 0, },
         entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,margins,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         entry { name: c"Rio", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be
         // disabled so not set it here - they will be added if
         // secondary DA shows VT420.
-        entry { name: c"XTerm", features: concat!(TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus"), version: 0, },
+        entry { name: c"XTerm", features: concat!(TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,pointer"), version: 0, },
     ];
 
     for e in TABLE {

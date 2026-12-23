@@ -2004,6 +2004,12 @@ fn tty_keys_apply(
             c.tty.mouse_last_x = m.x;
             c.tty.mouse_last_y = m.y;
             c.tty.mouse_last_b = m.b;
+            let b = if m.sgr_type != u32::from(b' ') {
+                m.sgr_b
+            } else {
+                m.b
+            };
+            c.tty.mouse_last_modifiers = (b & MOUSE_MASK_MODIFIERS) as i32;
             return m;
         }
         Parsed::Reply(kind) => kind.apply(c, input, effects),

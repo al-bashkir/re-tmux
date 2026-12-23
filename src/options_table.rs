@@ -346,7 +346,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 285 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 288 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -1095,6 +1095,14 @@ pub static OPTIONS_TABLE: [options_table_entry; 285 + cfg!(feature = "utempter")
         ..options_table_entry::const_default()
     },
     options_table_entry {
+        name: "mouse-pointer",
+        type_: options_table_type::OPTIONS_TABLE_FLAG,
+        scope: OPTIONS_TABLE_SESSION,
+        default_num: 0,
+        text: Some("Whether to change the mouse pointer shape on terminals that support it."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
         name: "prefix",
         type_: options_table_type::OPTIONS_TABLE_KEY,
         scope: OPTIONS_TABLE_SESSION,
@@ -1657,6 +1665,14 @@ pub static OPTIONS_TABLE: [options_table_entry; 285 + cfg!(feature = "utempter")
         ..options_table_entry::const_default()
     },
     options_table_entry {
+        name: "copy-mode-pointer-shape",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
+        default_str: Some("xterm"),
+        text: Some("Format of the mouse pointer shape in copy mode."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
         name: "copy-mode-position-format",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
@@ -1956,6 +1972,16 @@ pub static OPTIONS_TABLE: [options_table_entry; 285 + cfg!(feature = "utempter")
         choices: &OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST,
         default_num: PANE_SCROLLBARS_RIGHT as i64,
         text: Some("Pane scrollbar position."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "pointer-shape",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
+        default_str: Some(
+            "#{?#{&&:#{border_side},#{||:#{==:#{mouse_location},Border},#{==:#{mouse_location},SideStatusBorder}}},#{?#{&&:#{pane_floating_flag},#{==:#{border_side},Top}},fleur,#{?#{||:#{==:#{border_side},Left},#{==:#{border_side},Right}},sb_h_double_arrow,sb_v_double_arrow}},#{?#{&&:#{==:#{mouse_location},Pane},#{&&:#{mouse_meta},#{pane_floating_flag}}},fleur,left_ptr}}",
+        ),
+        text: Some("Format of the mouse pointer shape."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

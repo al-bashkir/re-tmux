@@ -536,6 +536,9 @@ pub fn session_set_current_id(s: SessionId, wl: Option<WinlinkId>) -> WindowMove
     }
     session_set_curw_id(s, Some(wl));
     let window = winlink_window(wl);
+    if let Some(window) = window {
+        window_set_update_pointer(window);
+    }
     if options_global_number("focus-events") != 0 {
         if let Some(old_window) = old.and_then(winlink_window) {
             window_update_focus_id(old_window);

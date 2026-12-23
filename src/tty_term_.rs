@@ -72,13 +72,13 @@ impl tty_term_code_entry {
 }
 
 #[rustfmt::skip]
-static TTY_TERM_CODES: [tty_term_code_entry; 238] = const {
-    let mut tmp: [tty_term_code_entry; 238] = [const {
+static TTY_TERM_CODES: [tty_term_code_entry; 239] = const {
+    let mut tmp: [tty_term_code_entry; 239] = [const {
         tty_term_code_entry {
             type_: tty_code_type::None,
             name: c"",
         }
-    }; 238];
+    }; 239];
 
     tmp[tty_code_code::TTYC_ACSC as usize] = tty_term_code_entry::new(tty_code_type::String, c"acsc");
     tmp[tty_code_code::TTYC_AM as usize] = tty_term_code_entry::new(tty_code_type::Flag, c"am");
@@ -310,6 +310,7 @@ static TTY_TERM_CODES: [tty_term_code_entry; 238] = const {
     tmp[tty_code_code::TTYC_SMUL as usize] = tty_term_code_entry::new(tty_code_type::String, c"smul");
     tmp[tty_code_code::TTYC_SMXX as usize] = tty_term_code_entry::new(tty_code_type::String, c"smxx");
     tmp[tty_code_code::TTYC_SPB as usize] = tty_term_code_entry::new(tty_code_type::String, c"Spb");
+    tmp[tty_code_code::TTYC_SPT as usize] = tty_term_code_entry::new(tty_code_type::String, c"Spt");
     tmp[tty_code_code::TTYC_SS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Ss");
     tmp[tty_code_code::TTYC_SWD as usize] = tty_term_code_entry::new(tty_code_type::String, c"Swd");
     tmp[tty_code_code::TTYC_SYNC as usize] = tty_term_code_entry::new(tty_code_type::String, c"Sync");
