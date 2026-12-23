@@ -366,27 +366,29 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         tio,
     );
 
-    // Spawn the initial window.
-    let spec = WindowSpec {
-        item: Some(item),
-        s,
-        wl: None,
-        tc: if detached { None } else { c },
-        name: wname.as_deref().map(str::as_bytes),
-        argv: args.to_vector(),
-        environ: Environ::new(),
-        idx: -1,
-        cwd: value(b'c').map(args_value::as_string),
-        flags: spawn_flags::empty(),
-    };
-    if let Err(cause) = spawn_window_spec(&spec) {
-        session_destroy_id(s, false, "cmd_new_session_exec");
-        cmdq_error_id!(item, "create window failed: {}", cause);
-        return cmd_retval::CMD_RETURN_ERROR;
+    // Spawn the initial window only if there are no windows to share.
+    if sg.is_none() && groupwith.is_none() {
+        let spec = WindowSpec {
+            item: Some(item),
+            s,
+            wl: None,
+            tc: if detached { None } else { c },
+            name: wname.as_deref().map(str::as_bytes),
+            argv: args.to_vector(),
+            environ: Environ::new(),
+            idx: -1,
+            cwd: value(b'c').map(args_value::as_string),
+            flags: spawn_flags::empty(),
+        };
+        if let Err(cause) = spawn_window_spec(&spec) {
+            session_destroy_id(s, false, "cmd_new_session_exec");
+            cmdq_error_id!(item, "create window failed: {}", cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
     }
 
     // If a target session is given, this is to be part of a session group,
-    // so add it to the group and synchronize.
+    // so add it to the group, which gives it the windows.
     if let Some(group) = group {
         let sg = match (sg, groupwith) {
             (Some(sg), _) => sg,
@@ -414,10 +416,6 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             }
         };
         session_group_add_id(&sg, s);
-        session_group_synchronize_to(s);
-        if let Some(idx) = session_winlink_ids(s).next().and_then(winlink_idx) {
-            session_select_id(s, idx);
-        }
     }
     events_fire_session("session-created", s);
 
