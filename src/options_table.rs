@@ -334,7 +334,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 278 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 279 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -1685,6 +1685,14 @@ pub static OPTIONS_TABLE: [options_table_entry; 278 + cfg!(feature = "utempter")
         choices: &OPTIONS_TABLE_COPY_MODE_LINE_NUMBERS_LIST,
         default_num: 0,
         text: Some("Line number mode in copy mode."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "copy-mode-keep-column",
+        type_: options_table_type::OPTIONS_TABLE_FLAG,
+        scope: OPTIONS_TABLE_WINDOW,
+        default_num: 0,
+        text: Some("Keep the cursor column when moving vertically in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

@@ -404,6 +404,7 @@ pub struct window_copy_mode_data {
     modekeys: modekey,
     lineflag: line_sel,  // line selection mode
     rectflag: bool,      // in rectangle copy mode?
+    keepflag: bool,      // keep the column on vertical movement?
     scroll_exit: bool,   // exit on scroll to end?
     hide_position: bool, // hide position marker
     line_numbers: i32,   // 0 off, 1 from option, 2 default
@@ -498,6 +499,7 @@ impl window_copy_mode_data {
             modekeys,
             lineflag: line_sel::LINE_SEL_NONE,
             rectflag: false,
+            keepflag: false,
             scroll_exit: false,
             hide_position: false,
             line_numbers: 1,
@@ -771,7 +773,7 @@ impl window_copy_mode_data {
         }
         let yy = self.cursor_line(gd);
         let limit = window_copy_line_limit(gd, yy, self.rectflag || !vi);
-        if self.cx > limit {
+        if !self.keepflag && self.cx > limit {
             self.cx = limit;
         }
         true
@@ -1386,6 +1388,12 @@ fn window_copy_common_init(id: ModeId) -> bool {
     let modekeys = window_copy_mode_keys(id).expect("invalid modekey");
 
     let mut data = Box::new(window_copy_mode_data::new(screen, modekeys));
+    let window = with_state(|st| st.modes.with_any(id, |wme| wme.pane)).and_then(pane_window_id);
+    data.keepflag = window.is_some_and(|w| {
+        options_read(&[OptionsOwner::Window(w)], |sets| {
+            sets[0].number("copy-mode-keep-column") != 0
+        }) == Some(true)
+    });
     if let Some(searchstr) = searchstr {
         data.searchtype = window_copy::WINDOW_COPY_SEARCHUP;
         data.searchregex = searchregex;
@@ -1696,10 +1704,16 @@ impl window_copy_mode_data {
     fn note_column(&mut self, gd: &grid) {
         let ox = grid_line_length(gd, self.cursor_line(gd));
 
-        if self.cx != ox {
+        if self.keepflag || self.cx != ox {
             self.lastcx = self.cx;
             self.lastsx = ox;
         }
+    }
+
+    /// Does a vertical move put the cursor at the end of a line of the length `px`? Not when the
+    /// column is kept.
+    fn follows_end_of_line(&self, px: u32) -> bool {
+        !self.keepflag && self.cx != px && (self.cx >= self.lastsx || self.cx > px)
     }
 
     /// After a move of the view or of the cursor: is the cursor past the end of its line, or past
@@ -1710,7 +1724,7 @@ impl window_copy_mode_data {
             return false;
         }
         let px = grid_line_length(gd, self.cursor_line(gd));
-        (self.cx >= self.lastsx && self.cx != px) || self.cx > px
+        self.follows_end_of_line(px)
     }
 
     /// Scroll the view `n` lines up, to the older lines. The cursor stays with its text; at the
@@ -3994,7 +4008,7 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 55] = [
     "stop-selection",
 ];
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 108] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 111] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -4258,6 +4272,24 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 108] = [
         args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_jump_to_mark,
+    },
+    window_copy_cmd_table_entry {
+        command: "keep-column-on",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_keep_column_on,
+    },
+    window_copy_cmd_table_entry {
+        command: "keep-column-off",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_keep_column_off,
+    },
+    window_copy_cmd_table_entry {
+        command: "keep-column-toggle",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_keep_column_toggle,
     },
     window_copy_cmd_table_entry {
         command: "line-numbers-on",
@@ -6449,6 +6481,33 @@ fn window_copy_cmd_line_numbers_off(cs: &mut window_copy_cmd_state) -> window_co
     window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
 }
 
+/// Set or clear the kept column. The column of the cursor now is the one to keep.
+fn window_copy_keep_column_set(id: ModeId, keepflag: bool) {
+    window_copy_with(id, |data, gd| {
+        if data.keepflag != keepflag {
+            data.keepflag = keepflag;
+            data.lastcx = data.cx;
+            data.lastsx = grid_line_length(gd, data.cursor_line(gd));
+        }
+    });
+}
+
+fn window_copy_cmd_keep_column_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    window_copy_keep_column_set(cs.id, true);
+    window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+}
+
+fn window_copy_cmd_keep_column_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    window_copy_keep_column_set(cs.id, false);
+    window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+}
+
+fn window_copy_cmd_keep_column_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    let keepflag = window_copy_with(cs.id, |data, _| data.keepflag) == Some(true);
+    window_copy_keep_column_set(cs.id, !keepflag);
+    window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+}
+
 fn window_copy_cmd_line_numbers_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     window_copy_set_line_numbers1(cs.id, !window_copy_line_numbers_active(cs.id), true);
     window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
@@ -6672,8 +6731,15 @@ impl window_copy_mode_data {
     /// Put the cursor at cx,cy. The column is cut to the line, unless a rectangle selection is on:
     /// it may go past the end of the line then, as in vi with virtualedit=block set. `vi` is true
     /// with mode-keys vi. It gives the old position of the cursor.
-    fn set_cursor(&mut self, gd: &grid, vi: bool, mut cx: u32, cy: u32) -> (u32, u32) {
-        if !self.rectflag && cy < self.screen.grid().sy {
+    fn set_cursor(
+        &mut self,
+        gd: &grid,
+        vi: bool,
+        mut cx: u32,
+        cy: u32,
+        keep_column: bool,
+    ) -> (u32, u32) {
+        if !keep_column && !self.rectflag && cy < self.screen.grid().sy {
             let py = (gd.hsize + cy).wrapping_sub(self.oy);
             // C 3.7 still sets allow_onemore from "a rectangle with a selection" here, which is
             // never true: the rectangle case is excluded above.
@@ -6704,9 +6770,14 @@ fn window_copy_move_pane_cursor(id: ModeId) {
 }
 
 pub fn window_copy_update_cursor(id: ModeId, cx: u32, cy: u32) {
+    window_copy_update_cursor_keeping(id, cx, cy, false);
+}
+
+/// Move the cursor of the mode and draw it: with `keep_column` it may be after the end of the line.
+fn window_copy_update_cursor_keeping(id: ModeId, cx: u32, cy: u32, keep_column: bool) {
     let vi = window_copy_vi(id);
     let Some((old, new, selecting, sx)) = window_copy_with(id, |data, gd| {
-        let old = data.set_cursor(gd, vi, cx, cy);
+        let old = data.set_cursor(gd, vi, cx, cy, keep_column);
         (
             old,
             (data.cx, data.cy),
@@ -7313,13 +7384,13 @@ struct CopyView {
     cy: u32,
     oy: u32,
     lastcx: u32,
-    lastsx: u32,
     sely: u32,
     endsely: u32,
     /// The line that the cursor is on in the backing grid.
     line: u32,
     lineflag: Option<line_sel>,
     rectflag: bool,
+    keepflag: bool,
     /// There is no selection, or it is not a rectangle.
     norectsel: bool,
     /// The columns of the screen of the mode.
@@ -7344,12 +7415,12 @@ fn window_copy_view(id: ModeId) -> CopyView {
         cy: data.cy,
         oy: data.oy,
         lastcx: data.lastcx,
-        lastsx: data.lastsx,
         sely: data.sely,
         endsely: data.endsely,
         line: gd.hsize + data.cy - data.oy,
         lineflag: Some(data.lineflag),
         rectflag: data.rectflag,
+        keepflag: data.keepflag,
         norectsel: data.screen.sel.is_none() || !data.rectflag,
         sx: data.screen.grid().sx,
         sy: data.screen.grid().sy,
@@ -7376,7 +7447,7 @@ fn window_copy_cursor_fix(id: ModeId, norectsel: bool) {
     if norectsel {
         let v = window_copy_view(id);
         let px = window_copy_find_length(id, v.line);
-        if (v.cx >= v.lastsx && v.cx != px) || v.cx > px {
+        if window_copy_with(id, |data, _| data.follows_end_of_line(px)) == Some(true) {
             window_copy_update_cursor(id, px, v.cy);
             if window_copy_update_selection(id, 1, 0) != 0 {
                 window_copy_redraw_lines(id, window_copy_view(id).cy, 1);
@@ -7409,7 +7480,7 @@ fn window_copy_cursor_note(id: ModeId) -> CopyView {
     let v = window_copy_view(id);
     let ox = window_copy_find_length(id, v.line);
     window_copy_with(id, |data, _| {
-        if v.norectsel && data.cx != ox {
+        if v.norectsel && (data.keepflag || data.cx != ox) {
             data.lastcx = data.cx;
             data.lastsx = ox;
         }
@@ -7434,7 +7505,7 @@ pub fn window_copy_cursor_up(id: ModeId, scroll_only: i32) {
     if scroll_only != 0 && !window_copy_dragging(id) && window_copy_vi(id) {
         let v = window_copy_view(id);
         if v.cy < v.sy - 1 {
-            window_copy_update_cursor(id, v.cx, v.cy + 1);
+            window_copy_update_cursor_keeping(id, v.cx, v.cy + 1, v.keepflag);
         }
     }
 
@@ -7449,7 +7520,7 @@ pub fn window_copy_cursor_up(id: ModeId, scroll_only: i32) {
         }
     } else {
         if norectsel {
-            window_copy_update_cursor(id, v.lastcx, v.cy - 1);
+            window_copy_update_cursor_keeping(id, v.lastcx, v.cy - 1, v.keepflag);
         } else {
             window_copy_update_cursor(id, v.cx, v.cy - 1);
         }
@@ -7473,7 +7544,7 @@ pub fn window_copy_cursor_down(id: ModeId, scroll_only: i32) {
     if scroll_only != 0 && !window_copy_dragging(id) && window_copy_vi(id) {
         let v = window_copy_view(id);
         if v.cy > 0 {
-            window_copy_update_cursor(id, v.cx, v.cy - 1);
+            window_copy_update_cursor_keeping(id, v.cx, v.cy - 1, v.keepflag);
         }
     }
 
@@ -7489,7 +7560,7 @@ pub fn window_copy_cursor_down(id: ModeId, scroll_only: i32) {
         }
     } else {
         if norectsel {
-            window_copy_update_cursor(id, v.lastcx, v.cy + 1);
+            window_copy_update_cursor_keeping(id, v.lastcx, v.cy + 1, v.keepflag);
         } else {
             window_copy_update_cursor(id, v.cx, v.cy + 1);
         }
@@ -8955,16 +9026,19 @@ mod tests {
         d.cx = 1;
         d.cy = 1;
         // With vi keys the cursor stays on the last character, with emacs keys it may be after it.
-        assert_eq!(d.set_cursor(&gd, true, 9, 0), (1, 1));
+        assert_eq!(d.set_cursor(&gd, true, 9, 0, false), (1, 1));
         assert_eq!((d.cx, d.cy), (2, 0));
-        d.set_cursor(&gd, false, 9, 0);
+        d.set_cursor(&gd, false, 9, 0, false);
         assert_eq!((d.cx, d.cy), (3, 0));
         // A line that is not on the screen is not cut.
-        d.set_cursor(&gd, true, 9, 5);
+        d.set_cursor(&gd, true, 9, 5, false);
         assert_eq!((d.cx, d.cy), (9, 5));
+        // A move that keeps the column is not cut.
+        d.set_cursor(&gd, true, 9, 0, true);
+        assert_eq!((d.cx, d.cy), (9, 0));
         // A rectangle may go past the end of the line.
         d.rectflag = true;
-        d.set_cursor(&gd, true, 9, 0);
+        d.set_cursor(&gd, true, 9, 0, false);
         assert_eq!((d.cx, d.cy), (9, 0));
     }
 
