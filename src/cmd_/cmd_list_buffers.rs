@@ -20,7 +20,7 @@ pub static CMD_LIST_BUFFERS_ENTRY: cmd_entry = cmd_entry {
     alias: Some("lsb"),
 
     args: args_parse::new("F:f:O:r", 0, 0, None),
-    usage: "[-F format] [-f filter] [-O order]",
+    usage: "[-r] [-F format] [-f filter] [-O order]",
 
     flags: cmd_flag::CMD_AFTERHOOK,
     exec: CmdExec::Safe(cmd_list_buffers_exec),

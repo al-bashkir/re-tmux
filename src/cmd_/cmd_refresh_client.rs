@@ -21,7 +21,7 @@ pub static CMD_REFRESH_CLIENT_ENTRY: cmd_entry = cmd_entry {
     alias: Some("refresh"),
 
     args: args_parse::new("A:B:cC:Df:r:F:lLqRSt:U", 0, 1, None),
-    usage: "[-cDlLqRSU][-A pane:state] [-B name:what:format] [-C XxY] [-f flags] [-r pane:report] [-t target-client] [adjustment]",
+    usage: "[-cDlLqRSU] [-A pane:state] [-B name:what:format] [-C XxY] [-f flags] [-r pane:report] [-t target-client] [adjustment]",
 
     flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_CLIENT_TFLAG),
     exec: CmdExec::Safe(cmd_refresh_client_exec),

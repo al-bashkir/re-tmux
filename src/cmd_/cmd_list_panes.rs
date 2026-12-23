@@ -20,7 +20,7 @@ pub static CMD_LIST_PANES_ENTRY: cmd_entry = cmd_entry {
     alias: Some("lsp"),
 
     args: args_parse::new("aF:f:O:rst:", 0, 0, None),
-    usage: "[-asr] [-F format] [-f filter] [-O order][-t target-window]",
+    usage: "[-asr] [-F format] [-f filter] [-O order] [-t target-window]",
 
     target: cmd_entry_flag::new(
         b't',

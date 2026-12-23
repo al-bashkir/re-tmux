@@ -23,7 +23,7 @@ pub static CMD_LIST_WINDOWS_ENTRY: cmd_entry = cmd_entry {
     alias: Some("lsw"),
 
     args: args_parse::new("aF:f:O:rt:", 0, 0, None),
-    usage: "[-ar] [-F format] [-f filter] [-O order][-t target-session]",
+    usage: "[-ar] [-F format] [-f filter] [-O order] [-t target-session]",
 
     target: cmd_entry_flag::new(
         b't',

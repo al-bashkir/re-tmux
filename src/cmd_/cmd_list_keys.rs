@@ -35,7 +35,7 @@ pub static CMD_LIST_KEYS_ENTRY: cmd_entry = cmd_entry {
     alias: Some("lsk"),
 
     args: args_parse::new("1aF:NO:P:rT:", 0, 1, None),
-    usage: "[-1aNr] [-F format] [-O order] [-P prefix-string][-T key-table] [key]",
+    usage: "[-1aNr] [-F format] [-O order] [-P prefix-string] [-T key-table] [key]",
 
     flags: cmd_flag::CMD_STARTSERVER.union(cmd_flag::CMD_AFTERHOOK),
     exec: CmdExec::Safe(cmd_list_keys_exec),
