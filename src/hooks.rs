@@ -85,19 +85,27 @@ struct hooks_data<'a> {
     name: &'a [u8],
     fs: cmd_find_state,
     formats: FormatTree,
-    /// The owner of the options that have the hook, or none to search the state for it.
-    owner: Option<OptionsOwner>,
     client: Option<ClientId>,
     expand: bool,
 }
 
 /// The owner that a hook is found for and the owner of the set that holds its entry. The first
-/// is the one that the data names, or else the first one that has the hook: the options of the
+/// is the one that is given, or else the first one that has the hook: the options of the
 /// session of the state, then those of its pane and then those of the window of its winlink. None
-/// if there is none.
-fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> Option<(OptionsOwner, OptionsOwner)> {
-    if let Some(owner) = hd.owner {
-        let has = options_read(&[owner], |sets| sets[0].find_only(hd.name).is_some())?;
+/// if there is none. A state that is empty or not valid is replaced first: it is then also the
+/// target of the hook commands.
+fn hooks_find(
+    name: &[u8],
+    owner: Option<OptionsOwner>,
+    fs: &mut cmd_find_state,
+) -> Option<(OptionsOwner, OptionsOwner)> {
+    if fs.is_empty() || !fs.is_valid() {
+        let flags = cmd_find_flags::empty();
+        *fs = cmd_find_state::from_nothing(flags).unwrap_or_else(|| cmd_find_state::cleared(flags));
+    }
+
+    if let Some(owner) = owner {
+        let has = options_read(&[owner], |sets| sets[0].find_only(name).is_some())?;
         return has.then_some((owner, owner));
     }
 
@@ -109,7 +117,7 @@ fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> Option<(OptionsOwner, Opt
             fs.wl.filter(|&wl| st.winlinks.contains(wl)),
         )
     });
-    let find = |owner| options_holder(owner, hd.name).map(|holder| (owner, holder));
+    let find = |owner| options_holder(owner, name).map(|holder| (owner, holder));
     find(s.map_or(OptionsOwner::GlobalSession, OptionsOwner::Session))
         .or_else(|| find(OptionsOwner::Pane(wp?)))
         .or_else(|| find(OptionsOwner::Window(winlink_window(wl?)?)))
@@ -150,48 +158,41 @@ fn hooks_insert_one(
 
 /// Parse a hook command. If the data has to be expanded, the value is expanded first with the
 /// state of the hook and the formats of the data.
-fn hooks_parse(
-    hd: &hooks_data,
-    fs: &cmd_find_state,
-    value: &[u8],
-) -> Result<Rc<cmd_list>, Vec<u8>> {
+fn hooks_parse(hd: &hooks_data, value: &[u8]) -> Result<Rc<cmd_list>, Vec<u8>> {
     if !hd.expand {
         return cmd_parse_bytes(value, None);
     }
 
+    let fs = &hd.fs;
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(hd.client, fs.s, fs.wl, fs.wp);
     ft.merge(&hd.formats);
     cmd_parse_bytes(&ft.expand(value), None)
 }
 
-/// Insert commands for a hook (the item is the item that the hook goes after, or none).
-fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
-    let __func__ = "hooks_insert";
-    log_debug!("{}: inserting hook {}", __func__, _b(hd.name));
-
-    let flags = cmd_find_flags::empty();
-    let fs = if hd.fs.is_empty() || !hd.fs.is_valid() {
-        cmd_find_state::from_nothing(flags).unwrap_or_else(|| cmd_find_state::cleared(flags))
-    } else {
-        let mut fs = cmd_find_state::cleared(flags);
-        fs.copy_from(&hd.fs);
-        fs
-    };
-
-    let Some((searched, holder)) = hooks_find(hd, &fs) else {
-        log_debug!("{}: hook {} not found", __func__, _b(hd.name));
-        return;
-    };
+/// Count that a hook ran, in the set that holds its entry.
+fn hooks_fired(holder: OptionsOwner, name: &[u8]) {
     options_write(holder, |set| {
-        if let Some(o) = set.find_only_mut(hd.name) {
+        if let Some(o) = set.find_only_mut(name) {
             o.hook_fired();
         }
     });
+}
+
+/// Insert commands for a hook that `hooks_find` found (the item is the item that the hook goes
+/// after, or none).
+fn hooks_insert(
+    mut item: Option<CmdqItemId>,
+    hd: &hooks_data,
+    (searched, holder): (OptionsOwner, OptionsOwner),
+) {
+    let __func__ = "hooks_insert";
+    log_debug!("{}: inserting hook {}", __func__, _b(hd.name));
+    hooks_fired(holder, hd.name);
 
     let event = item.and_then(cmdq_get_event_id);
     let mut state = cmdq_state::new(
-        Some(&fs),
+        Some(&hd.fs),
         event.as_ref(),
         cmdq_state_flags::CMDQ_STATE_NOHOOKS,
     );
@@ -213,7 +214,7 @@ fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
         return;
     };
     match text {
-        HookText::User(value) => match hooks_parse(hd, &fs, &value) {
+        HookText::User(value) => match hooks_parse(hd, &value) {
             Err(error) => {
                 log_debug!(
                     "{}: can't parse hook {}: {}",
@@ -249,6 +250,26 @@ fn hooks_insert_event(
         return;
     }
 
+    // The target of the payload holds a reference to each of its objects.
+    let flags = cmd_find_flags::empty();
+    let mut fs =
+        event_payload_get_target(ep, flags).unwrap_or_else(|| cmd_find_state::cleared(flags));
+
+    // The hook is found first: most events have no hook, or an empty one, and need no formats.
+    let Some((searched, holder)) = hooks_find(name, owner, &mut fs) else {
+        return;
+    };
+    let empty = !is_user_option_name(name)
+        && options_read(&[searched], |sets| {
+            sets[0]
+                .find_with(name, |o| o.array_values().next().is_none())
+                .unwrap_or(true)
+        }) != Some(false);
+    if empty {
+        hooks_fired(holder, name);
+        return;
+    }
+
     // The payload holds a reference to the client, so the entry is in the table.
     let c = event_payload_get_client(ep, "client");
     let mut ft = FormatTree::new(c, item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
@@ -256,18 +277,15 @@ fn hooks_insert_event(
     ft.add_bytes("hook", name);
     ft.log_debug("hooks_insert_event");
 
-    // The target of the payload holds a reference to each of its objects.
-    let flags = cmd_find_flags::empty();
     let hd = hooks_data {
         name,
-        fs: event_payload_get_target(ep, flags).unwrap_or_else(|| cmd_find_state::cleared(flags)),
+        fs,
         formats: ft,
-        owner,
         client: c,
         expand,
     };
 
-    hooks_insert(item, &hd);
+    hooks_insert(item, &hd, (searched, holder));
 }
 
 /// The name of an event as bytes: the payload has the bytes of the name that was fired, and the
@@ -336,16 +354,17 @@ pub fn hooks_run(item: CmdqItemId, name: impl ByteName) {
     formats.add_bytes("hook", name);
     formats.log_debug("hooks_run");
 
-    let hd = hooks_data {
+    let mut hd = hooks_data {
         name,
         fs: cmdq_get_target_id(item),
         formats,
-        owner: None,
         client: cmdq_get_client_id(item),
         expand: false,
     };
 
-    hooks_insert(Some(item), &hd);
+    if let Some(found) = hooks_find(name, None, &mut hd.fs) {
+        hooks_insert(Some(item), &hd, found);
+    }
 }
 
 /// Free a hook monitor. A monitor that is already freed (or never was) does nothing.
