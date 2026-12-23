@@ -640,8 +640,8 @@ fn format_job_complete(key: &FormatJobKey, job: JobId) {
 }
 
 /// The text of a job for `#(command)`: its last output, expanded. The job starts when the command
-/// is new, when it changed after the expansion, or when the tree has `FORMAT_FORCE`, and at most once
-/// a second. A command ends at its first NUL byte.
+/// is new, when it changed after the expansion, or when the tree has `FORMAT_FORCE` and no job
+/// runs, and at most once a second. A command ends at its first NUL byte.
 fn format_job_get(es: &mut format_expand_state, cmd: &[u8]) -> Vec<u8> {
     let ft = es.ft;
     let cmd = until_nul(cmd);
@@ -670,7 +670,8 @@ fn format_job_get(es: &mut format_expand_state, cmd: &[u8]) -> Vec<u8> {
             fj.expanded = Some(expanded.clone());
             true
         } else {
-            forced
+            // A forced redraw does not stop a job that runs the same command.
+            forced && fj.job.is_none()
         };
 
         if force || (fj.job.is_none() && fj.last != t) {
