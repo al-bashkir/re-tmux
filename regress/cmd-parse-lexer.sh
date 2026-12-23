@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: it accepts an escape that is not a character.
 
 # The lexer of the command parser, for words in a file and in the arguments of
 # tmux: the escapes (\a \b \e \f \n \r \s \t \v \\ \" \' \$, octal \NNN,
@@ -104,7 +105,6 @@ val '"é"' '\303\251'
 val '"AB"' 'AB'
 val '"\U00000041"' 'A'
 val '"\U0001F600"' '\360\237\230\200'
-val '"\U00110000"' '\364\220\200\200'
 val '"é"' '\303\251'
 # The same escapes outside quotes.
 val '\a' '\a'
@@ -140,6 +140,8 @@ err '"\ud800"' 'invalid \u argument'
 err '"\U0000004"' 'invalid \U argument'
 err '"\Uffffffff"' 'invalid \U argument'
 err '"\U0000d800"' 'invalid \U argument'
+err '"\U00110000"' 'invalid \U argument'
+err '"\u0000"' 'invalid \u argument'
 # ~ and ~user.
 root=$(getent passwd root | cut -d: -f6)
 val '~' "$HOME"

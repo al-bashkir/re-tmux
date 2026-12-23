@@ -994,13 +994,6 @@ fn yylex_token(ps: &mut cmd_parse_state, first: u8) -> Option<Vec<u8>> {
 
 /// Do the escape that follows a `\` and add its bytes to `buf`. False for an error.
 fn yylex_token_escape(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
-    #[cfg(not(target_os = "macos"))]
-    const SIZEOF_M: usize = libc::_SC_MB_LEN_MAX as usize;
-
-    // TODO determine a more stable way to get this value on mac
-    #[cfg(target_os = "macos")]
-    const SIZEOF_M: usize = 6; // compiled and printed constant from C
-
     let Some(ch) = yylex_getc(ps) else {
         return false;
     };
@@ -1056,17 +1049,16 @@ fn yylex_token_escape(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
         digits = digits.wrapping_mul(16).wrapping_add(digit);
     }
 
-    let mut m = [0u8; SIZEOF_M];
-    match wcrtomb(digits as i32, &mut m) {
-        Ok(mlen) if mlen > 0 => {
-            buf.extend_from_slice(&m[..mlen]);
-            true
-        }
-        _ => {
-            yyerror!(ps, "invalid \\{} argument", type_);
-            false
-        }
+    // NUL and a code point that is not a character are errors. A character with no width is
+    // kept: `utf8_fromwc` fails for it but gives its bytes.
+    let mut ud = utf8_data::default();
+    if digits == 0 || (utf8_fromwc(digits as i32, &mut ud) != utf8_state::UTF8_DONE && ud.size == 0)
+    {
+        yyerror!(ps, "invalid \\{} argument", type_);
+        return false;
     }
+    buf.extend_from_slice(&ud.data[..ud.size as usize]);
+    true
 }
 
 #[cfg(test)]
