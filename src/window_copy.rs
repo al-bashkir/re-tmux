@@ -809,9 +809,8 @@ impl window_copy_mode_data {
         (grid_line_length(gd, oy), oy)
     }
 
-    /// Put the cursor on the next line of the history that starts a prompt, or the start of the
-    /// output of a command (with `start_output`), going up (`direction` 0) or down. It gives false
-    /// if there is none.
+    /// The next line of the history that starts a prompt, or the output of a command (with
+    /// `start_output`), going up (`direction` 0) or down from the cursor. None if there is none.
     fn cursor_prompt(&self, gd: &grid, direction: i32, start_output: bool) -> Option<u32> {
         let mut line = (gd.hsize - self.oy) + self.cy;
 
