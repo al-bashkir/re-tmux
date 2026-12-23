@@ -1854,7 +1854,6 @@ pub fn tty_clear_pane_line(tty: &mut tty, ctx: &tty_ctx, py: u32, px: u32, nx: u
 
 /// Clamp area position to visible part of pane.
 pub fn tty_clamp_area(
-    tty: &tty,
     ctx: &tty_ctx,
     px: u32,
     py: u32,
@@ -1867,69 +1866,37 @@ pub fn tty_clamp_area(
     rx: &mut u32,
     ry: &mut u32,
 ) -> bool {
-    let xoff = ctx.rxoff + px;
-    let yoff = ctx.ryoff + py;
-
-    if !tty_is_visible(tty, ctx, px, py, nx, ny) {
+    let (Some(columns), Some(rows)) = (
+        tty_clamp_axis(ctx.rxoff, px, nx, ctx.wox, ctx.wsx),
+        tty_clamp_axis(ctx.ryoff, py, ny, ctx.woy, ctx.wsy),
+    ) else {
         return false;
-    }
+    };
 
-    // The columns of the sidebar: xoff is a column of the terminal, rxoff one of the window.
-    let left = ctx.xoff.wrapping_sub(ctx.rxoff);
-
-    if xoff >= ctx.wox && xoff + nx <= ctx.wox + ctx.wsx {
-        // All visible.
-        *i = 0;
-        *x = ctx.xoff + px - ctx.wox;
-        *rx = nx;
-    } else if xoff < ctx.wox && xoff + nx > ctx.wox + ctx.wsx {
-        // Both left and right not visible.
-        *i = ctx.wox - xoff;
-        *x = left;
-        *rx = ctx.wsx;
-    } else if xoff < ctx.wox {
-        // Left not visible.
-        *i = ctx.wox - (ctx.rxoff + px);
-        *x = left;
-        *rx = nx - *i;
-    } else {
-        // Right not visible.
-        *i = 0;
-        *x = (ctx.xoff + px) - ctx.wox;
-        *rx = ctx.wsx - (*x - left);
-    }
-    if *rx > nx {
-        panic!("tty_clamp_area: x too big, {} > {}", *rx, nx);
-    }
-
-    // yoff is in window coordinates; ctx->yoff - ctx->ryoff is the number of status lines above
-    // the window on the terminal.
-    if yoff >= ctx.woy && yoff + ny <= ctx.woy + ctx.wsy {
-        // All visible.
-        *j = 0;
-        *y = ctx.yoff + py - ctx.woy;
-        *ry = ny;
-    } else if yoff < ctx.woy && yoff + ny > ctx.woy + ctx.wsy {
-        // Both top and bottom not visible.
-        *j = ctx.woy.wrapping_sub(yoff);
-        *y = ctx.yoff.wrapping_sub(ctx.ryoff);
-        *ry = ctx.wsy;
-    } else if yoff < ctx.woy {
-        // Top not visible.
-        *j = ctx.woy.wrapping_sub(yoff);
-        *y = ctx.yoff.wrapping_sub(ctx.ryoff);
-        *ry = ny.wrapping_sub(*j);
-    } else {
-        // Bottom not visible.
-        *j = 0;
-        *y = (ctx.yoff + py) - ctx.woy;
-        *ry = (ctx.woy + ctx.wsy).wrapping_sub(yoff);
-    }
-    if *ry > ny {
-        panic!("tty_clamp_area: y too big, {} > {}", *ry, ny);
-    }
+    // ctx.xoff is a column of the terminal and ctx.rxoff one of the window: the difference is
+    // the columns left of the window area. In the same way for the status lines above it.
+    (*i, *x, *rx) = columns;
+    *x = x.wrapping_add(ctx.xoff.wrapping_sub(ctx.rxoff));
+    (*j, *y, *ry) = rows;
+    *y = y.wrapping_add(ctx.yoff.wrapping_sub(ctx.ryoff));
 
     true
+}
+
+/// The visible part of one side of an area of a pane: `n` cells from `p` of a pane at `off` (a
+/// signed number: a pane can start before the window), in a view of `ws` cells from `wo`. It
+/// gives the cells to skip, the position in the view and the length, or None if nothing shows.
+fn tty_clamp_axis(off: u32, p: u32, n: u32, wo: u32, ws: u32) -> Option<(u32, u32, u32)> {
+    let start = i64::from(off.wrapping_add(p) as i32);
+    let first = start.max(i64::from(wo));
+    let last = (start + i64::from(n)).min(i64::from(wo) + i64::from(ws));
+    (first < last).then(|| {
+        (
+            (first - start) as u32,
+            (first - i64::from(wo)) as u32,
+            (last - first) as u32,
+        )
+    })
 }
 
 /// Clear an area, adjusting to visible part of pane.
@@ -2027,7 +1994,7 @@ pub fn tty_clear_pane_area(
     let mut ry: u32 = 0;
 
     if tty_clamp_area(
-        tty, ctx, px, py, nx, ny, &mut i, &mut j, &mut x, &mut y, &mut rx, &mut ry,
+        ctx, px, py, nx, ny, &mut i, &mut j, &mut x, &mut y, &mut rx, &mut ry,
     ) {
         tty_clear_area(tty, ctx, y, ry, x, rx, bg);
     }
@@ -2791,7 +2758,7 @@ pub fn tty_cmd_sixelimage(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     };
     log_debug!("tty_cmd_sixelimage: image is {sx}x{sy}");
     if !tty_clamp_area(
-        tty, ctx, cx, cy, sx, sy, &mut i, &mut j, &mut x, &mut y, &mut rx, &mut ry,
+        ctx, cx, cy, sx, sy, &mut i, &mut j, &mut x, &mut y, &mut rx, &mut ry,
     ) {
         return;
     }
@@ -4283,6 +4250,58 @@ mod tests {
         assert!(!clamp(0, 20));
         assert!(clamp(5, 15));
         assert_eq!((i, x, rx, ry), (0, 0, 15, 0));
+    }
+
+    /// An area that starts inside the window has the numbers of the four cases that C has for
+    /// each side; one that starts before the window shows its visible part.
+    #[test]
+    fn an_area_of_a_pane_is_clamped_to_the_view() {
+        // (skip, position, length) of C for an area from `start` of `n` cells.
+        fn c_form(start: u32, n: u32, wo: u32, ws: u32) -> (u32, u32, u32) {
+            if start >= wo && start + n <= wo + ws {
+                (0, start - wo, n)
+            } else if start < wo && start + n > wo + ws {
+                (wo - start, 0, ws)
+            } else if start < wo {
+                (wo - start, 0, n - (wo - start))
+            } else {
+                (0, start - wo, ws - (start - wo))
+            }
+        }
+        for (wo, ws) in [(0, 40), (7, 20)] {
+            for start in 0..60 {
+                for n in 1..50 {
+                    let visible = start + n > wo && start < wo + ws;
+                    assert_eq!(
+                        tty_clamp_axis(start, 0, n, wo, ws),
+                        visible.then(|| c_form(start, n, wo, ws)),
+                        "{start} {n} {wo} {ws}"
+                    );
+                }
+            }
+        }
+        // A pane at -5: the sums wrap.
+        let off = -5_i32 as u32;
+        assert_eq!(tty_clamp_axis(off, 0, 10, 0, 40), Some((5, 0, 5)));
+        assert_eq!(tty_clamp_axis(off, 2, 10, 0, 40), Some((3, 0, 7)));
+        assert_eq!(tty_clamp_axis(off, 0, 60, 0, 40), Some((5, 0, 40)));
+        assert_eq!(tty_clamp_axis(off, 0, 5, 0, 40), None);
+
+        // The sidebar and the status lines are before the window area on the terminal.
+        let ctx = tty_ctx {
+            rxoff: off,
+            xoff: (-5_i32 + 26) as u32,
+            ryoff: 3,
+            yoff: 4,
+            wsx: 40,
+            wsy: 10,
+            ..tty_ctx::default()
+        };
+        let [mut i, mut j, mut x, mut y, mut rx, mut ry] = [0; 6];
+        assert!(tty_clamp_area(
+            &ctx, 0, 0, 10, 20, &mut i, &mut j, &mut x, &mut y, &mut rx, &mut ry,
+        ));
+        assert_eq!((i, j, x, y, rx, ry), (5, 0, 26, 4, 5, 7));
     }
 
     /// A tty that stops while a synchronized update is open (a redraw is deferred) ends the update:
