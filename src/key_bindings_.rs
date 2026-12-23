@@ -17,13 +17,15 @@ use std::rc::Rc;
 
 use crate::*;
 
+// `run -C` expands and parses this text, and the menu expands it again: session names are quoted
+// for both (q/s and q/e), and the rename prompt gets its name only when it opens.
 macro_rules! DEFAULT_SESSION_MENU {
     () => {
         concat!(
-            " #{S/t:#{?#{&&:#{<:#{loop_index},6},#{!:#{session_active}}},'Switch To #[underscore]#{session_name}' '' {switch-client -t=#{session_id}#} ,}}",
+            " #{S/t:#{?#{&&:#{<:#{loop_index},6},#{!:#{session_active}}},'Switch To #[underscore]'#{q/s;q/e:session_name} '' {switch-client -t=#{session_id}#} ,}}",
             " ''",
             " 'Renumber' 'N' {move-window -r}",
-            " 'Rename' 'r' {command-prompt -I '#S' {rename-session -- '%%'}}",
+            " 'Rename' 'r' {command-prompt -I '####S' {rename-session -- '%%'}}",
             " 'Detach' 'd' {detach-client}",
             " ''",
             " 'New Session' 's' {new-session}",
@@ -816,8 +818,8 @@ pub fn key_bindings_init() {
         /* Mouse wheel up on status line. */
         "bind -n WheelUpStatus { previous-window }",
         /* Mouse button 3 down on status left. */
-        concat!("bind -n MouseDown3StatusLeft { run -C \"display-menu -t= -xM -yW -T '#[align=centre]#{session_name}' ", DEFAULT_SESSION_MENU!(), "\" }"),
-        concat!("bind -n M-MouseDown3StatusLeft { run -C \"display-menu -t= -xM -yW -T '#[align=centre]#{session_name}' ", DEFAULT_SESSION_MENU!(), "\" }"),
+        concat!("bind -n MouseDown3StatusLeft { run -C \"display-menu -t= -xM -yW -T '#[align=centre]'#{q/s;q/e:session_name} ", DEFAULT_SESSION_MENU!(), "\" }"),
+        concat!("bind -n M-MouseDown3StatusLeft { run -C \"display-menu -t= -xM -yW -T '#[align=centre]'#{q/s;q/e:session_name} ", DEFAULT_SESSION_MENU!(), "\" }"),
         /* Mouse button 3 down on status line. */
         concat!( "bind -n MouseDown3Status { display-menu -t= -xW -yW -T '#[align=centre]#{window_index}:#{window_name}' ", DEFAULT_WINDOW_MENU!(), "}"),
         concat!( "bind -n M-MouseDown3Status { display-menu -t= -xW -yW -T '#[align=centre]#{window_index}:#{window_name}' ", DEFAULT_WINDOW_MENU!(), "}"),
