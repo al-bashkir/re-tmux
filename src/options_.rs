@@ -2070,7 +2070,10 @@ pub fn options_changed(name: impl ByteName) {
         }
     }
 
-    if name == "cursor-colour" || name == "cursor-style" {
+    if matches!(
+        name,
+        "cursor-colour" | "cursor-style" | "copy-mode-cursor-colour" | "copy-mode-cursor-style"
+    ) {
         for wp in all_pane_ids() {
             window_pane_default_cursor_id(wp);
         }

@@ -45,6 +45,16 @@ static OPTIONS_TABLE_CURSOR_STYLE_LIST: [&str; 7] = [
     "blinking-bar",
     "bar",
 ];
+static OPTIONS_TABLE_COPY_CURSOR_STYLE_LIST: [&str; 8] = [
+    "inherit",
+    "default",
+    "blinking-block",
+    "block",
+    "blinking-underline",
+    "underline",
+    "blinking-bar",
+    "bar",
+];
 static OPTIONS_TABLE_PANE_SCROLLBARS_LIST: [&str; 4] = ["off", "modal", "on", "auto-hide"];
 static OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST: [&str; 2] = ["right", "left"];
 static OPTIONS_TABLE_PANE_STATUS_LIST: [&str; 5] =
@@ -73,11 +83,12 @@ static OPTIONS_TABLE_COPY_MODE_LINE_NUMBERS_LIST: [&str; 5] =
 
 #[rustfmt::skip]
 /// Map of name conversions.
-pub static OPTIONS_OTHER_NAMES: [options_name_map; 7] = [
+pub static OPTIONS_OTHER_NAMES: [options_name_map; 8] = [
     options_name_map::new("display-panes-color", "display-panes-colour"),
     options_name_map::new("display-panes-active-color", "display-panes-active-colour"),
     options_name_map::new("clock-mode-color", "clock-mode-colour"),
     options_name_map::new("cursor-color", "cursor-colour"),
+    options_name_map::new("copy-mode-cursor-color", "copy-mode-cursor-colour"),
     options_name_map::new("prompt-cursor-color", "prompt-cursor-colour"),
     options_name_map::new("prompt-command-cursor-color", "prompt-command-cursor-colour"),
     options_name_map::new("pane-colors", "pane-colours"),
@@ -335,7 +346,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 282 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 284 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -1595,6 +1606,24 @@ pub static OPTIONS_TABLE: [options_table_entry; 282 + cfg!(feature = "utempter")
         default_num: 1000,
         unit: Some("milliseconds"),
         text: Some("Time for which 'display-panes' should show pane numbers."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "copy-mode-cursor-colour",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some(""),
+        text: Some("Colour of the cursor in copy mode."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "copy-mode-cursor-style",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_WINDOW,
+        choices: &OPTIONS_TABLE_COPY_CURSOR_STYLE_LIST,
+        default_num: 0,
+        text: Some("Style of the cursor in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

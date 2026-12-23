@@ -4742,11 +4742,17 @@ pub fn window_pane_buffer(id: PaneId) -> Option<PaneBuffer> {
     })
 }
 
-/// Set the cursor of the screen that a pane shows to the default of its options (the options are read
-/// first). Do nothing if the pane is gone.
+/// Set the cursor of the screen that a pane shows to the default of its options, or to the copy
+/// mode cursor of its window in copy and view mode (the options are read first). Do nothing if the
+/// pane is gone.
 pub fn window_pane_default_cursor_id(id: PaneId) {
     // The options are read before the screen is borrowed: the screen can be in the pane.
-    let Some(cursor) = screen_default_cursor(OptionsOwner::Pane(id)) else {
+    let cursor = if window_pane_mode_id(id) == WINDOW_PANE_NO_MODE {
+        screen_default_cursor(OptionsOwner::Pane(id))
+    } else {
+        pane_window_id(id).and_then(screen_copy_cursor)
+    };
+    let Some(cursor) = cursor else {
         return;
     };
     with_state(|st| {

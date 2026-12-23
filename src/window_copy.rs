@@ -1388,11 +1388,13 @@ fn window_copy_common_init(id: ModeId) -> bool {
     };
 
     let mut screen = screen_new(sx, sy, 0);
-    screen_set_default_cursor(&mut screen, OptionsOwner::GlobalWindow);
+    let window = with_state(|st| st.modes.with_any(id, |wme| wme.pane)).and_then(pane_window_id);
+    if let Some(cursor) = window.and_then(screen_copy_cursor) {
+        screen_apply_default_cursor(&mut screen, cursor);
+    }
     let modekeys = window_copy_mode_keys(id).expect("invalid modekey");
 
     let mut data = Box::new(window_copy_mode_data::new(screen, modekeys));
-    let window = with_state(|st| st.modes.with_any(id, |wme| wme.pane)).and_then(pane_window_id);
     data.keepflag = window.is_some_and(|w| {
         options_read(&[OptionsOwner::Window(w)], |sets| {
             sets[0].number("copy-mode-keep-column") != 0

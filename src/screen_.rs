@@ -306,6 +306,31 @@ pub fn screen_set_default_cursor(s: &mut screen, owner: OptionsOwner) {
     }
 }
 
+/// The cursor of copy mode and view mode: the default cursor of the global window options, then
+/// `copy-mode-cursor-colour` and `copy-mode-cursor-style` of the window. None if the window is gone.
+pub fn screen_copy_cursor(window: WindowId) -> Option<DefaultCursor> {
+    let mut cursor = screen_default_cursor(OptionsOwner::GlobalWindow)?;
+    let owner = OptionsOwner::Window(window);
+    let (colour, style) = options_read(&[owner], |sets| {
+        (
+            !sets[0].string("copy-mode-cursor-colour").is_empty(),
+            options_get_number___::<i32>(sets[0], "copy-mode-cursor-style"),
+        )
+    })?;
+    if colour {
+        let ft = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
+        let sy = options_style(owner, "copy-mode-cursor-colour", Some(ft.tree()))?;
+        let mut gc = GRID_DEFAULT_CELL;
+        style_add_style(&mut gc, &sy.unwrap_or(STYLE_DEFAULT));
+        cursor.colour = gc.fg;
+    }
+    // The first choice is "inherit": the others are those of cursor-style.
+    if style != 0 {
+        cursor.style = style - 1;
+    }
+    Some(cursor)
+}
+
 /// Set screen cursor style and mode.
 pub fn screen_set_cursor_style(style: u32, cstyle: &mut screen_cursor_style, mode: &mut mode_flag) {
     match style {
