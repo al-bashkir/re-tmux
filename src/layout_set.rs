@@ -517,10 +517,10 @@ fn layout_set_tiled(w: WindowId) {
         }
     }
 
-    // What width and height should they be? A minimum of more columns than the window has cells
-    // for wraps, as the C `u_int` arithmetic does.
-    let width = (wsx.wrapping_sub(columns - 1) / columns).max(PANE_MINIMUM);
-    let height = (wsy.wrapping_sub(rows - 1) / rows).max(PANE_MINIMUM);
+    // What width and height should they be? A window with fewer cells than the borders gets cells
+    // of the minimum size and grows. C wraps the `u_int` there: cells of millions of lines.
+    let width = (wsx.saturating_sub(columns - 1) / columns).max(PANE_MINIMUM);
+    let height = (wsy.saturating_sub(rows - 1) / rows).max(PANE_MINIMUM);
 
     let grid = Grid {
         n,
@@ -530,16 +530,8 @@ fn layout_set_tiled(w: WindowId) {
         height,
         window: (wsx, wsy),
         root: (
-            width
-                .wrapping_add(1)
-                .wrapping_mul(columns)
-                .wrapping_sub(1)
-                .max(wsx),
-            height
-                .wrapping_add(1)
-                .wrapping_mul(rows)
-                .wrapping_sub(1)
-                .max(wsy),
+            (((width + 1) * columns) - 1).max(wsx),
+            (((height + 1) * rows) - 1).max(wsy),
         ),
     };
     with_tree(w, |t| layout_set_grid(t, &panes, &grid, &env));
@@ -625,7 +617,7 @@ fn layout_set_grid(t: &mut LayoutTree, panes: &PaneCells, grid: &Grid, env: &Lay
         if i == columns {
             i -= 1;
         }
-        let used = (i + 1).wrapping_mul(width.wrapping_add(1)).wrapping_sub(1);
+        let used = ((i + 1) * (width + 1)) - 1;
         if wsx <= used {
             continue;
         }
@@ -639,7 +631,7 @@ fn layout_set_grid(t: &mut LayoutTree, panes: &PaneCells, grid: &Grid, env: &Lay
         }
     }
 
-    let used = rows.wrapping_mul(height).wrapping_add(rows).wrapping_sub(1);
+    let used = (rows * height) + rows - 1;
     if wsy > used
         && let Some(last) = last_child(t, root)
     {
