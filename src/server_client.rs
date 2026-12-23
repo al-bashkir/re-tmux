@@ -477,6 +477,14 @@ pub fn server_client_set_session(c: ClientId, s: Option<SessionId>) {
     client_store_session(c, s);
     client_update(c, |c| c.flags |= client_flag::FOCUSED);
 
+    if old.is_none()
+        && s.is_some()
+        && with_client(c, |c| c.tty.flags.intersects(tty_flags::TTY_OPENED)) == Some(true)
+    {
+        client_update(c, |c| c.tty.active_theme = client_theme::THEME_UNKNOWN);
+        server_client_update_theme_colours(c);
+    }
+
     if let Some(w) = old.and_then(session_curw).and_then(winlink_window) {
         window_update_focus_id(w);
     }
@@ -4192,6 +4200,7 @@ pub fn server_client_update_theme_colours(id: ClientId) {
     let option = options_global_number("theme");
     if option == 1 {
         client_update(id, |c| {
+            c.tty.active_theme = client_theme::THEME_UNKNOWN;
             for (i, colour) in c
                 .tty
                 .theme_colours
@@ -4208,9 +4217,6 @@ pub fn server_client_update_theme_colours(id: ClientId) {
     let Some((mut theme, bg)) = with_client(id, |c| (c.tty.theme, c.tty.bg)) else {
         return;
     };
-    let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
-    ft.defaults(Some(id), None, None, None);
-
     // Without a theme report from the terminal, use the theme of its background colour.
     if theme == client_theme::THEME_UNKNOWN {
         theme = colour_totheme(bg);
@@ -4220,6 +4226,19 @@ pub fn server_client_update_theme_colours(id: ClientId) {
         3 => theme = client_theme::THEME_DARK,
         _ => (),
     }
+    if theme == client_theme::THEME_UNKNOWN {
+        theme = client_theme::THEME_DARK;
+    }
+
+    // Set the active theme before the colour options are expanded.
+    let Some(old) = with_client(id, |c| c.tty.active_theme) else {
+        return;
+    };
+    client_update(id, |c| c.tty.active_theme = theme);
+
+    let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+    ft.defaults(Some(id), None, None, None);
+
     for i in 0..COLOUR_THEME_COUNT {
         client_update(id, |c| c.tty.theme_colours[i] = 8);
         let Some(name) = colour_theme_option(i as u32, theme) else {
@@ -4234,6 +4253,17 @@ pub fn server_client_update_theme_colours(id: ClientId) {
         }
         client_update(id, |c| c.tty.theme_colours[i] = colour);
     }
+
+    let attached = with_client(id, |c| {
+        client_session_id(c).is_some() && c.tty.flags.intersects(tty_flags::TTY_OPENED)
+    });
+    if theme != old && attached == Some(true) {
+        if theme == client_theme::THEME_LIGHT {
+            events_fire_client("client-light-theme", id);
+        } else {
+            events_fire_client("client-dark-theme", id);
+        }
+    }
 }
 
 /// A client terminal has reported its theme.
@@ -4242,14 +4272,7 @@ fn server_client_report_theme(id: ClientId, theme: client_theme) {
         return;
     };
 
-    // The theme is set before the event fires: a hook reads it.
-    if theme == client_theme::THEME_LIGHT {
-        client_update(id, |c| c.tty.theme = client_theme::THEME_LIGHT);
-        events_fire_client("client-light-theme", id);
-    } else {
-        client_update(id, |c| c.tty.theme = client_theme::THEME_DARK);
-        events_fire_client("client-dark-theme", id);
-    }
+    client_update(id, |c| c.tty.theme = theme);
 
     // If the theme has changed, update the theme colours and redraw the client.
     if with_client(id, |c| c.tty.theme != old) == Some(true) {

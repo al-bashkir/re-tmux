@@ -1739,6 +1739,16 @@ pub fn format_cb_client_termtype(ft: &format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `client_active_theme`.
+pub fn format_cb_client_active_theme(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| match c.tty.active_theme {
+        client_theme::THEME_DARK => "dark".into(),
+        client_theme::THEME_LIGHT => "light".into(),
+        client_theme::THEME_UNKNOWN => format_table_type::None,
+    })
+    .unwrap_or_default()
+}
+
 /// Callback for `client_theme`.
 pub fn format_cb_client_theme(ft: &format_tree) -> format_table_type {
     ft.with_client(|c| match c.tty.theme {
@@ -3194,6 +3204,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("buffer_name", format_cb_buffer_name),
     format_table_entry::safe("buffer_sample", format_cb_buffer_sample),
     format_table_entry::safe("buffer_size", format_cb_buffer_size),
+    format_table_entry::safe("client_active_theme", format_cb_client_active_theme),
     format_table_entry::safe("client_activity", format_cb_client_activity),
     format_table_entry::safe("client_cell_height", format_cb_client_cell_height),
     format_table_entry::safe("client_cell_width", format_cb_client_cell_width),

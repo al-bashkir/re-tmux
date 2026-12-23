@@ -102,6 +102,7 @@ pub fn tty_init(c: &mut client) -> Result<(), ()> {
     c.tty = tty {
         name: c.name.clone(),
         theme: old.theme,
+        active_theme: old.active_theme,
         theme_colours: old.theme_colours,
         total_discarded: old.total_discarded,
         cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
@@ -215,6 +216,7 @@ impl tty {
             name: None,
             utf8: false,
             theme: client_theme::THEME_UNKNOWN,
+            active_theme: client_theme::THEME_UNKNOWN,
             theme_colours: [0; COLOUR_THEME_COUNT],
             total_discarded: 0,
             start_timer: Timer::new(),

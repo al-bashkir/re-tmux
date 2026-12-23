@@ -25,11 +25,13 @@ sleep 0.5
 [ "$($TMUX show -gqv @dark)" = yes ] || fail "no hook without a popup"
 $TMUX set -g @dark no
 
+# A hook runs only when the theme changes, so report the other theme.
+$TMUX set-hook -g client-light-theme 'set -g @light yes' || exit 1
 $TMUX display-popup -w 20 -h 5 -E 'sleep 100' &
 sleep 1
-$TMUX2 send-keys -l "$(printf '\033[?997;1n')"
+$TMUX2 send-keys -l "$(printf '\033[?997;2n')"
 sleep 0.5
-[ "$($TMUX show -gqv @dark)" = yes ] || fail "no hook with a popup open"
+[ "$($TMUX show -gqv @light)" = yes ] || fail "no hook with a popup open"
 
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null

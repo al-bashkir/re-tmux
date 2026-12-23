@@ -2318,6 +2318,8 @@ struct tty {
     utf8: bool,
     /// The theme that the terminal of the client reported.
     theme: client_theme,
+    /// The theme that the theme colours are for, unknown with `theme` set to terminal.
+    active_theme: client_theme,
     /// The terminal colour for each theme colour, 8 (default) if none.
     theme_colours: [i32; COLOUR_THEME_COUNT],
     /// The number of bytes that the client lost because it did not keep up (`client_discarded`).
