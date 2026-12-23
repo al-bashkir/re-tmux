@@ -346,7 +346,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 284 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 285 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -2288,6 +2288,11 @@ pub static OPTIONS_TABLE: [options_table_entry; 284 + cfg!(feature = "utempter")
         "Run when a client switches to a dark theme."
     ),
     options_table_hook!("command-error", "", "Run when a command fails."),
+    options_table_hook!(
+        "key-table-changed",
+        "",
+        "Run when a client's key table is changed."
+    ),
     options_table_hook!(
         "marked-pane-changed",
         "",

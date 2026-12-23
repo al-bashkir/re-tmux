@@ -372,19 +372,6 @@ pub fn tty_clipboard_query_id(c: ClientId) {
     with_client_tty(c, tty_clipboard_query);
 }
 
-/// Make a table the key table of a client: the client takes a reference to the new table and gives
-/// up the one of the old table.
-pub fn server_client_replace_key_table_id(c: ClientId, table: KeyTableId) {
-    if with_client(c, |_| ()).is_none() || key_table_name_any(table).is_none() {
-        return;
-    }
-    key_tables_ref(table);
-    if let Some(old) = with_client(c, |c| c.keytable).flatten() {
-        key_tables_unref(old);
-    }
-    with_state(|st| st.clients.with_mut_any(c, |c| c.keytable = Some(table)));
-}
-
 /// Detach a client: it has a session and is not one that never detaches. The client then exits with
 /// the name of its session. A client that is gone does nothing.
 pub fn server_client_detach_id(c: ClientId, msgtype: msgtype) {

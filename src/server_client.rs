@@ -76,21 +76,36 @@ impl MouseDragRelease {
 
 /// Set client key table: the table with this name, or the default key table of the client if
 /// there is no name. The client gives up its old table, takes a reference to the new one and notes
-/// the time of the change in it.
+/// the time of the change in it. A table with another name fires `key-table-changed`.
 pub fn server_client_set_key_table(c: ClientId, name: Option<&[u8]>) {
     let name = name.map_or_else(|| server_client_get_key_table(c), <[u8]>::to_vec);
 
-    if let Some(old) = with_client(c, |c| c.keytable).flatten() {
-        key_tables_unref(old);
-    }
     let table = key_tables_get(&name, true);
-    client_update(c, |c| c.keytable = table);
     if let Some(table) = table {
         key_tables_ref(table);
-        let Some(now) = crate::event_::now() else {
-            fatal("gettimeofday failed");
-        };
-        key_table_touch(table, now);
+    }
+    let old = with_client(c, |c| c.keytable).flatten();
+    let old_name = old.and_then(key_table_name_any);
+    if let Some(old) = old {
+        key_tables_unref(old);
+    }
+    client_update(c, |c| c.keytable = table);
+    let Some(table) = table else {
+        return;
+    };
+    let Some(now) = crate::event_::now() else {
+        fatal("gettimeofday failed");
+    };
+    key_table_touch(table, now);
+
+    let new_name = key_table_name_any(table);
+    if let (Some(old_name), Some(new_name)) = (old_name, new_name)
+        && old_name != new_name
+        && let Some(mut ep) = events_client_payload(c)
+    {
+        event_payload_set_string(&mut ep, "key_table", &new_name);
+        event_payload_set_string(&mut ep, "old_key_table", &old_name);
+        events_fire("key-table-changed", ep);
     }
 }
 

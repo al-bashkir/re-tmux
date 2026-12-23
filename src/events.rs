@@ -233,8 +233,16 @@ pub fn events_pane_payload(wp: PaneId) -> event_payload {
 
 /// Fire a client event.
 pub fn events_fire_client(name: &str, c: ClientId) {
+    if let Some(ep) = events_client_payload(c) {
+        events_fire(name, ep);
+    }
+}
+
+/// The payload of a client event: the client, and its session, window and pane as the target. None
+/// if the client is gone.
+pub fn events_client_payload(c: ClientId) -> Option<event_payload> {
     if !client_exists_any(c) {
-        return;
+        return None;
     }
     let mut ep = event_payload_create();
     let flags = cmd_find_flags::empty();
@@ -266,7 +274,7 @@ pub fn events_fire_client(name: &str, c: ClientId) {
     if let Some(wp) = wp {
         event_payload_set_pane_id(&mut ep, "pane", wp);
     }
-    events_fire(name, ep);
+    Some(ep)
 }
 
 /// Fire a session event.
