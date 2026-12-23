@@ -1,7 +1,8 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the limit of a URI is 1024 bytes there.
 
-# An OSC 8 hyperlink URI of up to 1024 bytes is kept; a longer one is dropped,
-# and the text then has no hyperlink at all (tmux 95719e342d).
+# An OSC 8 hyperlink URI of up to 4096 bytes is kept; a longer one is dropped,
+# and the text then has no hyperlink at all.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -26,15 +27,22 @@ do_test() {
 link_sequence() {
 	printf '\\033]8;;%s\\033\\\\%s\\033]8;;\\033\\\\\\n' "$1" "$2"
 }
-# The URI is 1024 bytes with the prefix; one more byte is too long.
+# The URI is 4096 bytes with the prefix; one more byte is too long.
 PREFIX=https://example.com/?
 uri() { printf '%s%s' "$PREFIX" "$(head -c "$1" /dev/zero | tr '\0' a)"; }
-URI_MAX=$(uri $((1024 - ${#PREFIX})))
-URI_OVER=$(uri $((1025 - ${#PREFIX})))
-URI_HUGE=$(uri 5000)
+URI_MAX=$(uri $((4096 - ${#PREFIX})))
+URI_OVER=$(uri $((4097 - ${#PREFIX})))
+URI_HUGE=$(uri 10000)
 
-do_test "1024 bytes" "$(link_sequence "$URI_MAX" kept)" "$(link_sequence "$URI_MAX" kept)"
-do_test "1025 bytes" "$(link_sequence "$URI_OVER" over)" 'over\n'
-do_test "5000 bytes" "$(link_sequence "$URI_HUGE" huge)" 'huge\n'
+do_test "4096 bytes" "$(link_sequence "$URI_MAX" kept)" "$(link_sequence "$URI_MAX" kept)"
+do_test "4097 bytes" "$(link_sequence "$URI_OVER" over)" 'over\n'
+do_test "10000 bytes" "$(link_sequence "$URI_HUGE" huge)" 'huge\n'
+
+# A style takes a link of this length too, and gives it back.
+$TMUX -f/dev/null new -d 'sleep 100' || exit 1
+$TMUX set -g status-style "link=$URI_MAX" || { echo "style refused"; exit 1; }
+[ "$($TMUX show -gv status-style)" = "link=$URI_MAX" ] ||
+	{ echo "style: wrong value"; exit 1; }
+$TMUX display -p '#{status-style}' >/dev/null || exit 1
 
 exit 0

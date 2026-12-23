@@ -27,7 +27,7 @@ use crate::*;
 /// is this, the oldest link of any set is deleted.
 const MAX_HYPERLINKS: usize = 5000;
 /// The longest URI of a hyperlink, as stored (after `utf8_stravis`), in bytes.
-const MAX_HYPERLINK_URI: usize = 1024;
+pub const MAX_HYPERLINK_URI: usize = 4096;
 /// The most bytes of an internal ID, as stored.
 const MAX_HYPERLINK_ID: usize = 4096;
 
@@ -287,7 +287,7 @@ mod tests {
 
     // One test: the list of all hyperlinks is a global that is not made for threads.
     #[test]
-    fn a_uri_of_1024_bytes_is_kept_and_a_longer_one_is_not() {
+    fn a_uri_of_4096_bytes_is_kept_and_a_longer_one_is_not() {
         assert_ne!(put(&vec![b'a'; MAX_HYPERLINK_URI]), 0);
         assert_eq!(put(&vec![b'a'; MAX_HYPERLINK_URI + 1]), 0);
         assert_eq!(put(&vec![b'a'; 100_000]), 0);
