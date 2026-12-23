@@ -1,8 +1,8 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: 3.8 goes on by characters in a word or line selection.
 
 # copy-mode: a mouse drag that starts in the selection of a word or of a line
-# goes on by characters (the drag moves the nearer end of the selection, as
-# tmux 3.8 does), a drag that starts outside it makes a new selection, and a
+# goes on by words or lines, a drag that starts outside it makes a new selection, and a
 # drag in a copy mode that shows line numbers keeps the place of the text (the
 # numbers are not part of the text); the end of the drag copies the selection.
 
@@ -103,7 +103,7 @@ chk()
 start 2 14
 X select-word
 mouse '\033[<0;16;3M\033[<32;18;3M\033[<32;10;4M\033[<0;10;4m'
-chk "word, in the word" "|line 03 a"
+chk "word, in the word" "defghi|line 03 abc"
 
 # A word is selected; a drag that starts outside it makes a selection by characters.
 start 2 14
@@ -115,7 +115,7 @@ chk "word, outside" "e 04"
 start 3 4
 X select-line
 mouse '\033[<0;7;4M\033[<32;7;5M\033[<32;7;6M\033[<0;7;6m'
-chk "line, in the line" "|line 04 abc defghi|line 0"
+chk "line, in the line" "line 03 abc defghi|line 04 abc defghi|line 05 abc defghi"
 
 # With line numbers the text starts at the right of them.
 $TMUX set -w -t s copy-mode-line-numbers absolute || fail "set line numbers failed"

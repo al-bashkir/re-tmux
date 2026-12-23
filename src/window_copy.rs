@@ -7799,8 +7799,8 @@ pub fn window_copy_start_drag(c: Option<ClientId>, m: &mouse_event) {
     x = window_copy_cursor_unoffset(id, x, window_copy_view(id).sx);
     let Some(sel) = window_copy_with(id, |data, gd| {
         let yg = gd.hsize + y - data.oy;
-        if on_start
-            || on_end
+        // A drag from the first word or line of a word or line selection keeps its kind.
+        if data.selflag == selflag::SEL_CHAR
             || !inside_selection
             || x < data.selrx
             || x > data.endselrx
@@ -7808,6 +7808,8 @@ pub fn window_copy_start_drag(c: Option<ClientId>, m: &mouse_event) {
         {
             data.lineflag = line_sel::LINE_SEL_NONE;
             data.selflag = selflag::SEL_CHAR;
+        } else if data.cursordrag == cursordrag::CURSORDRAG_NONE {
+            data.cursordrag = cursordrag::CURSORDRAG_ENDSEL;
         }
         data.selflag
     }) else {
