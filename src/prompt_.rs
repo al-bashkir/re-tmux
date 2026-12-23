@@ -885,8 +885,19 @@ impl prompt {
         cp
     }
 
+    /// In command mode the cursor is on a character, not after the last one.
+    fn clamp_command_cursor(&mut self) {
+        if self.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)
+            && self.index != 0
+            && self.index >= self.buffer.len()
+        {
+            self.index -= 1;
+        }
+    }
+
     /// The text changed (the `changed:` label of C).
-    fn changed(&self, prefix: u8, result: prompt_key_result, redraw: &mut bool) -> Step {
+    fn changed(&mut self, prefix: u8, result: prompt_key_result, redraw: &mut bool) -> Step {
+        self.clamp_command_cursor();
         *redraw = true;
         Step::Changed {
             incremental: self
@@ -1150,6 +1161,7 @@ impl prompt {
 
             match self.switch_key(key) {
                 Flow::Plain => {
+                    self.clamp_command_cursor();
                     *redraw = true;
                     return Step::Return(handled);
                 }
@@ -1397,6 +1409,7 @@ pub fn prompt_update(id: PromptId, msg: &[u8], input: &[u8]) {
             p.string = cstring(msg);
             p.buffer = buffer_from(&tmp);
             p.index = p.buffer.len();
+            p.clamp_command_cursor();
 
             p.hindex = [0; PROMPT_NTYPES as usize];
             p.closed = false;
@@ -1831,6 +1844,13 @@ pub fn prompt_mouse(
             let mut idx = click_index(&input, target.min(pwidth));
             // A click after the quote indicator is one item further in the buffer.
             if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) && idx > p.index {
+                idx -= 1;
+            }
+            // In command mode a click after the text goes to the last character.
+            if p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)
+                && idx != 0
+                && idx >= p.buffer.len()
+            {
                 idx -= 1;
             }
             if idx == p.index {
@@ -2626,22 +2646,22 @@ mod tests {
         press(&mut p, code::ZERO);
         assert_eq!(p.index, 0);
         press(&mut p, code::DOLLAR);
-        assert_eq!(p.index, 3);
+        // The cursor stays on the last character, and x cuts it.
+        assert_eq!(p.index, 2);
         press(&mut p, code::X);
-        assert_eq!(text(&p), "abc");
+        assert_eq!((text(&p).as_str(), p.index), ("ab", 1));
         press(&mut p, code::ZERO);
         press(&mut p, code::X);
-        assert_eq!(text(&p), "bc");
+        assert_eq!(text(&p), "b");
         // A key that is not a command is dropped.
         press(&mut p, 'z' as key_code);
-        assert_eq!(text(&p), "bc");
-        // D cuts to the end, i leaves the mode.
-        press(&mut p, code::L);
-        press(&mut p, code::D_UPPER);
         assert_eq!(text(&p), "b");
+        // D cuts to the end, i leaves the mode.
+        press(&mut p, code::D_UPPER);
+        assert_eq!(text(&p), "");
         press(&mut p, code::I);
         assert!(!p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE));
-        type_text(&mut p, "x");
+        type_text(&mut p, "bx");
         assert_eq!(text(&p), "bx");
         // C-u in insert mode, S in command mode clear the line.
         press(&mut p, code::U_CTRL);
