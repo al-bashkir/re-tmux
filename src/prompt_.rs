@@ -132,6 +132,9 @@ mod code {
 
 /// What to create a prompt from. The strings end at their first NUL byte, as C strings do.
 pub struct prompt_create_data {
+    /// The client of a prompt of the status line, for its formats. A prompt of a pane or of a
+    /// mode is shared: it has none.
+    pub client: Option<ClientId>,
     /// The target of the prompt (none: no target).
     pub fs: Option<cmd_find_state>,
     pub prompt: Vec<u8>,
@@ -162,6 +165,7 @@ pub struct prompt_create_data {
 impl prompt_create_data {
     pub fn new() -> Self {
         Self {
+            client: None,
             fs: None,
             prompt: Vec::new(),
             input: Vec::new(),
@@ -217,6 +221,8 @@ pub trait PromptCanvas {
 
 #[derive(Clone)]
 pub struct prompt {
+    /// The client of the formats (see `prompt_create_data`); it can be gone.
+    client: Option<ClientId>,
     string: CString,
     buffer: Vec<utf8_data>,
     state: cmd_find_state,
@@ -1287,12 +1293,14 @@ pub fn prompt_set_options_id(pd: &mut prompt_create_data, s: Option<SessionId>) 
     pd.word_separators = text("word-separators");
 }
 
-/// The format tree for a state: the defaults of its objects (none of them: the plain defaults).
-fn prompt_format_for(fs: Option<&cmd_find_state>) -> FormatTree {
-    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
-    match fs {
-        Some(fs) => ft.defaults(None, fs.s, fs.wl, fs.wp),
-        None => ft.defaults(None, None, None, None),
+/// The format tree for the client and the state of the prompt: the defaults of the client and of
+/// the objects of the state (a state that is not valid gives none).
+fn prompt_format(pr: &prompt, flags: format_flags) -> FormatTree {
+    let client = pr.client.filter(|&c| client_exists_any(c));
+    let mut ft = FormatTree::new(client, None, FORMAT_NONE, flags);
+    match pr.state.is_valid().then_some(&pr.state) {
+        Some(fs) => ft.defaults(client, fs.s, fs.wl, fs.wp),
+        None => ft.defaults(client, None, None, None),
     }
     ft
 }
@@ -1306,6 +1314,7 @@ pub fn prompt_create(pd: &prompt_create_data) -> PromptId {
         None => state = cmd_find_state::cleared(cmd_find_flags::empty()),
     }
     let mut pr = Box::new(prompt {
+        client: pd.client,
         string: cstring(&pd.prompt),
         buffer: Vec::new(),
         state,
@@ -1335,7 +1344,7 @@ pub fn prompt_create(pd: &prompt_create_data) -> PromptId {
         complete_width: 0,
     });
 
-    let ft = prompt_format_for(pd.fs.as_ref());
+    let ft = prompt_format(&pr, format_flags::empty());
     let tmp = if pd.flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
         until_nul(&pd.input).to_vec()
     } else {
@@ -1422,17 +1431,12 @@ fn prompt_snapshot(id: PromptId) -> Option<prompt> {
     Some(copy)
 }
 
-/// The format tree for the state of the prompt.
-fn prompt_format(pr: &prompt) -> FormatTree {
-    prompt_format_for(pr.state.is_valid().then_some(&pr.state))
-}
-
 /// Update prompt. The strings end at their first NUL byte.
 pub fn prompt_update(id: PromptId, msg: &[u8], input: &[u8]) {
     let Some(pr) = prompt_snapshot(id) else {
         return;
     };
-    let ft = prompt_format(&pr);
+    let ft = prompt_format(&pr, format_flags::empty());
     let tmp = if pr.flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
         until_nul(input).to_vec()
     } else {
@@ -1569,7 +1573,12 @@ fn prompt_draw_complete(
 
 /// Create the prompt format tree using the current input.
 fn prompt_format_tree(pr: &prompt) -> FormatTree {
-    let mut ft = prompt_format(pr);
+    let flags = if pr.client.is_some() {
+        format_flags::FORMAT_STATUS
+    } else {
+        format_flags::empty()
+    };
+    let mut ft = prompt_format(pr, flags);
     let tmp = buffer_bytes(&pr.buffer);
     ft.add_bytes("prompt_input", &tmp);
 
@@ -2003,6 +2012,7 @@ mod tests {
         let buffer = buffer_from(text.as_bytes());
         let gc = grid_cell::ZERO;
         prompt {
+            client: None,
             string: CString::default(),
             index: buffer.len(),
             buffer,

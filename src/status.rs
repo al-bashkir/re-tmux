@@ -937,7 +937,7 @@ pub fn status_message_redraw(c: ClientId) -> i32 {
 
     let (ax, aw) = status_message_area(c);
 
-    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    let mut ft = FormatTree::new(Some(c), None, FORMAT_NONE, format_flags::FORMAT_STATUS);
     ft.defaults(Some(c), None, None, None);
     let mut gc: grid_cell = GRID_DEFAULT_CELL;
     if !oo.style_apply(&mut gc, c"message-style", &mut ft) {
@@ -1012,6 +1012,7 @@ pub fn status_prompt_set(
 
     let mut pd = prompt_create_data::new();
     prompt_set_options_id(&mut pd, client_flags_and_session(c).and_then(|(_, s)| s));
+    pd.client = Some(c);
     pd.fs = fs;
     pd.prompt = msg.to_vec();
     pd.input = input.to_vec();
