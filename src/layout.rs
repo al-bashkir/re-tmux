@@ -254,6 +254,10 @@ pub(crate) fn layout_window_env(w: WindowId) -> Option<LayoutEnv> {
 /// With separate borders, make the layout of a window big enough (see `LayoutTree::fit`). Return
 /// the root of the whole layout and true if a size changed.
 pub(crate) fn layout_fit(w: WindowId) -> (Option<LayoutCellId>, bool) {
+    // With joined borders there is nothing to fit, and no environment to make.
+    if !window_border_type_is_separate_id(w) {
+        return (layout_unzoomed_root(w), false);
+    }
     match layout_window_env(w) {
         Some(env) => with_tree(w, |t| t.fit(&env)).unwrap_or((None, false)),
         None => (None, false),

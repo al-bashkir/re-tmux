@@ -272,10 +272,12 @@ impl LayoutTree {
         type_: layout_type,
         env: &LayoutEnv,
     ) -> u32 {
-        let floating = self
-            .get(id)
-            .is_some_and(|lc| lc.flags & LAYOUT_CELL_FLOATING != 0);
-        if !env.separate || floating {
+        // The option first: this runs for every cell that is resized.
+        if !env.separate
+            || self
+                .get(id)
+                .is_some_and(|lc| lc.flags & LAYOUT_CELL_FLOATING != 0)
+        {
             return 0;
         }
         let far = if type_ == layout_type::LAYOUT_LEFTRIGHT {
