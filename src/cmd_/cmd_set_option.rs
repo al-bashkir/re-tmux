@@ -188,7 +188,7 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
             };
             set.set_string(&name, false, &command);
         });
-        options_changed(&name);
+        options_changed(&name, owner);
     }
 
     let s = if owner.is_global() { None } else { target.s };
@@ -354,6 +354,6 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         }
     }
 
-    options_changed(&name);
+    options_changed(&name, owner);
     cmd_retval::CMD_RETURN_NORMAL
 }

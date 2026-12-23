@@ -1745,7 +1745,7 @@ fn window_customize_set_option_value(item: &CustomizeItem, value: &[u8]) -> Resu
         hooks_add_event(name);
     }
 
-    options_changed(name);
+    options_changed(name, owner);
     Ok(())
 }
 
@@ -1977,7 +1977,7 @@ impl PromptHandler for AddOptionPrompt {
         if hook {
             hooks_add_event(&name);
         }
-        options_changed(&name);
+        options_changed(&name, owner);
 
         host.refresh();
 
@@ -2185,6 +2185,7 @@ fn window_customize_set_option(
             return;
         };
         options_write(target, |set| set.set_number(name, i64::from(flag == 0)));
+        options_changed(until_nul(name), target);
     } else if let Some(oe) = oe.filter(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_CHOICE) {
         let Some(choice) = options_read(&[target], |sets| sets[0].number(name)) else {
             return;
@@ -2195,6 +2196,7 @@ fn window_customize_set_option(
             choice + 1
         };
         options_write(target, |set| set.set_number(name, choice));
+        options_changed(until_nul(name), target);
     } else {
         let text = window_customize_scope_text_of(scope, fs);
         let space = if !text.is_empty() {
@@ -2329,6 +2331,7 @@ impl PromptHandler for SetOptionPrompt {
 
         if let Some(Err(cause)) = window_customize_set_option_text(item, name, oe, text) {
             mode_tree_message(client, &window_customize_error_text(&cause));
+            return prompt_result::PROMPT_CLOSE;
         }
 
         if item.option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS
@@ -2337,7 +2340,7 @@ impl PromptHandler for SetOptionPrompt {
             hooks_add_event(name);
         }
 
-        options_changed(name);
+        options_changed(name, owner);
         host.refresh();
 
         prompt_result::PROMPT_CLOSE
@@ -2393,7 +2396,7 @@ impl PromptHandler for SetArrayKeyPrompt {
         }
 
         _ = options_unset_found(owner, name, Some(array_key));
-        options_changed(name);
+        options_changed(name, owner);
         host.refresh();
 
         prompt_result::PROMPT_CLOSE
@@ -2683,7 +2686,12 @@ fn window_customize_unset_option(host: Host, data: ItemData, loc: &Located) {
     if item.array_key.is_some() && host.current() == Some(data) {
         mode_tree_up_id(host.mode, false);
     }
-    _ = options_unset_found(owner, &item.name, item.array_key.as_deref());
+    let Some(holder) = options_holder(owner, &item.name) else {
+        return;
+    };
+    if options_unset_found(holder, &item.name, item.array_key.as_deref()).is_ok() {
+        options_changed(until_nul(&item.name), holder);
+    }
 }
 
 fn window_customize_reset_option(loc: &Located) {
@@ -2693,7 +2701,9 @@ fn window_customize_reset_option(loc: &Located) {
     if item.array_key.is_some() {
         return;
     }
-    options_unset_chain(owner, &item.name);
+    if let Some(changed) = options_unset_chain(owner, &item.name) {
+        options_changed(until_nul(&item.name), changed);
+    }
 }
 
 /// What a prompt of a key binding changes.
@@ -2920,8 +2930,6 @@ fn window_customize_change_item(host: Host, data: ItemData) {
         return;
     };
     let item = &loc.item;
-    let name = (item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
-        .then(|| item.name.clone());
 
     match host.change() {
         window_customize_change::WINDOW_CUSTOMIZE_UNSET => match item.type_ {
@@ -2944,9 +2952,6 @@ fn window_customize_change_item(host: Host, data: ItemData) {
             }
             window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => (),
         },
-    }
-    if let Some(name) = name {
-        options_changed(&name);
     }
 }
 
@@ -3107,10 +3112,6 @@ fn window_customize_key(
         let current = host
             .current()
             .and_then(|data| Some((data, host.copy(data)?)));
-        // The option of an item changed.
-        let changed = |item: &CustomizeItem| {
-            options_changed(until_nul(&item.name));
-        };
 
         match u8::try_from(key).ok() {
             Some(b'e') => {
@@ -3141,7 +3142,6 @@ fn window_customize_key(
                         }
                         window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
                             window_customize_set_option(host, client, *data, false, true);
-                            changed(item);
                         }
                     }
                     mode_tree_build_id(host.mode);
@@ -3152,7 +3152,6 @@ fn window_customize_key(
                     && item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
                 {
                     window_customize_set_option(host, client, *data, false, false);
-                    changed(item);
                     mode_tree_build_id(host.mode);
                 }
             }
@@ -3164,7 +3163,6 @@ fn window_customize_key(
                         window_customize_set_environment(host, client, *data, true);
                     } else {
                         window_customize_set_option(host, client, *data, true, false);
-                        changed(item);
                     }
                     mode_tree_build_id(host.mode);
                 }

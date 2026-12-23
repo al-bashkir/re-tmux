@@ -180,12 +180,11 @@ fn alerts_enabled(win: &window, flags: window_flag) -> bool {
         || (flags.intersects(window_flag::SILENCE) && oo.number("monitor-silence") != 0)
 }
 
-pub(crate) fn alerts_reset_all() {
-    for w in all_window_ids() {
-        let secs = with_state(|st| st.windows.with_mut_any(w, alerts_reset));
-        if let Some(secs) = secs {
-            log_debug!("@{} alerts timer reset {}", w.0, secs);
-        }
+/// Start the silence timer of a live window again.
+pub(crate) fn alerts_reset_id(w: WindowId) {
+    let secs = with_state(|st| st.windows.with_mut(w, alerts_reset));
+    if let Some(secs) = secs {
+        log_debug!("@{} alerts timer reset {}", w.0, secs);
     }
 }
 

@@ -2033,9 +2033,9 @@ fn options_fit_window(w: WindowId) {
     }
 }
 
-/// Tell the server that the option `name` changed: the code that depends on an option runs again
-/// (C: `options_push_changes`).
-pub fn options_changed(name: impl ByteName) {
+/// Tell the server that the option `name` changed in the set of `owner`: the code that depends on
+/// an option runs again (C: `options_push_changes`).
+pub fn options_changed(name: impl ByteName, owner: OptionsOwner) {
     // The options that were removed end first, as C ends them when it removes them.
     options_release_removed();
     let bytes = name.byte_name();
@@ -2135,8 +2135,22 @@ pub fn options_changed(name: impl ByteName) {
         redraw_invalidate_all_scenes();
     }
 
+    // Only the windows whose value changed start their timer again.
     if name == "monitor-silence" {
-        alerts_reset_all();
+        match owner {
+            OptionsOwner::GlobalWindow => {
+                for w in all_window_ids() {
+                    let own = options_read(&[OptionsOwner::Window(w)], |sets| {
+                        sets[0].find_only(name).is_some()
+                    });
+                    if own == Some(false) {
+                        alerts_reset_id(w);
+                    }
+                }
+            }
+            OptionsOwner::Window(w) => alerts_reset_id(w),
+            _ => (),
+        }
     }
 
     if name == "window-style" || name == "window-active-style" {
@@ -2315,20 +2329,26 @@ pub fn options_unset_found(
 }
 
 /// Unset an option in the set of this owner and in each of its parents, one after the other (see
-/// `options_remove_or_default_name`): a global set gets the default value.
-pub fn options_unset_chain(owner: OptionsOwner, name: impl ByteName) {
+/// `options_remove_or_default_name`): a global set gets the default value. The result is the last
+/// set that had the option.
+pub fn options_unset_chain(owner: OptionsOwner, name: impl ByteName) -> Option<OptionsOwner> {
     let name = name.byte_name();
+    let mut changed = None;
     let mut next = Some(owner);
     while let Some(owner) = next {
         // A default that is a command is parsed before the write (it reads the aliases).
         let command = options_default_command(name);
         // The cause of an error does not matter here, as in C: only an array key gives one.
         next = options_write(owner, |set| {
+            if set.find_only(name).is_some() {
+                changed = Some(owner);
+            }
             _ = options_remove_or_default_parsed(set, name, None, command);
             set.parent
         })
         .flatten();
     }
+    changed
 }
 
 #[cfg(test)]
