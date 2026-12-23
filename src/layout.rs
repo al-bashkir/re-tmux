@@ -247,7 +247,17 @@ pub(crate) fn layout_window_env(w: WindowId) -> Option<LayoutEnv> {
         sb_width,
         sb_pad,
         pane_sb,
+        separate: window_border_type_is_separate_id(w),
     })
+}
+
+/// With separate borders, make the layout of a window big enough (see `LayoutTree::fit`). Return
+/// the root of the whole layout and true if a size changed.
+pub(crate) fn layout_fit(w: WindowId) -> (Option<LayoutCellId>, bool) {
+    match layout_window_env(w) {
+        Some(env) => with_tree(w, |t| t.fit(&env)).unwrap_or((None, false)),
+        None => (None, false),
+    }
 }
 
 /// The panes of a window in order, each with its cell (if it has one).
@@ -390,6 +400,11 @@ pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) -> bool {
     }
     let root = layout_root(wid);
     let mut changed = false;
+    // Only separate borders need the environment here.
+    let env = window_border_type_is_separate_id(wid)
+        .then(|| layout_window_env(wid))
+        .flatten();
+    let zoomed = window_is_zoomed_id(wid);
 
     for wp in window_pane_ids_of(wid, PaneList::Panes) {
         let Some(lc) = with_state(|st| st.panes.with_any(wp, |p| p.layout_cell)).flatten() else {
@@ -402,23 +417,31 @@ pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) -> bool {
             continue;
         }
 
+        // A mode that fills the zoomed window has no borders.
+        let mut inside = g;
+        if let Some(env) = &env
+            && !(zoomed && pane_mode_fills_window(wp))
+        {
+            read_tree(wid, |t| t.apply_borders(root, lc, env, &mut inside));
+        }
         let Some((old_xoff, old_yoff, old_sx, old_sy)) = with_state(|st| {
             st.panes.with_mut_any(wp, |p| {
                 let old = (p.xoff, p.yoff, p.sx, p.sy);
-                p.xoff = g.xoff;
-                p.yoff = g.yoff;
+                p.xoff = inside.xoff;
+                p.yoff = inside.yoff;
                 old
             })
         }) else {
             continue;
         };
-        let mut sx = g.sx;
-        let mut sy = g.sy;
+        let mut sx = inside.sx;
+        let mut sy = inside.sy;
 
         let status: pane_status =
             pane_status::try_from(window_pane_get_pane_status_id(wp)).unwrap();
         let floating = layout_cell_flags(wid, lc).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0);
-        if !floating && layout_add_horizontal_border(wid, root, lc, status) {
+        // With separate borders the status line is on the border.
+        if env.is_none() && !floating && layout_add_horizontal_border(wid, root, lc, status) {
             if status == pane_status::PANE_STATUS_TOP {
                 with_state(|st| st.panes.with_mut_any(wp, |p| p.yoff += 1));
             }
@@ -645,9 +668,14 @@ pub fn layout_resize_pane_to(wp: PaneId, type_: layout_type, new_size: u32) {
     let Some((w, lc)) = layout_pane_cell(wp) else {
         return;
     };
+    let Some(env) = layout_window_env(w) else {
+        return;
+    };
     let change = read_tree(w, |t| {
         // Find next parent of the same type
         let lc = t.child_of_type(lc, type_)?;
+        // The size of -x and -y is the size inside the borders.
+        let new_size = new_size.wrapping_add(t.separate_borders(t.root(), lc, type_, &env));
 
         // Work out the size adjustment
         let g = t.get(lc)?.g;
@@ -658,9 +686,9 @@ pub fn layout_resize_pane_to(wp: PaneId, type_: layout_type, new_size: u32) {
         };
 
         Some(if t.is_last_tiled(lc) {
-            size as i32 - new_size as i32
+            (size as i32).wrapping_sub(new_size as i32)
         } else {
-            new_size as i32 - size as i32
+            (new_size as i32).wrapping_sub(size as i32)
         })
     })
     .flatten();
@@ -1159,7 +1187,15 @@ mod tests {
         let mut tree = LayoutTree::new();
         let id = tree.create(None);
         tree.set_size(id, sx, sy, 0, 0);
-        tree.split_sizes(id, size, before, type_)
+        let env = LayoutEnv {
+            status: pane_status::PANE_STATUS_OFF,
+            sb_always: false,
+            sb_width: 0,
+            sb_pad: 0,
+            pane_sb: Vec::new(),
+            separate: false,
+        };
+        tree.split_sizes(id, size, before, type_, &env)
     }
 
     #[test]

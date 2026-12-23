@@ -499,17 +499,10 @@ fn layout_parse_apply(
             return Err("size mismatch after applying layout".to_string());
         }
 
-        // The size to resize the window to.
-        Ok(t.takes_part(lc)
-            .then(|| t.get(lc).map(|c| (c.g.sx, c.g.sy)))
-            .flatten())
+        // Is the window resized to the size of the layout?
+        Ok(t.takes_part(lc))
     })
     .unwrap_or_else(|| Err("no such window".to_string()))?;
-
-    // Resize window to the layout size.
-    if let Some((sx, sy)) = resize {
-        layout_resize_window(w, sx, sy);
-    }
 
     // Preserve floating panes for version 1.
     if pctx.version == 1 {
@@ -541,6 +534,11 @@ fn layout_parse_apply(
     layout_assign(w, pctx);
 
     // Update pane attributes.
+    layout_fit(w);
+    // Resize the window to the layout size (with separate borders the layout can have grown).
+    if resize && let Some(g) = layout_cell_geometry(w, lc) {
+        layout_resize_window(w, g.sx, g.sy);
+    }
     layout_fix_offsets(w);
     layout_fix_panes(w, None);
     if pctx.version > 1 {

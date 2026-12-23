@@ -1383,6 +1383,10 @@ enum pane_border_indicator {
     PANE_BORDER_BOTH,
 }
 
+// The choices of the option pane-border-type: joined, separate and separate-active.
+const PANE_BORDER_TYPE_JOINED: i32 = 0;
+const PANE_BORDER_TYPE_SEPARATE_ACTIVE: i32 = 2;
+
 // Mode returned by window_pane_mode function.
 const WINDOW_PANE_NO_MODE: i32 = 0;
 const WINDOW_PANE_COPY_MODE: i32 = 1;

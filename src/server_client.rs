@@ -849,6 +849,7 @@ fn server_client_check_mouse_in_pane(
     let (psx, psy) = (geom.sx, geom.sy);
     let (px, py) = (px as i64, py as i64);
     let floating = pane_is_floating_id(wp);
+    let separate = w.is_some_and(window_border_type_is_separate_id);
 
     let sb_overlay = window_pane_scrollbar_overlay_id(wp);
     let (mut sb_w, sb_pad) = if window_pane_scrollbar_visible_id(wp) {
@@ -902,8 +903,10 @@ fn server_client_check_mouse_in_pane(
         && py != yoff + psy)
         || (yoff == 0 && py < psy)
         || (py >= yoff && py < yoff + psy))
-        && ((sb_pos == PANE_SCROLLBARS_RIGHT && px < xoff + psx + sb_pad + sb_w)
-            || (sb_pos == PANE_SCROLLBARS_LEFT && px < xoff + psx - sb_pad - sb_w))
+        && ((sb_pos == PANE_SCROLLBARS_RIGHT && px >= xoff && px < xoff + psx + sb_pad + sb_w)
+            || (sb_pos == PANE_SCROLLBARS_LEFT
+                && px >= xoff - sb_pad - sb_w
+                && px < xoff + psx - sb_pad - sb_w))
     {
         // Check if in the scrollbar.
         if (sb_pos == PANE_SCROLLBARS_RIGHT
@@ -924,11 +927,11 @@ fn server_client_check_mouse_in_pane(
                 // py > sl_bottom
                 KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
             }
-        } else if floating
-            && window_pane_get_pane_lines_id(wp) != pane_lines::PANE_LINES_NONE
+        } else if (separate
+            || (floating && window_pane_get_pane_lines_id(wp) != pane_lines::PANE_LINES_NONE))
             && (px == bdr_left || py == yoff - 1 || py == yoff + psy)
         {
-            // Floating pane left, bottom or top border.
+            // Floating or separate left, bottom or top border.
             KEYC_MOUSE_LOCATION_BORDER
         } else {
             // Must be inside the pane.
@@ -973,8 +976,8 @@ fn server_client_check_mouse_in_pane(
                 (py >= fyoff - 1
                     && py <= fyoff + fsy
                     && (px == bdr_right
-                        // Floating pane, check left border.
-                        || (floating && px == bdr_left)))
+                        // Also check the left border.
+                        || ((floating || separate) && px == bdr_left)))
                     || (px >= bdr_left && px <= fxoff + fsx && (py == bdr_bottom || py == bdr_top))
             })
         });

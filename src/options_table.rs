@@ -53,6 +53,7 @@ static OPTIONS_TABLE_PANE_BORDER_INDICATORS_LIST: [&str; 4] = ["off", "colour", 
 static OPTIONS_TABLE_PANE_BORDER_LINES_LIST: [&str; 8] = [
     "single", "double", "heavy", "simple", "number", "spaces", "none", "rounded",
 ];
+static OPTIONS_TABLE_PANE_BORDER_TYPE_LIST: [&str; 3] = ["joined", "separate", "separate-active"];
 static OPTIONS_TABLE_MENU_BORDER_LINES_LIST: [&str; 7] = [
     "single", "double", "heavy", "simple", "rounded", "padded", "none",
 ];
@@ -334,7 +335,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 279 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 280 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -1859,6 +1860,17 @@ pub static OPTIONS_TABLE: [options_table_entry; 279 + cfg!(feature = "utempter")
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: Some(","),
         text: Some("Style of the pane status lines."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "pane-border-type",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_WINDOW,
+        choices: &OPTIONS_TABLE_PANE_BORDER_TYPE_LIST,
+        default_num: PANE_BORDER_TYPE_JOINED as i64,
+        text: Some(
+            "How pane borders are drawn: 'joined' shares borders between adjacent panes, 'separate' draws a full border around each pane, 'separate-active' uses the same layout but only draws the border around the active pane.",
+        ),
         ..options_table_entry::const_default()
     },
     options_table_entry {

@@ -500,8 +500,8 @@ fn window_panes_pane_visible(wp: PaneId) -> bool {
         || window_pane_is_visible_id(wp)
 }
 
-/// The place of a pane in the preview as x, y and size. The line for the pane status is taken
-/// off the pane.
+/// The place of a pane in the preview as x, y and size. The separate borders, or else the line
+/// for the pane status, are taken off the pane.
 fn window_panes_get_geometry(
     wp: PaneId,
     root: LayoutCellId,
@@ -512,11 +512,39 @@ fn window_panes_get_geometry(
 ) -> Option<(u32, u32, u32, u32)> {
     let (w, lc) = window_panes_cell(wp)?;
     let g = layout_cell_geometry(w, lc)?;
-    let (x, mut y, sx, mut sy) = window_panes_place(&g, osx, osy, dsx, dsy)?;
+    let pane_w = pane_window_id(wp)?;
+    let separate = window_border_type_is_separate_id(pane_w);
+    // A single pane cannot be zoomed: the screen of the mode is already inside the border of the
+    // pane, so the pane fills it.
+    let zoomed_away =
+        with_state(|st| st.panes.with_any(wp, |p| p.saved_layout_cell.is_some())) == Some(true);
+    if !zoomed_away
+        && separate
+        && window_count_panes_id(pane_w, false) == 1
+        && osx != 0
+        && osy != 0
+        && dsx != 0
+        && dsy != 0
+    {
+        return Some((0, 0, dsx, dsy));
+    }
+    let (mut x, mut y, mut sx, mut sy) = window_panes_place(&g, osx, osy, dsx, dsy)?;
 
-    let status = pane_status::try_from(window_get_pane_status_id(pane_window_id(wp)?))
+    if separate {
+        let env = layout_window_env(pane_w)?;
+        let mut place = layout_geometry {
+            sx,
+            sy,
+            xoff: x as i32,
+            yoff: y as i32,
+        };
+        read_tree(w, |t| t.apply_borders(Some(root), lc, &env, &mut place));
+        (x, y, sx, sy) = (place.xoff as u32, place.yoff as u32, place.sx, place.sy);
+    }
+
+    let status = pane_status::try_from(window_get_pane_status_id(pane_w))
         .unwrap_or(pane_status::PANE_STATUS_OFF);
-    if layout_add_horizontal_border(w, Some(root), lc, status) && sy > 1 {
+    if !separate && layout_add_horizontal_border(w, Some(root), lc, status) && sy > 1 {
         if status == pane_status::PANE_STATUS_TOP {
             y += 1;
         }
@@ -694,11 +722,42 @@ fn window_panes_draw_borders(
 
     let mut borders = window_panes_borders::new(dsx, dsy);
     let (os, ds) = ((osx, osy), (dsx, dsy));
-    window_panes_each_line(window, lc, os, ds, &mut |line| borders.mark_line(line));
-    window_panes_mark_pane_status_borders(&mut borders, window, lc, osx, osy, dsx, dsy);
-    window_panes_each_line(window, lc, os, ds, &mut |line| borders.join_line(line));
+    if !window_border_type_is_separate_id(window) {
+        window_panes_each_line(window, lc, os, ds, &mut |line| borders.mark_line(line));
+        window_panes_mark_pane_status_borders(&mut borders, window, lc, osx, osy, dsx, dsy);
+        window_panes_each_line(window, lc, os, ds, &mut |line| borders.join_line(line));
+    } else if window_count_panes_id(window, false) > 1 {
+        window_panes_mark_separate_borders(&mut borders, window, lc, osx, osy, dsx, dsy);
+    }
 
     window_panes_draw_map(w, &borders, gc);
+}
+
+/// Mark a full rectangle around each tiled pane for separate borders.
+fn window_panes_mark_separate_borders(
+    borders: &mut window_panes_borders,
+    w: WindowId,
+    root: LayoutCellId,
+    osx: u32,
+    osy: u32,
+    dsx: u32,
+    dsy: u32,
+) {
+    for wp in window_pane_ids_of(w, PaneList::Panes) {
+        if window_panes_pane_floating(wp) {
+            continue;
+        }
+        let Some((x, y, sx, sy)) = window_panes_get_geometry(wp, root, osx, osy, dsx, dsy) else {
+            continue;
+        };
+        let (left, top) = (x as i32 - 1, y as i32 - 1);
+        let (right, bottom) = ((x as i32).wrapping_add(sx as i32), y as i32 + sy as i32);
+        // The lines outside the preview are not marked.
+        borders.hline(left, right + 1, top);
+        borders.hline(left, right + 1, bottom);
+        borders.vline(left, top, bottom + 1);
+        borders.vline(right, top, bottom + 1);
+    }
 }
 
 fn window_panes_draw_floating_border(

@@ -2015,6 +2015,24 @@ fn options_from_string_set(
     }
 }
 
+/// Grow the layout of a window that is too small for its separate borders, or else set its panes
+/// again. Tell the window if something changed.
+fn options_fit_window(w: WindowId) {
+    let (root, changed) = layout_fit(w);
+    let Some(g) = root.and_then(|root| layout_cell_geometry(w, root)) else {
+        return;
+    };
+    let takes_part = root.and_then(|root| read_tree(w, |t| t.takes_part(root))) == Some(true);
+    let Some((sx, sy)) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy))) else {
+        return;
+    };
+    if takes_part && (g.sx > sx || g.sy > sy) {
+        resize_window(w, g.sx, g.sy, -1, -1);
+    } else if layout_fix_panes(w, None) || changed {
+        events_fire_window("window-layout-changed", w);
+    }
+}
+
 /// Tell the server that the option `name` changed: the code that depends on an option runs again
 /// (C: `options_push_changes`).
 pub fn options_changed(name: impl ByteName) {
@@ -2109,6 +2127,7 @@ pub fn options_changed(name: impl ByteName) {
             | "pane-scrollbars-timeout"
             | "pane-scrollbars-position"
             | "pane-scrollbars-style"
+            | "pane-border-type"
     ) {
         redraw_invalidate_all_scenes();
     }
@@ -2141,6 +2160,7 @@ pub fn options_changed(name: impl ByteName) {
     if name == "pane-border-status"
         || name == "pane-scrollbars"
         || name == "pane-scrollbars-position"
+        || name == "pane-border-type"
     {
         for w in all_window_ids() {
             let sb = options_read(&[OptionsOwner::Window(w)], |sets| {
@@ -2157,7 +2177,10 @@ pub fn options_changed(name: impl ByteName) {
                     })
                 });
             }
-            if layout_fix_panes(w, None) {
+            // These can change the smallest size of a pane.
+            if name == "pane-scrollbars" || name == "pane-border-type" {
+                options_fit_window(w);
+            } else if layout_fix_panes(w, None) {
                 events_fire_window("window-layout-changed", w);
             }
         }
@@ -2183,9 +2206,7 @@ pub fn options_changed(name: impl ByteName) {
             }
         }
         for w in all_window_ids() {
-            if layout_fix_panes(w, None) {
-                events_fire_window("window-layout-changed", w);
-            }
+            options_fit_window(w);
         }
     }
 

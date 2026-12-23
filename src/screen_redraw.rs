@@ -365,6 +365,8 @@ struct redraw_build_ctx {
     sy: u32,
 
     ind: i32,
+    /// Each tiled pane has its own borders.
+    separate: bool,
 
     cells: Vec<redraw_span_data>,
 }
@@ -389,6 +391,8 @@ struct redraw_draw_ctx<'a> {
 
     default_set: bool,
     isolates: bool,
+    /// Only the border of the active pane is drawn (`pane-border-type separate-active`).
+    active_border_only: bool,
     status_top: bool,
 
     /// The size of the tty and whether a message or a prompt is shown instead of the status line,
@@ -540,6 +544,7 @@ fn redraw_set_context(cid: ClientId) -> Option<(redraw_build_ctx, Vec<PaneFacts>
         sx,
         sy,
         ind,
+        separate: window_border_type_is_separate_id(w),
         cells: Vec::new(),
     };
     Some((bctx, redraw_pane_facts(w)))
@@ -975,7 +980,12 @@ fn redraw_mark_pane_borders(bctx: &mut redraw_build_ctx, wp: &PaneFacts, sb_w: i
     if floating && pane_lines == pane_lines::PANE_LINES_NONE {
         return;
     }
-    let pane_status = wp.pane_status;
+    // With separate borders the top and the bottom border are both drawn.
+    let pane_status = if bctx.separate {
+        pane_status::PANE_STATUS_OFF as i32
+    } else {
+        wp.pane_status
+    };
     let (w_sx, w_sy) = (i64::from(bctx.w_sx), i64::from(bctx.w_sy));
 
     let mut left = wp.xoff - 1;
@@ -1611,10 +1621,15 @@ fn redraw_draw_border_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, x: u3
     }
 
     if let redraw_span_data::Border(b) = &span.data {
-        if dctx.marked.is_some_and(|marked| b.has_pane(marked)) {
-            gc.attr ^= grid_attr::GRID_ATTR_REVERSE;
+        if dctx.active_border_only && !dctx.active.is_some_and(|active| b.has_pane(active)) {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_set(&mut gc.data, b' ');
+        } else {
+            if dctx.marked.is_some_and(|marked| b.has_pane(marked)) {
+                gc.attr ^= grid_attr::GRID_ATTR_REVERSE;
+            }
+            redraw_draw_border_arrow(dctx, b, &mut gc);
         }
-        redraw_draw_border_arrow(dctx, b, &mut gc);
     }
 
     let isolates = cell_type == cell_type::CELL_UD && dctx.isolates;
@@ -1969,6 +1984,7 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         default_dim: 0,
         default_set: false,
         isolates,
+        active_border_only: window_border_type_id(w) == PANE_BORDER_TYPE_SEPARATE_ACTIVE,
         status_top: OptionsSource::Session(s).number("status-position") == Some(0),
         tty_size,
         status_busy,

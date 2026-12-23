@@ -1413,7 +1413,9 @@ pub fn format_cb_pane_at_top(ft: &format_tree) -> format_table_type {
         return format_table_type::None;
     };
     let status = i64::from(window_pane_get_pane_status_id(id));
-    format_flag(if status == pane_status::PANE_STATUS_TOP as i64 {
+    format_flag(if format_pane_is_separate(id) {
+        yoff <= 1
+    } else if status == pane_status::PANE_STATUS_TOP as i64 {
         yoff == 1
     } else {
         yoff == 0
@@ -1433,7 +1435,9 @@ pub fn format_cb_pane_at_bottom(ft: &format_tree) -> format_table_type {
     };
     let status = i64::from(window_pane_get_pane_status_id(id));
     let bottom = yoff as i64 + sy as i64;
-    format_flag(if status == pane_status::PANE_STATUS_BOTTOM as i64 {
+    format_flag(if format_pane_is_separate(id) {
+        bottom >= wsy as i64 - 1
+    } else if status == pane_status::PANE_STATUS_BOTTOM as i64 {
         bottom == wsy as i64 - 1
     } else {
         bottom == wsy as i64
@@ -2111,7 +2115,13 @@ pub fn format_cb_pane_at_left(ft: &format_tree) -> format_table_type {
     if format_scrollbar_at(id, PANE_SCROLLBARS_LEFT) {
         xoff -= sb_w;
     }
-    format_flag(xoff == 0)
+    format_flag(xoff == 0 || (xoff == 1 && format_pane_is_separate(id)))
+}
+
+/// Is this a tiled pane with separate borders?
+fn format_pane_is_separate(wp: PaneId) -> bool {
+    !layout_pane_is_floating(wp)
+        && pane_window_id(wp).is_some_and(window_border_type_is_separate_id)
 }
 
 /// Does the pane have a scrollbar that takes space at this side?
@@ -2138,7 +2148,9 @@ pub fn format_cb_pane_at_right(ft: &format_tree) -> format_table_type {
     if format_scrollbar_at(id, PANE_SCROLLBARS_RIGHT) {
         right += i64::from(sb_w);
     }
-    format_flag(right == i64::from(wsx))
+    format_flag(
+        right == i64::from(wsx) || (right == i64::from(wsx) - 1 && format_pane_is_separate(id)),
+    )
 }
 
 /// Callback for `pane_bottom`.
@@ -2513,6 +2525,21 @@ pub fn format_cb_pane_tty(ft: &format_tree) -> format_table_type {
         .unwrap_or_default()
 }
 
+/// The place of a cell without its separate borders (none with joined borders).
+fn format_inside_borders(
+    w: WindowId,
+    root: Option<LayoutCellId>,
+    lc: LayoutCellId,
+    mut g: layout_geometry,
+) -> layout_geometry {
+    if window_border_type_is_separate_id(w)
+        && let Some(env) = layout_window_env(w)
+    {
+        read_tree(w, |t| t.apply_borders(root, lc, &env, &mut g));
+    }
+    g
+}
+
 /// Callback for `pane_unzoomed_height`.
 pub fn format_cb_pane_unzoomed_height(ft: &format_tree) -> format_table_type {
     let Some(wpid) = ft.with_pane(|wp| PaneId(wp.id)) else {
@@ -2534,7 +2561,13 @@ pub fn format_cb_pane_unzoomed_height(ft: &format_tree) -> format_table_type {
         _ => window_pane_get_pane_status_id(wpid),
     };
     let status: pane_status = pane_status::try_from(status).unwrap();
-    if !floating && root.is_some() && layout_add_horizontal_border(cw, root, lc, status) && sy > 1 {
+    if window_border_type_is_separate_id(cw) {
+        sy = format_inside_borders(cw, root, lc, g).sy;
+    } else if !floating
+        && root.is_some()
+        && layout_add_horizontal_border(cw, root, lc, status)
+        && sy > 1
+    {
         sy -= 1;
     }
 
@@ -2578,7 +2611,7 @@ pub fn format_cb_pane_unzoomed_width(ft: &format_tree) -> format_table_type {
     let Some(g) = layout_cell_geometry(cw, lc) else {
         return format_table_type::None;
     };
-    let mut sx = g.sx;
+    let mut sx = format_inside_borders(cw, layout_unzoomed_root(cw), lc, g).sx;
 
     let always = || {
         pane_window_id(wpid).and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.sb)))

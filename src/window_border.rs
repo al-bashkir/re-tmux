@@ -268,7 +268,14 @@ pub fn window_make_pane_status(wp: PaneId, c: ClientId, width: u32, spans: &[red
 
     let mut gc = grid_cell::ZERO;
     let dim = window_pane_get_border_style(wp, c, &mut gc);
-    let pane_lines = window_pane_get_pane_lines_id(wp);
+    let mut pane_lines = window_pane_get_pane_lines_id(wp);
+    // With separate-active only the active pane has a border.
+    if pane_window_id(wp).is_some_and(|w| {
+        window_border_type_id(w) == PANE_BORDER_TYPE_SEPARATE_ACTIVE
+            && window_active_id(w) != Some(wp)
+    }) {
+        pane_lines = pane_lines::PANE_LINES_SPACES;
+    }
     let number = pane_number(wp);
     // The screen of the line is drawn with the pane in a scope of the table: the drawing reaches
     // no other server code.

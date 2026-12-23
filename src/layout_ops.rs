@@ -164,29 +164,21 @@ impl LayoutTree {
         let available: u32 = self.resize_check(lc, type_, env);
 
         // Work out the minimum size of this cell and the new size
-        // proportionate to the previous size.
-        let mut min: u32 = (PANE_MINIMUM + 1) * (count_left - 1);
-        let mut new_size: u32 = if type_ == layout_type::LAYOUT_LEFTRIGHT {
-            if g.sx - available > min {
-                min = g.sx - available;
-            }
-            (g.sx * size) / previous
+        // proportionate to the previous size. The C sums are unsigned: cells that are smaller
+        // than their borders make them wrap.
+        let old = if type_ == layout_type::LAYOUT_LEFTRIGHT {
+            g.sx
         } else {
-            if g.sy - available > min {
-                min = g.sy - available;
-            }
-            (g.sy * size) / previous
+            g.sy
         };
+        let min = ((PANE_MINIMUM + 1) * (count_left - 1)).max(old.wrapping_sub(available));
+        let new_size = old.wrapping_mul(size).checked_div(previous).unwrap_or(0);
 
         // Check against the maximum and minimum size.
-        let max: u32 = size_left - min;
-        if new_size > max {
-            new_size = max;
-        }
-        if new_size < PANE_MINIMUM {
-            new_size = PANE_MINIMUM;
-        }
+        let max: u32 = size_left.wrapping_sub(min);
         new_size
+            .min(max)
+            .max(self.cell_minimum(lc, self.root(), type_, env))
     }
 
     /// Check if the cell and all its children can be resized to a specific size.
@@ -203,7 +195,7 @@ impl LayoutTree {
 
         // Cells with no children must just be bigger than minimum
         if cell.type_ == layout_type::LAYOUT_WINDOWPANE {
-            return size >= PANE_MINIMUM as i32;
+            return size >= self.cell_minimum(lc, self.root(), type_, env) as i32;
         }
         let mut available = size as u32;
 
@@ -380,19 +372,31 @@ impl LayoutTree {
             fatalx("floating cells cannot be split");
         }
 
+        let borders = self.separate_borders(self.root(), lc, type_, env);
+        // With separate borders: two panes, the line between them, one more border and the
+        // borders of the cell.
+        let separate = (PANE_MINIMUM * 2 + 2).wrapping_add(borders);
+
         match type_ {
             layout_type::LAYOUT_LEFTRIGHT => {
-                let minimum = if env.sb_always {
-                    (PANE_MINIMUM * 2)
-                        .wrapping_add(env.sb_width)
-                        .wrapping_add(env.sb_pad)
+                let scrollbar = env.sb_width.wrapping_add(env.sb_pad);
+                let minimum = if borders != 0 {
+                    if env.sb_always {
+                        separate.wrapping_add(scrollbar.wrapping_mul(2))
+                    } else {
+                        separate
+                    }
+                } else if env.sb_always {
+                    (PANE_MINIMUM * 2).wrapping_add(scrollbar)
                 } else {
                     PANE_MINIMUM * 2 + 1
                 };
                 sx >= minimum
             }
             layout_type::LAYOUT_TOPBOTTOM => {
-                let minimum = if self.add_horizontal_border(self.root(), lc, env.status) {
+                let minimum = if borders != 0 {
+                    separate
+                } else if self.add_horizontal_border(self.root(), lc, env.status) {
                     PANE_MINIMUM * 2 + 2
                 } else {
                     PANE_MINIMUM * 2 + 1
@@ -412,6 +416,7 @@ impl LayoutTree {
         size: i32,
         before: bool,
         type_: layout_type,
+        env: &LayoutEnv,
     ) -> (u32, u32, u32) {
         let ss = self.get(lc).map_or(0, |cell| {
             if type_ == layout_type::LAYOUT_LEFTRIGHT {
@@ -429,10 +434,27 @@ impl LayoutTree {
         } else {
             size as u32
         };
-        if s2 < PANE_MINIMUM {
-            s2 = PANE_MINIMUM;
-        } else if s2 > ss.saturating_sub(2) {
-            s2 = ss.saturating_sub(2);
+        let (mut min1, mut min2) = (PANE_MINIMUM, PANE_MINIMUM);
+        let borders = self.separate_borders(self.root(), lc, type_, env);
+        if borders != 0 {
+            if type_ == layout_type::LAYOUT_LEFTRIGHT && env.sb_always {
+                let room = env.scrollbar_room(self.get(lc).and_then(|c| c.wp));
+                min1 = min1.wrapping_add(room);
+                min2 = min2.wrapping_add(room);
+            }
+            // The size of -l is the size inside the borders.
+            min1 = min1.wrapping_add(1);
+            min2 = min2.wrapping_add(borders);
+            if size >= 0 && before {
+                s2 = ss.wrapping_sub(size as u32).wrapping_sub(2);
+            } else if size >= 0 {
+                s2 = (size as u32).wrapping_add(borders);
+            }
+        }
+        if s2 < min2 {
+            s2 = min2;
+        } else if let Some(max) = ss.checked_sub(min1.wrapping_add(1)) {
+            s2 = s2.min(max);
         }
         let s1 = ss.saturating_sub(1).saturating_sub(s2);
 
@@ -469,7 +491,7 @@ impl LayoutTree {
 
         // Calculate new cell sizes. size is the target size or -1 for middle
         // split, size1 is the size of the top/left and size2 the bottom/right.
-        let (size1, size2, saved_size) = self.split_sizes(lc, size, before, type_);
+        let (size1, size2, saved_size) = self.split_sizes(lc, size, before, type_, env);
 
         // Which size are we using?
         let new_size = if before { size2 } else { size1 };
@@ -661,7 +683,7 @@ impl LayoutTree {
             if !self.split_check_space(lcneighbour, type_, &split_env) {
                 return false;
             }
-            let (size1, size2, _) = self.split_sizes(lcneighbour, -1, false, type_);
+            let (size1, size2, _) = self.split_sizes(lcneighbour, -1, false, type_, env);
             self.resize_set_size(lc, type_, size1, env);
             self.resize_set_size(lcneighbour, type_, size2, env);
         } else {
@@ -775,6 +797,9 @@ impl LayoutTree {
 
     /// The smallest size of a cell that is spread; from top to bottom it counts the status line.
     fn spread_minimum(&self, lc: LayoutCellId, type_: layout_type, env: &LayoutEnv) -> u32 {
+        if env.separate {
+            return self.tree_minimum(lc, self.root(), type_, env);
+        }
         if type_ == layout_type::LAYOUT_LEFTRIGHT {
             return PANE_MINIMUM;
         }
@@ -1151,6 +1176,7 @@ mod tests {
         sb_width: 0,
         sb_pad: 0,
         pane_sb: Vec::new(),
+        separate: false,
     };
 
     /// A tree with a root that is a node of the type, and tiled leaves of the widths and heights.

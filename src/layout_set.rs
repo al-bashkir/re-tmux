@@ -198,6 +198,7 @@ fn print_root(t: &LayoutTree, func: &str) {
 
 /// Finish a layout set: fix the offsets and the panes, and tell the window.
 fn layout_set_finish(w: WindowId, func: &str) {
+    layout_fit(w);
     layout_fix_offsets(w);
     layout_fix_panes(w, None);
 
@@ -417,12 +418,22 @@ fn layout_set_main(w: WindowId, vertical: bool, mirrored: bool, func: &str) {
     }
     n -= 1; // take off main pane
 
+    // With separate borders the main cell and the other cell are larger than their panes by
+    // their borders: the one at the edge of the window has two.
+    let (mainb, otherb) = match (env.separate, mirrored) {
+        (false, _) => (0, 0),
+        (true, false) => (1, 2),
+        (true, true) => (2, 1),
+    };
+    // The size for the two panes: without the line between them and the borders.
+    let room = |total: u32| total.wrapping_sub(1).saturating_sub(mainb + otherb);
+
     let (root_size, root_type, sizes);
     if vertical {
-        // Find available width - take off one column for the border.
-        let sx = wsx - 1;
+        let sx = room(wsx);
         let options = ("main-pane-width", "other-pane-width");
         let (mainw, otherw) = layout_set_main_sizes(w, sx, options, 80);
+        let (mainw, otherw) = (mainw + mainb, otherw + otherb);
 
         // Work out what height is needed.
         let sy = ((n * (PANE_MINIMUM + 1)) - 1).max(wsy);
@@ -437,10 +448,10 @@ fn layout_set_main(w: WindowId, vertical: bool, mirrored: bool, func: &str) {
             mirrored,
         };
     } else {
-        // Find available height - take off one line for the border.
-        let sy = wsy - 1;
+        let sy = room(wsy);
         let options = ("main-pane-height", "other-pane-height");
         let (mainh, otherh) = layout_set_main_sizes(w, sy, options, 24);
+        let (mainh, otherh) = (mainh + mainb, otherh + otherb);
 
         // Work out what width is needed.
         let sx = ((n * (PANE_MINIMUM + 1)) - 1).max(wsx);
@@ -641,6 +652,7 @@ mod tests {
         sb_width: 0,
         sb_pad: 0,
         pane_sb: Vec::new(),
+        separate: false,
     };
 
     /// A tree whose root is a leaf, and panes (the first is the cell of the root's leaf).

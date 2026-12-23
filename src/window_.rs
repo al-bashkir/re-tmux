@@ -1415,7 +1415,7 @@ pub fn window_get_active_at_id(w: WindowId, x: u32, y: u32) -> Option<PaneId> {
         .into_iter()
         .filter_map(|id| pane_geometry_in(id, &win))
         .collect();
-    active_at(win.status, &z, x, y)
+    active_at(win.status, win.separate, &z, x, y)
 }
 
 /// The pane at a place of a window that a name gives: top, bottom, left, right, top-left,
@@ -1457,6 +1457,20 @@ pub fn window_find_string_id(w: WindowId, s: &str) -> Option<PaneId> {
         y = bottom;
     } else {
         return None;
+    }
+
+    // With separate borders the edge of the window is a border: take the cell inside it.
+    if win.separate {
+        if x == 0 {
+            x = 1;
+        } else if x == right_edge && win.sx > 1 {
+            x = win.sx - 2;
+        }
+        if y == top {
+            y = top.wrapping_add(1);
+        } else if y == bottom && bottom > top {
+            y = bottom - 1;
+        }
     }
 
     window_get_active_at_id(w, x, y)
@@ -3567,6 +3581,15 @@ struct WindowFacts {
     status: pane_status,
     /// The `pane-border-lines` of the window.
     lines: pane_lines,
+    /// Each tiled pane has its own borders.
+    separate: bool,
+}
+
+impl WindowFacts {
+    /// The cells between the content of two tiled panes that are side by side.
+    fn gap(&self) -> i32 {
+        if self.separate { 2 } else { 1 }
+    }
 }
 
 /// Read what the navigation functions need of a window. None if the window is gone, or has no
@@ -3594,6 +3617,8 @@ fn window_facts(w: WindowId) -> Option<WindowFacts> {
                 status,
                 lines: pane_lines::try_from(options_get_number___::<i32>(oo, "pane-border-lines"))
                     .unwrap_or_default(),
+                separate: options_get_number___::<i32>(oo, "pane-border-type")
+                    != PANE_BORDER_TYPE_JOINED,
             })
         })
     })
@@ -3772,7 +3797,13 @@ impl PaneGeometry {
 }
 
 /// The pane at the cell x,y of a window that has no modal pane. `z` is the panes in z order.
-fn active_at(status: pane_status, z: &[PaneGeometry], x: u32, y: u32) -> Option<PaneId> {
+fn active_at(
+    status: pane_status,
+    separate: bool,
+    z: &[PaneGeometry],
+    x: u32,
+    y: u32,
+) -> Option<PaneId> {
     // A floating pane is above every tiled pane, including their status lines, so check those
     // first.
     if let Some(g) = z.iter().find(|g| g.floating && g.contains(x, y)) {
@@ -3805,7 +3836,15 @@ fn active_at(status: pane_status, z: &[PaneGeometry], x: u32, y: u32) -> Option<
         // The offsets are signed: a pane with a scrollbar on the left may start before 0.
         let (xoff, yoff) = (xoff as i64, yoff as i64);
         let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
-        if !g.floating {
+        if !g.floating && separate {
+            // Tiled with its own borders: all of them.
+            if x < xoff - 1 || x > xoff + sx {
+                continue;
+            }
+            if y < yoff - 1 || y > yoff + sy {
+                continue;
+            }
+        } else if !g.floating {
             // Tiled - to and including the right border, excluding the bottom border.
             if x < xoff || x > xoff + sx {
                 continue;
@@ -3869,12 +3908,12 @@ fn find_up(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Opti
             }
         }
         pane_status::PANE_STATUS_BOTTOM => {
-            if edge == 0 {
-                edge = win.sy as i32;
+            if edge == win.gap() - 1 {
+                edge = win.sy as i32 + win.gap() - 1;
             }
         }
         _ => {
-            if edge == 0 {
+            if edge == win.gap() - 1 {
                 edge = win.sy as i32 + 1;
             }
         }
@@ -3888,7 +3927,7 @@ fn find_up(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Opti
         if next.id == me.id {
             return false;
         }
-        if yoff.wrapping_add(sy as i32).wrapping_add(1) != edge {
+        if yoff.wrapping_add(sy as i32).wrapping_add(win.gap()) != edge {
             return false;
         }
         let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
@@ -3900,7 +3939,7 @@ fn find_up(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Opti
 fn find_down(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Option<PaneId> {
     let (_, yoff, _, sy) = me.full;
 
-    let mut edge = yoff.wrapping_add(sy as i32).wrapping_add(1);
+    let mut edge = yoff.wrapping_add(sy as i32).wrapping_add(win.gap());
     match win.status {
         pane_status::PANE_STATUS_TOP => {
             if edge >= win.sy as i32 {
@@ -3908,13 +3947,13 @@ fn find_down(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Op
             }
         }
         pane_status::PANE_STATUS_BOTTOM => {
-            if edge >= win.sy as i32 - 1 {
-                edge = 0;
+            if edge >= win.sy as i32 + win.gap() - 2 {
+                edge = win.gap() - 1;
             }
         }
         _ => {
             if edge >= win.sy as i32 {
-                edge = 0;
+                edge = win.gap() - 1;
             }
         }
     }
@@ -3941,7 +3980,7 @@ fn find_left(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Op
     let (xoff, yoff, _sx, sy) = me.full;
 
     let mut edge = xoff;
-    if edge == 0 {
+    if edge == win.gap() - 1 {
         edge = win.sx as i32 + 1;
     }
 
@@ -3953,7 +3992,7 @@ fn find_left(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Op
         if next.id == me.id {
             return false;
         }
-        if xoff.wrapping_add(sx as i32).wrapping_add(1) != edge {
+        if xoff.wrapping_add(sx as i32).wrapping_add(win.gap()) != edge {
             return false;
         }
         let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
@@ -3965,9 +4004,9 @@ fn find_left(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Op
 fn find_right(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Option<PaneId> {
     let (xoff, _yoff, sx, _sy) = me.full;
 
-    let mut edge = xoff.wrapping_add(sx as i32).wrapping_add(1);
+    let mut edge = xoff.wrapping_add(sx as i32).wrapping_add(win.gap());
     if edge >= win.sx as i32 {
-        edge = 0;
+        edge = win.gap() - 1;
     }
 
     // The span of the pane itself, without its scrollbar (as C).
@@ -5271,6 +5310,29 @@ pub fn window_get_pane_status_id(w: WindowId) -> i32 {
     }
 }
 
+/// Does each tiled pane of the window have its own borders (`pane-border-type` is not `joined`)?
+pub fn window_border_type_is_separate_id(w: WindowId) -> bool {
+    window_border_type_id(w) != PANE_BORDER_TYPE_JOINED
+}
+
+/// The option `pane-border-type` of a window. A window with no options has the default.
+pub fn window_border_type_id(w: WindowId) -> i32 {
+    with_state(|st| {
+        st.windows.with_any(w, |win| {
+            win.options
+                .as_deref()
+                .map(|o| options_get_number___::<i32>(o, "pane-border-type"))
+        })
+    })
+    .flatten()
+    .unwrap_or(PANE_BORDER_TYPE_JOINED)
+}
+
+/// Does the mode that shows in a pane (the first of its modes) fill the whole zoomed window?
+pub fn pane_mode_fills_window(id: PaneId) -> bool {
+    pane_first_mode(id).is_some_and(|(_, flags)| flags & WINDOW_MODE_FILL_WINDOW != 0)
+}
+
 /// Get the pane-border-status setting of a pane: a floating pane has its own.
 pub fn window_pane_get_pane_status_id(id: PaneId) -> i32 {
     let hidden_by_mode = pane_first_mode(id)
@@ -5892,7 +5954,26 @@ mod tests {
             modal: None,
             status,
             lines: pane_lines::PANE_LINES_SINGLE,
+            separate: false,
         }
+    }
+
+    /// With separate borders two content cells are between two panes, and the first pane
+    /// starts at 1.
+    #[test]
+    fn separate_borders_have_two_cells_between_panes() {
+        let mut win = facts(pane_status::PANE_STATUS_OFF);
+        win.separate = true;
+        let a = tiled(1, 1, 1, 38, 22, 0);
+        let b = tiled(2, 41, 1, 38, 22, 0);
+        let all = [a, b];
+        for find in [find_right, find_left] {
+            assert_eq!(find(&win, &a, &all), Some(PaneId(2)));
+            assert_eq!(find(&win, &b, &all), Some(PaneId(1)));
+        }
+        let status = pane_status::PANE_STATUS_OFF;
+        assert_eq!(active_at(status, true, &all, 0, 0), Some(PaneId(1)));
+        assert_eq!(active_at(status, true, &all, 40, 5), Some(PaneId(2)));
     }
 
     /// The pane that is next to another in each direction is the one that touches its edge, the
@@ -5943,21 +6024,27 @@ mod tests {
         let z = [float, tile];
         let status = pane_status::PANE_STATUS_OFF;
 
-        assert_eq!(active_at(status, &z, 12, 6), Some(PaneId(2)));
+        assert_eq!(active_at(status, false, &z, 12, 6), Some(PaneId(2)));
         // The top left border cell of the floating pane.
-        assert_eq!(active_at(status, &z, 9, 4), Some(PaneId(2)));
-        assert_eq!(active_at(status, &z, 8, 4), Some(PaneId(1)));
+        assert_eq!(active_at(status, false, &z, 9, 4), Some(PaneId(2)));
+        assert_eq!(active_at(status, false, &z, 8, 4), Some(PaneId(1)));
         let mut bare = float;
         bare.no_lines = true;
-        assert_eq!(active_at(status, &[bare, tile], 9, 4), Some(PaneId(1)));
-        assert_eq!(active_at(status, &[bare, tile], 10, 5), Some(PaneId(2)));
+        assert_eq!(
+            active_at(status, false, &[bare, tile], 9, 4),
+            Some(PaneId(1))
+        );
+        assert_eq!(
+            active_at(status, false, &[bare, tile], 10, 5),
+            Some(PaneId(2))
+        );
         // Outside the window.
-        assert_eq!(active_at(status, &[tile], 200, 0), None);
+        assert_eq!(active_at(status, false, &[tile], 200, 0), None);
         // A pane that is not visible has no cell.
         let mut hidden = tile;
         hidden.visible = false;
         assert!(!hidden.contains(1, 1));
-        assert_eq!(active_at(status, &[hidden], 1, 1), None);
+        assert_eq!(active_at(status, false, &[hidden], 1, 1), None);
     }
 
     /// The status line of a pane (the line over it) belongs to the pane when the status is on top.
@@ -5968,11 +6055,11 @@ mod tests {
         let z = [a, b];
         // The border line between them is the status line of the lower pane.
         assert_eq!(
-            active_at(pane_status::PANE_STATUS_TOP, &z, 5, 11),
+            active_at(pane_status::PANE_STATUS_TOP, false, &z, 5, 11),
             Some(PaneId(2))
         );
         assert_eq!(
-            active_at(pane_status::PANE_STATUS_OFF, &z, 5, 11),
+            active_at(pane_status::PANE_STATUS_OFF, false, &z, 5, 11),
             Some(PaneId(1))
         );
     }

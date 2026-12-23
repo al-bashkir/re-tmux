@@ -97,7 +97,13 @@ fn cmd_resize_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             }
         };
 
-        let status = window_get_pane_status_id(w);
+        // The status line of a floating pane, and with separate borders of a tiled pane, is on
+        // its border: it takes no row.
+        let status = if layout_pane_is_floating(wp) || window_border_type_is_separate_id(w) {
+            pane_status::PANE_STATUS_OFF as i32
+        } else {
+            window_get_pane_status_id(w)
+        };
         let (yoff, sy) =
             with_state(|st| st.panes.with_any(wp, |p| (p.yoff, p.sy))).unwrap_or((0, 0));
         match pane_status::try_from(status) {
