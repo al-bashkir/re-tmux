@@ -151,11 +151,15 @@ impl LayoutTree {
         }
     }
 
-    /// Update cell offsets based on their sizes.
+    /// Update cell offsets for the layout of the window.
     pub fn fix_offsets(&mut self) {
-        let Some(root) = self.root() else {
-            return;
-        };
+        if let Some(root) = self.root() {
+            self.fix_offsets_from(root);
+        }
+    }
+
+    /// Update cell offsets based on their sizes, in the tree of the root `root`.
+    fn fix_offsets_from(&mut self, root: LayoutCellId) {
         let Some(lc) = self.get_mut(root) else {
             return;
         };
