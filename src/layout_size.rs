@@ -252,8 +252,8 @@ impl LayoutTree {
         let mut minimum = PANE_MINIMUM;
         if type_ == layout_type::LAYOUT_LEFTRIGHT {
             if env.sb_always {
-                minimum = minimum
-                    .wrapping_add(env.scrollbar_room(self.get(id).and_then(|lc| lc.wp)));
+                minimum =
+                    minimum.wrapping_add(env.scrollbar_room(self.get(id).and_then(|lc| lc.wp)));
             }
         } else if self.add_horizontal_border(root, id, env.status) {
             minimum += 1;
