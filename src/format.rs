@@ -1596,6 +1596,20 @@ pub fn format_cb_alternate_on(ft: &format_tree) -> format_table_type {
         .unwrap_or_default()
 }
 
+/// Callback for `alternate_saved_height`: empty when the pane is on the main screen.
+pub fn format_cb_alternate_saved_height(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| wp.base.saved_grid.as_ref().map(|gd| format!("{}", gd.sy)))
+        .flatten()
+        .map_or_default(Into::into)
+}
+
+/// Callback for `alternate_saved_width`: empty when the pane is on the main screen.
+pub fn format_cb_alternate_saved_width(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| wp.base.saved_grid.as_ref().map(|gd| format!("{}", gd.sx)))
+        .flatten()
+        .map_or_default(Into::into)
+}
+
 pub fn format_cb_alternate_saved_x(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| format!("{}", wp.base.saved_cx).into())
         .unwrap_or_default()
@@ -1916,6 +1930,12 @@ pub fn format_cb_history_generation(ft: &format_tree) -> format_table_type {
 /// Callback for `history_limit`.
 pub fn format_cb_history_limit(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| format!("{}", wp.base.grid().hlimit).into())
+        .unwrap_or_default()
+}
+
+/// Callback for `history_scrolled`.
+pub fn format_cb_history_scrolled(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.grid().hscrolled).into())
         .unwrap_or_default()
 }
 
@@ -3240,6 +3260,8 @@ impl format_table_entry {
 static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("active_window_index", format_cb_active_window_index),
     format_table_entry::safe("alternate_on", format_cb_alternate_on),
+    format_table_entry::safe("alternate_saved_height", format_cb_alternate_saved_height),
+    format_table_entry::safe("alternate_saved_width", format_cb_alternate_saved_width),
     format_table_entry::safe("alternate_saved_x", format_cb_alternate_saved_x),
     format_table_entry::safe("alternate_saved_y", format_cb_alternate_saved_y),
     format_table_entry::safe("bracket_paste_flag", format_cb_bracket_paste_flag),
@@ -3293,6 +3315,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("history_collected", format_cb_history_collected),
     format_table_entry::safe("history_generation", format_cb_history_generation),
     format_table_entry::safe("history_limit", format_cb_history_limit),
+    format_table_entry::safe("history_scrolled", format_cb_history_scrolled),
     format_table_entry::safe("history_size", format_cb_history_size),
     format_table_entry::safe("host", format_cb_host),
     format_table_entry::safe("host_short", format_cb_host_short),
