@@ -2161,25 +2161,18 @@ fn window_copy_mode_formats(id: ModeId, tree: &mut format_tree) {
     }
 }
 
+/// The mode or its copy of the pane has a new size. The caller draws the screen again: the old
+/// cells stay until then, so the drawing compares them and the changes reach the terminal.
 pub fn window_copy_size_changed(id: ModeId) {
-    let Some((search, sy, searchindex)) = window_copy_with_data(id, |data| {
-        (
-            data.searchmark.is_some(),
-            data.screen.size_y(),
-            data.searchindex,
-        )
-    }) else {
+    let Some((search, searchindex)) =
+        window_copy_with_data(id, |data| (data.searchmark.is_some(), data.searchindex))
+    else {
         return;
     };
 
     window_copy_clear_selection(id);
     window_copy_clear_marks(id);
     window_copy_with_data(id, |data| data.searchindex = searchindex);
-
-    if let Some(mut ctx) = window_copy_start_ctx(id, ModeCtx::Screen) {
-        window_copy_write_lines(id, &mut ctx, 0, sy);
-        ctx.stop();
-    }
 
     let Some((timeout, regex)) = window_copy_with_data(id, |data| (data.timeout, data.searchregex))
     else {
@@ -3847,10 +3840,10 @@ extern "C-unwind" fn window_copy_refresh_timer(_fd: c_int, _events: c_short, arg
         return;
     };
     if let Some(follow) = due {
+        // The terminal gets the new lines at the redraw of the pane.
+        window_pane_set_flags_id(pane, window_pane_flags::PANE_REDRAW);
         window_copy_do_refresh(id, follow);
         window_copy_redraw_screen(id);
-        // The timer runs outside key handling, so force a repaint.
-        window_pane_set_flags_id(pane, window_pane_flags::PANE_REDRAW);
         window_pane_clear_flags_id(pane, window_pane_flags::PANE_UNSEENCHANGES);
     }
 
@@ -6649,13 +6642,6 @@ pub fn window_copy_write_line(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u3
     if py == cy && cx >= content_sx {
         ctx.cursormove(window_copy_cursor_offset(id, cx, sx) as i32, py as i32, 0);
         ctx.putc(&GRID_DEFAULT_CELL, b'$');
-    }
-}
-
-pub fn window_copy_write_lines(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u32, ny: u32) {
-    // C counts in u_int: a count that wraps the end gives no lines.
-    for yy in py..py.wrapping_add(ny) {
-        window_copy_write_line(id, ctx, yy);
     }
 }
 
