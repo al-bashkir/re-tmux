@@ -724,6 +724,8 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
                         p.flags |= window_pane_flags::PANE_REDRAW;
                     })
                 });
+                // Here the output of the pane is read: what waits for the pane goes on.
+                window_pane_wait_finish_id(wp);
                 return;
             }
             _ => (),

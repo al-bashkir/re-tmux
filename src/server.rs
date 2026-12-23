@@ -714,7 +714,6 @@ fn server_child_exited(pid: pid_t, status: i32) {
                     .with_mut_any(id, |wp| wp.flags |= window_pane_flags::PANE_EXITED)
             });
 
-            window_pane_wait_finish_id(id);
             spawn_editor_finish(id);
 
             if window_pane_destroy_ready_id(id) {
