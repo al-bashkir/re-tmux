@@ -1796,7 +1796,11 @@ fn server_client_handle_dead_key(wp: Option<PaneId>, key: key_code) -> bool {
 
 /// The callback of the queue item of a key: it handles the key. The callback of the queue owns the
 /// event (it is freed after the call, or with the item if the item is removed before).
-fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd_retval {
+pub fn server_client_key_callback(
+    item_id: CmdqItemId,
+    event: &mut key_event,
+    delivered: KeyDelivery,
+) -> cmd_retval {
     let item = cmdq_item_exists(item_id).then_some(item_id);
     // The client of a key from send-keys -K is not the client of the queue.
     let ec = event.client;
@@ -1828,6 +1832,13 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                     break 'out;
                 };
                 if flags_now().intersects(CLIENT_UNATTACHEDFLAGS) {
+                    break 'out;
+                }
+
+                // Check again what earlier queued commands may have opened.
+                if delivered == KeyDelivery::Consumed
+                    || server_client_offer_key(cid, event, delivered)
+                {
                     break 'out;
                 }
                 wl = session_curw(s);
@@ -2276,9 +2287,63 @@ fn server_client_handle_pane_prompt_key(c: ClientId, s: SessionId, event: &key_e
     false
 }
 
+/// Give a key to what takes it at once: the queue may be blocked. It gives true if the key was
+/// used or cannot be input. The status and pane prompts get a key only once, so `delivered` says
+/// if a waiting prompt had it already.
+pub fn server_client_offer_key(id: ClientId, ev: &key_event, delivered: KeyDelivery) -> bool {
+    // Check the client is good to accept input.
+    let Some((Some(s), flags)) = with_client(id, |c| (client_session_id(c), c.flags)) else {
+        return true;
+    };
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+        return true;
+    }
+    let key = ev.key & !KEYC_MASK_FLAGS;
+    if key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
+        server_client_report_theme(id, client_theme::THEME_LIGHT);
+        return true;
+    }
+    if key == keyc::KEYC_REPORT_DARK_THEME as u64 {
+        server_client_report_theme(id, client_theme::THEME_DARK);
+        return true;
+    }
+
+    // Read-only clients may still use key bindings.
+    if flags.intersects(client_flag::READONLY) {
+        return false;
+    }
+
+    let message = with_client(id, |c| {
+        c.message_string.is_some().then_some(c.message_ignore_keys)
+    });
+    if let Some(Some(ignore)) = message {
+        if ignore != 0 {
+            return true;
+        }
+        status_message_clear_id(id);
+    }
+    // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
+    // captures all keys, then an open menu.
+    if server_client_handle_capture_key(id, s, ev) {
+        return true;
+    }
+    if delivered != KeyDelivery::NotOffered {
+        return false;
+    }
+    if with_client(id, |c| c.prompt_id.is_some()).unwrap_or(false) {
+        match status_prompt_key_id(id, ev.key, Some(ev.m)) {
+            prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
+                return true;
+            }
+            prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => {}
+        }
+    }
+    server_client_handle_pane_prompt_key(id, s, ev)
+}
+
 /// Handle a key event. With `after`, the key is run after that queue item (and the new item is
-/// given back in `next`) instead of at the end of the queue of the client. The queued callback
-/// owns the event. A key that is not queued (the client is gone, has no session or cannot take
+/// given back in `next`) instead of at the end of the queue of the client. The queue item owns
+/// the event. A key that is not queued (the client is gone, has no session or cannot take
 /// input, or a prompt or a pane took the key) gives the event back.
 fn server_client_handle_key0(
     id: ClientId,
@@ -2286,65 +2351,15 @@ fn server_client_handle_key0(
     after: Option<CmdqItemId>,
     next: Option<&mut Option<CmdqItemId>>,
 ) -> Result<(), Box<key_event>> {
-    let ev = &mut *event;
-
-    // Check the client is good to accept input.
-    let Some((Some(s), flags)) = with_client(id, |c| (client_session_id(c), c.flags)) else {
-        return Err(event);
-    };
-    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-        return Err(event);
-    }
-    let key = ev.key & !KEYC_MASK_FLAGS;
-    if key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
-        server_client_report_theme(id, client_theme::THEME_LIGHT);
-        return Err(event);
-    }
-    if key == keyc::KEYC_REPORT_DARK_THEME as u64 {
-        server_client_report_theme(id, client_theme::THEME_DARK);
+    if server_client_offer_key(id, &event, KeyDelivery::NotOffered) {
         return Err(event);
     }
 
-    // Dead panes waiting for a key, modal cancel keys, panes capturing all keys
-    // and the command prompt are special cases. The queue might be blocked so
-    // they need to be processed immediately rather than queued.
-    if !flags.intersects(client_flag::READONLY) {
-        let message = with_client(id, |c| {
-            c.message_string.is_some().then_some(c.message_ignore_keys)
-        });
-        if let Some(Some(ignore)) = message {
-            if ignore != 0 {
-                return Err(event);
-            }
-            status_message_clear_id(id);
-        }
-        // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
-        // captures all keys get them at once, not through the queue.
-        if server_client_handle_capture_key(id, s, ev) {
-            return Err(event);
-        }
-        if with_client(id, |c| c.prompt_id.is_some()).unwrap_or(false) {
-            match status_prompt_key_id(id, ev.key, Some(ev.m)) {
-                prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
-                    return Err(event);
-                }
-                prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => {}
-            }
-        }
-
-        if server_client_handle_pane_prompt_key(id, s, ev) {
-            return Err(event);
-        }
-    }
-
-    // Add the key to the queue so it happens after any commands queued by previous keys. The
-    // callback owns the event.
+    // Add the key to the queue so it happens after any commands queued by previous keys.
     if after.is_some() {
         event.client = Some(id);
     }
-    let item = cmdq_new_callback("server_client_key_callback", move |item| {
-        server_client_key_callback(item, &mut event)
-    });
+    let item = cmdq_new_key(event);
     if let Some(after) = after {
         with_state(|st| st.clients.with_mut_any(id, |c| c.references += 1));
         let item = cmdq_insert_after_id(after, item);

@@ -99,6 +99,7 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if !wait {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
+    cmdq_set_prompt_id(item);
     cmd_retval::CMD_RETURN_WAIT
 }
 

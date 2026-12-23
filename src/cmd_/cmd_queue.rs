@@ -24,6 +24,16 @@ use crate::*;
 // Command queue flags.
 pub const CMDQ_FIRED: i32 = 0x1;
 pub const CMDQ_WAITING: i32 = 0x2;
+/// The item waits for a prompt, which can take the keys that are queued behind it.
+pub const CMDQ_PROMPT: i32 = 0x8;
+
+/// What happened to a queued key: C `enum key_event_delivery`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum KeyDelivery {
+    NotOffered,
+    NotConsumed,
+    Consumed,
+}
 
 // Command queue item type.
 #[repr(i32)]
@@ -74,6 +84,9 @@ pub struct cmdq_item {
     /// owns its data: the data goes with the callback, after the call or if the item is removed
     /// before it ran.
     callback: Option<CmdqCallback>,
+
+    /// The event of a key item. It is out of the item while it is offered or handled.
+    key: Option<(Box<key_event>, KeyDelivery)>,
 }
 
 /// The callback of a queue item. It gets the ID of its item.
@@ -100,6 +113,7 @@ impl cmdq_item {
             cmdlist: None,
             index: 0,
             callback: None,
+            key: None,
         }
     }
 
@@ -854,6 +868,74 @@ pub fn cmdq_new_callback(
     id
 }
 
+/// Make the item of a key. The item owns the event: it goes with the item if the item is
+/// removed before it ran.
+pub fn cmdq_new_key(event: Box<key_event>) -> CmdqItemId {
+    let id = cmdq_new_callback("server_client_key_callback", |item| {
+        match cmdq_take_key(item) {
+            Some((mut event, delivered)) => server_client_key_callback(item, &mut event, delivered),
+            None => cmd_retval::CMD_RETURN_NORMAL,
+        }
+    });
+    cmdq_put_key(id, event, KeyDelivery::NotOffered);
+    id
+}
+
+fn cmdq_take_key(id: CmdqItemId) -> Option<(Box<key_event>, KeyDelivery)> {
+    with_state(|st| st.cmdq_items.with_mut(id, |item| item.key.take())).flatten()
+}
+
+fn cmdq_put_key(id: CmdqItemId, event: Box<key_event>, delivered: KeyDelivery) {
+    with_state(|st| {
+        st.cmdq_items
+            .with_mut(id, |item| item.key = Some((event, delivered)))
+    });
+}
+
+/// Mark an item that waits for a prompt.
+pub fn cmdq_set_prompt_id(id: CmdqItemId) {
+    with_state(|st| st.cmdq_items.with_mut(id, |item| item.flags |= CMDQ_PROMPT));
+}
+
+/// The next key behind a prompt that has not been offered to it. None if `front` does not wait
+/// for a prompt, or if another waiting item comes first.
+fn cmdq_prompt_key(queue: Option<ClientId>, front: CmdqItemId) -> Option<CmdqItemId> {
+    if with_item(front, |item| item.flags & CMDQ_PROMPT == 0) != Some(false) {
+        return None;
+    }
+    let behind: Vec<CmdqItemId> = with_queue(queue, |q| q.list.iter().skip(1).copied().collect());
+    for id in behind {
+        let (waiting, offer) = with_item(id, |item| {
+            (
+                item.flags & CMDQ_WAITING != 0,
+                matches!(item.key, Some((_, KeyDelivery::NotOffered))),
+            )
+        })?;
+        if waiting {
+            return None;
+        }
+        if offer {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Offer a queued key to what its client has open. True if it was used.
+fn cmdq_offer_key(queue: Option<ClientId>, id: CmdqItemId) -> bool {
+    let Some((event, _)) = cmdq_take_key(id) else {
+        return false;
+    };
+    let delivered = match event.client.or(queue) {
+        Some(c) if server_client_offer_key(c, &event, KeyDelivery::NotOffered) => {
+            KeyDelivery::Consumed
+        }
+        _ => KeyDelivery::NotConsumed,
+    };
+    cmdq_put_key(id, event, delivered);
+    delivered == KeyDelivery::Consumed
+}
+
 /// Run the callback of an item. An item that has none (or is gone) does nothing.
 fn cmdq_fire_callback(id: CmdqItemId) -> cmd_retval {
     let callback = with_state(|st| st.cmdq_items.with_mut(id, |item| item.callback.take()));
@@ -865,7 +947,8 @@ fn cmdq_fire_callback(id: CmdqItemId) -> cmd_retval {
 
 /// Run the items of a queue (`None` for the global queue) from the front, until one waits or the
 /// queue is empty. The front item is read again at each step, as the commands add and remove
-/// items. It gives the number of items that ran.
+/// items. A prompt that waits at the front can take the keys behind it; a key that it does not
+/// use keeps its place. It gives the number of items that ran.
 pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
     let __func__ = "cmdq_next";
     let mut items = 0;
@@ -875,9 +958,8 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
         return 0;
     };
     // Too noisy to log that the queue is empty or that it waits.
-    let waiting = with_state(|st| {
-        st.cmdq_items
-            .with(first, |item| item.flags & CMDQ_WAITING != 0)
+    let waiting = with_item(first, |item| {
+        item.flags & (CMDQ_WAITING | CMDQ_PROMPT) == CMDQ_WAITING
     });
     if waiting == Some(true) {
         return 0;
@@ -889,14 +971,27 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
             q.item = q.list.front().copied();
             q.item
         });
-        let Some(item) = item else {
+        let Some(mut item) = item else {
             break;
         };
-        let Some((type_, flags)) =
-            with_state(|st| st.cmdq_items.with(item, |item| (item.type_, item.flags)))
-        else {
+        let Some((mut type_, mut flags)) = with_item(item, |item| (item.type_, item.flags)) else {
             break;
         };
+        if flags & CMDQ_WAITING != 0 {
+            let Some(key) = cmdq_prompt_key(queue, item) else {
+                log_debug!("{} {}: exit (wait)", __func__, name);
+                return items;
+            };
+            if !cmdq_offer_key(queue, key) {
+                continue;
+            }
+            item = key;
+            with_queue(queue, |q| q.item = Some(key));
+            let Some(found) = with_item(item, |item| (item.type_, item.flags)) else {
+                continue;
+            };
+            (type_, flags) = found;
+        }
         log_debug!(
             "{} {}: {} ({}), flags {}",
             __func__,
@@ -905,11 +1000,6 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
             type_ as i32,
             flags
         );
-
-        if flags & CMDQ_WAITING != 0 {
-            log_debug!("{} {}: exit (wait)", __func__, name);
-            return items;
-        }
 
         if !flags & CMDQ_FIRED != 0 {
             let time = libc::time(null_mut());
