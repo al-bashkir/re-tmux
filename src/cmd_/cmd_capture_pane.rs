@@ -33,8 +33,8 @@ pub static CMD_CLEAR_HISTORY_ENTRY: cmd_entry = cmd_entry {
     name: "clear-history",
     alias: Some("clearhist"),
 
-    args: args_parse::new("Ht:", 0, 0, None),
-    usage: "[-H] [-t target-pane]",
+    args: args_parse::new("Hl::t:", 0, 0, None),
+    usage: "[-H] [-l [lines]] [-t target-pane]",
 
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag {
@@ -46,6 +46,28 @@ pub static CMD_CLEAR_HISTORY_ENTRY: cmd_entry = cmd_entry {
     flags: cmd_flag::CMD_AFTERHOOK,
     exec: CmdExec::Safe(cmd_capture_pane_exec),
 };
+
+/// clear-history -l: keep the last `keep` lines that end at the cursor and move them to the top
+/// of the screen; 0 clears the whole screen.
+fn cmd_clear_history_screen(s: &mut screen, keep: u32) {
+    let (cy, gd) = (s.cy, s.grid_mut());
+    let (sx, sy) = (gd.sx, gd.sy);
+    if keep == 0 {
+        grid_view_clear(gd, 0, 0, sx, sy, 8);
+        (s.cx, s.cy) = (0, 0);
+        return;
+    }
+    let cy = cy.min(sy.saturating_sub(1));
+    let keep = keep.min(cy + 1);
+    let (start, tail) = (cy + 1 - keep, sy - cy - 1);
+    if tail != 0 {
+        grid_view_delete_lines(gd, sy - tail, tail, 8);
+    }
+    if start != 0 {
+        grid_view_delete_lines(gd, 0, start, 8);
+    }
+    s.cy = keep - 1;
+}
 
 /// One cell of the raw grid output.
 fn cmd_capture_pane_cell(s: &screen, gd: &grid, xx: u32, yy: u32) -> Vec<u8> {
@@ -368,10 +390,31 @@ fn cmd_capture_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
 
     if std::ptr::eq(self_.entry, &raw const CMD_CLEAR_HISTORY_ENTRY) {
+        // The number of lines of the screen that -l keeps, or all of it without -l.
+        let mut keep = None;
+        if args
+            .flag_values(b'l')
+            .last()
+            .and_then(args_value::as_bytes)
+            .is_some()
+        {
+            match args.strtonum_expand(item, b'l', 0, i64::from(i32::MAX)) {
+                Ok(lines) => keep = Some(lines as u32),
+                Err(cause) => {
+                    cmdq_error_id!(item, "lines {}", cause.to_string_lossy());
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            }
+        } else if args.has(b'l') {
+            keep = Some(1);
+        }
         window_pane_reset_mode_all_id(wp);
         let hyperlinks = args.has(b'H');
         with_state(|st| {
             st.panes.with_mut_any(wp, |p| {
+                if let Some(keep) = keep {
+                    cmd_clear_history_screen(&mut p.base, keep);
+                }
                 grid_clear_history(p.base.grid_mut());
                 if hyperlinks {
                     // The screen of the pane is its base screen: the modes have left.
