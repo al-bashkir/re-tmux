@@ -395,18 +395,24 @@ fn parse_paste(data: &[u8]) -> Vec<utf8_data> {
     out
 }
 
-/// Find the longest prefix of the names.
-fn complete_prefix(list: &[Vec<u8>]) -> Vec<u8> {
+/// Find the longest prefix of the names, which all start with the word of `len` bytes. It ends
+/// at a whole UTF-8 character.
+fn complete_prefix(list: &[Vec<u8>], len: usize) -> Vec<u8> {
     let Some(first) = list.first() else {
         return Vec::new();
     };
     let mut prefix_len = first.len();
     for item in &list[1..] {
-        let common = first.iter().zip(item).take_while(|(a, b)| a == b).count();
-        prefix_len = prefix_len.min(common);
+        let common = first[..prefix_len]
+            .iter()
+            .zip(item)
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix_len = common;
+        while prefix_len > len && first.get(prefix_len).is_some_and(|b| b & 0xc0 == 0x80) {
+            prefix_len -= 1;
+        }
     }
-
-    // The common bytes can end inside a UTF-8 character: they are cut as they are, as C does.
     first[..prefix_len].to_vec()
 }
 
@@ -606,7 +612,7 @@ impl prompt {
         let mut out = if list.len() == 1 {
             Some([list[0].as_slice(), b" "].concat())
         } else {
-            Some(complete_prefix(&list))
+            Some(complete_prefix(&list, word.len()))
         };
         if out.as_deref() == Some(word) {
             out = None;
@@ -685,9 +691,10 @@ impl prompt {
             }
         };
 
-        // Trim out the word and insert the new one, one item for each byte.
-        self.buffer.splice(first..last, s.iter().copied().map(item));
-        self.index = first + s.len();
+        // Trim out the word and insert the new one, one item for each character.
+        let word = buffer_from(s);
+        self.index = first + word.len();
+        self.buffer.splice(first..last, word);
         true
     }
 
@@ -2395,10 +2402,12 @@ mod tests {
         assert!(p.replace_complete(Some(b"new-window "), &[]));
         assert_eq!(text(&p), "new-window  foo");
         assert_eq!(p.index, 11);
-        // Each byte of the text is an item, as in C.
+        // Each character of the text is an item.
+        utf8_locale();
         let mut p = emacs("");
         assert!(p.replace_complete(Some("é".as_bytes()), &[]));
-        assert_eq!(p.buffer.len(), 2);
+        assert_eq!(p.buffer.len(), 1);
+        assert_eq!(p.index, 1);
         assert_eq!(text(&p), "é");
     }
 
@@ -2413,19 +2422,17 @@ mod tests {
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .collect();
         assert_eq!(list, ["a", "b"]);
-        let prefix_bytes = |items: &[&str]| {
+        let prefix = |items: &[&str]| {
             let items: Vec<Vec<u8>> = items.iter().map(|name| name.as_bytes().to_vec()).collect();
-            complete_prefix(&items)
+            String::from_utf8(complete_prefix(&items, 0)).unwrap()
         };
-        let prefix = |items: &[&str]| String::from_utf8_lossy(&prefix_bytes(items)).into_owned();
         assert_eq!(prefix(&["new-window", "new-session"]), "new-");
         assert_eq!(prefix(&["list-keys"]), "list-keys");
         assert_eq!(prefix(&[]), "");
         assert_eq!(prefix(&["a", "b"]), "");
-        // The common bytes of two names can end inside a character: the prefix is cut there, as C
-        // does.
-        assert_eq!(prefix_bytes(&["xa-é", "xa-è"]), b"xa-\xc3");
-        assert_eq!(prefix_bytes(&["é", "è"]), b"\xc3");
+        // The common bytes of two names can end inside a character: the prefix ends before it.
+        assert_eq!(prefix(&["xa-é", "xa-è"]), "xa-");
+        assert_eq!(prefix(&["é", "è"]), "");
         assert_eq!(prefix(&["éa", "éb"]), "é");
     }
 
