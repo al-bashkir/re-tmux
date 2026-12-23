@@ -2957,6 +2957,12 @@ pub fn window_pane_set_mode_id(
         st.panes
             .with_mut_any(id, |p| p.screen = ShownScreen::Mode(mode_id))
     });
+    // A copy mode that comes back to the front can have missed a resize.
+    if std::ptr::eq(mode, &raw const WINDOW_COPY_MODE)
+        && let Some((sx, sy)) = with_state(|st| st.panes.with_any(id, |p| (p.sx, p.sy)))
+    {
+        window_mode_resize(mode_id, sx, sy);
+    }
 
     window_pane_mode_redraw(id);
     window_fire_pane_mode_changed("pane-mode-entered", id, p, Some(name), true);
