@@ -56,7 +56,8 @@ the pane. The prefix and the key bindings work as usual.
 
 `prefix a` closes a focused sidebar (unless it is kept open) and gives the
 focus to a sidebar that does not have it. If `mouse` is on, a click on an
-agent goes to it and the wheel moves the selection.
+agent goes to it and the wheel moves the selection. With `mouse-pointer` on,
+the pointer over the sidebar is the one for an empty area.
 
 ## Open by itself
 
