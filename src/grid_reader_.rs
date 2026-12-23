@@ -74,7 +74,8 @@ impl<'a> grid_reader<'a> {
         }
     }
 
-    pub fn cursor_left(&mut self, wrap: i32) {
+    /// Move the cursor off the padding cells of a wide character, to its first cell.
+    fn skip_padding(&mut self) {
         while self.cx > 0 {
             let gc = grid_get_cell(self.gd, self.cx, self.cy);
             if !gc.flags.intersects(grid_flag::PADDING) {
@@ -82,11 +83,16 @@ impl<'a> grid_reader<'a> {
             }
             self.cx -= 1;
         }
+    }
+
+    pub fn cursor_left(&mut self, wrap: i32) {
+        self.skip_padding();
         if self.cx == 0 && self.cy > 0 && (wrap != 0 || self.line_wrapped(self.cy - 1)) {
             self.cursor_up();
             self.cursor_end_of_line(0, 0);
         } else if self.cx > 0 {
             self.cx -= 1;
+            self.skip_padding();
         }
     }
 
