@@ -773,87 +773,71 @@ impl LayoutTree {
         }
     }
 
+    /// The smallest size of a cell that is spread; from top to bottom it counts the status line.
+    fn spread_minimum(&self, lc: LayoutCellId, type_: layout_type, env: &LayoutEnv) -> u32 {
+        if type_ == layout_type::LAYOUT_LEFTRIGHT {
+            return PANE_MINIMUM;
+        }
+        self.pane_minimum(lc, self.root(), type_, env)
+    }
+
     /// Spread cells evenly within a parent cell. Return true if a cell changed its size.
     pub fn spread_cell(&mut self, parent: LayoutCellId, env: &LayoutEnv) -> bool {
         let Some(cell) = self.get(parent) else {
             return false;
         };
-        let (type_, g, n) = (cell.type_, cell.g, cell.cells.len());
-
-        // Count number of tiled cells
-        let number = cell
+        let (type_, g) = (cell.type_, cell.g);
+        let cells: Vec<LayoutCellId> = cell
             .cells
             .iter()
-            .filter(|child| self.is_tiled(child.id) || self.has_tiled_child(child.id))
-            .count() as u32;
+            .map(|child| child.id)
+            .filter(|&child| self.takes_part(child))
+            .collect();
+        let number = cells.len() as u32;
         if number <= 1 {
             return false;
         }
 
-        // Calculate available size
         let size = match type_ {
             layout_type::LAYOUT_LEFTRIGHT => g.sx,
-            layout_type::LAYOUT_TOPBOTTOM => {
-                if self.add_horizontal_border(self.root(), parent, env.status) {
-                    g.sy - 1
-                } else {
-                    g.sy
-                }
-            }
+            layout_type::LAYOUT_TOPBOTTOM => g.sy,
             _ => return false,
         };
-
         if size < number - 1 {
             return false;
         }
 
-        let each = (size - (number - 1)) / number;
-        if each == 0 {
+        // Keep every cell at its smallest size, then share the space that is left.
+        let available = size - (number - 1);
+        let total: u32 = cells
+            .iter()
+            .map(|&lc| self.spread_minimum(lc, type_, env))
+            .fold(0, u32::wrapping_add);
+        if available < total {
             return false;
         }
-        // Remaining space after assigning that which can be evenly distributed.
-        // (C relies on unsigned wrap here: the first subtraction can go below zero.)
-        let mut remainder = size.wrapping_sub(number * (each + 1)).wrapping_add(1);
+        let extra = (available - total) / number;
+        let mut remainder = (available - total) % number;
 
         let mut changed = false;
-        for i in 0..n {
-            let Some(lc) = self.child_at(parent, i) else {
-                break;
-            };
-            if !self.is_tiled(lc) && !self.has_tiled_child(lc) {
-                continue;
-            }
+        for lc in cells {
+            let minimum = self.spread_minimum(lc, type_, env);
             let Some(lcg) = self.get(lc).map(|c| c.g) else {
                 continue;
             };
-            let change = match type_ {
-                layout_type::LAYOUT_LEFTRIGHT => {
-                    let mut change = each as i32 - lcg.sx as i32;
-                    if remainder > 0 {
-                        change += 1;
-                        remainder -= 1;
-                    }
-                    self.resize_adjust(lc, layout_type::LAYOUT_LEFTRIGHT, change, env);
-                    change
-                }
-                layout_type::LAYOUT_TOPBOTTOM => {
-                    let mut this = if self.add_horizontal_border(self.root(), lc, env.status) {
-                        each + 1
-                    } else {
-                        each
-                    };
-                    if remainder > 0 {
-                        this += 1;
-                        remainder -= 1;
-                    }
-                    let change = this as i32 - lcg.sy as i32;
-                    self.resize_adjust(lc, layout_type::LAYOUT_TOPBOTTOM, change, env);
-                    change
-                }
-                _ => 0,
+            let mut this = minimum + extra;
+            if remainder > 0 {
+                this += 1;
+                remainder -= 1;
+            }
+            let old = if type_ == layout_type::LAYOUT_LEFTRIGHT {
+                lcg.sx
+            } else {
+                lcg.sy
             };
-
+            let change = this.wrapping_sub(old) as i32;
             if change != 0 {
+                self.resize_adjust(lc, type_, change, env);
                 changed = true;
             }
         }
