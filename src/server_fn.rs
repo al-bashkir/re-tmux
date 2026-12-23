@@ -417,7 +417,8 @@ pub fn server_client_suspend_id(c: ClientId) {
     let Some((Some(_), flags)) = with_client(c, |c| (c.session, c.flags)) else {
         return;
     };
-    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+    // A control client has no terminal to suspend.
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL) {
         return;
     }
     with_state(|st| {
