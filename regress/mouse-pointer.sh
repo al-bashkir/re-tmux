@@ -122,6 +122,14 @@ $TMUX2 send-keys -l "$(printf '\033[<0;6;6m')"
 move 5 23
 want Status__0000 "status"
 
+# The pointer rests on a scrollbar that hides: it is over the pane then.
+$TMUX set -g pane-scrollbars auto-hide || exit 1
+move $((mid - 1)) 1
+move $((mid - 1)) 2
+want ScrollbarSlider__0000 "scrollbar"
+want Pane__0000 "scrollbar that is hidden"
+$TMUX set -g pane-scrollbars off || exit 1
+
 # Only letters, digits, - and _ go to the terminal.
 $TMUX set -g pointer-shape 'a b' || exit 1
 move 5 5

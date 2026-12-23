@@ -4866,9 +4866,7 @@ fn window_pane_scrollbar_redraw_visibility(id: PaneId) {
         return;
     };
     with_state(|st| {
-        st.windows.with_mut_any(w, |win| {
-            win.redraw_scene_generation = win.redraw_scene_generation.wrapping_add(1);
-        });
+        st.windows.with_mut_any(w, redraw_invalidate_scene);
         st.panes
             .with_mut_any(id, |p| p.flags |= window_pane_flags::PANE_REDRAW);
     });

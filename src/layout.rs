@@ -41,12 +41,6 @@ pub(crate) fn read_tree<R>(w: WindowId, f: impl FnOnce(&LayoutTree) -> R) -> Opt
     with_state(|st| st.windows.with_any(w, |win| f(&win.layout)))
 }
 
-/// Make the cached redraw scenes of a window out of date (the safe form of
-/// `redraw_invalidate_scene`).
-fn invalidate_scene(win: &mut window) {
-    win.redraw_scene_generation = win.redraw_scene_generation.wrapping_add(1);
-}
-
 /// The window of a pane and the cell of the pane, if it has both.
 pub fn layout_pane_cell(wp: PaneId) -> Option<(WindowId, LayoutCellId)> {
     with_state(|st| st.panes.with_any(wp, |p| p.window_id.zip(p.layout_cell))).flatten()
@@ -745,7 +739,7 @@ pub fn layout_resize_floating_pane_to(
             };
             if *current != size {
                 *current = size;
-                invalidate_scene(win);
+                redraw_invalidate_scene(win);
             }
         })
     });
@@ -806,7 +800,7 @@ pub fn layout_resize_floating_pane(
                 cell.g.sx = new_size as u32;
                 cell.g.xoff = new_off;
             }
-            invalidate_scene(win);
+            redraw_invalidate_scene(win);
             Ok(())
         })
     })

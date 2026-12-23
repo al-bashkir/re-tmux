@@ -1361,14 +1361,16 @@ fn redraw_scene_generation(w: WindowId) -> Option<u64> {
     with_state(|st| st.windows.with_any(w, |win| win.redraw_scene_generation))
 }
 
-/// Mark the cached redraw scenes of a window as out of date (nothing happens if it is gone).
+/// Mark the cached redraw scenes of a window as out of date. What is under the mouse may have
+/// changed too.
+pub(crate) fn redraw_invalidate_scene(w: &mut window) {
+    w.redraw_scene_generation = w.redraw_scene_generation.wrapping_add(1);
+    w.flags |= window_flag::UPDATEPOINTER;
+}
+
+/// `redraw_invalidate_scene` for the ID of a window (nothing happens if it is gone).
 pub fn redraw_invalidate_scene_id(w: WindowId) {
-    with_state(|st| {
-        st.windows.with_mut_any(w, |w| {
-            w.redraw_scene_generation = w.redraw_scene_generation.wrapping_add(1);
-            w.flags |= window_flag::UPDATEPOINTER;
-        })
-    });
+    with_state(|st| st.windows.with_mut_any(w, redraw_invalidate_scene));
 }
 
 /// With more damaged rectangles than this, they become one.
