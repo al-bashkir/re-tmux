@@ -15,7 +15,7 @@
 
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
-use crate::libc::{O_WRONLY, STDERR_FILENO, STDOUT_FILENO};
+use crate::libc::{O_RDWR, STDERR_FILENO, STDOUT_FILENO};
 use crate::sys::{self, ChildExec, ChildProcess, Fork, SignalMask, StdFd};
 use crate::*;
 
@@ -69,8 +69,8 @@ fn cmd_pipe_pane_child(
         sys::exit_now(1);
     }
 
-    // C does not check this call: a failed open fails the dup2 of the standard error below.
-    let Ok(null_fd) = sys::open(c"/dev/null", O_WRONLY, 0) else {
+    // For reading too: it is the standard input of the command without -O.
+    let Ok(null_fd) = sys::open(c"/dev/null", O_RDWR, 0) else {
         sys::exit_now(1);
     };
     let source = if out { &child_end } else { &null_fd };
