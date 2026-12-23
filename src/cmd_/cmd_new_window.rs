@@ -78,7 +78,6 @@ fn cmd_new_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         if idx != -1 {
             existing = session_winlink_at(s, idx);
         } else if let Some(wname) = &wname {
-            // The name is expanded already (C expands it a second time here).
             for wl in session_winlink_ids(s) {
                 let named = winlink_window(wl).is_some_and(|w| {
                     with_state(|st| {
