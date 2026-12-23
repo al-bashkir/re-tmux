@@ -2184,6 +2184,12 @@ pub fn window_copy_size_changed(id: ModeId) {
 
 /// The pane has a new size.
 fn window_copy_mode_resize(id: ModeId, sx: u32, sy: u32) {
+    let same = window_copy_with_data(id, |data| {
+        data.screen.size_x() == sx && data.screen.size_y() == sy
+    });
+    if same == Some(true) {
+        return;
+    }
     // The resize of the screens runs no server code: it changes only the data.
     let resized = window_copy_with_data(id, |data| {
         let mut wx = 0;

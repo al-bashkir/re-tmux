@@ -993,30 +993,63 @@ fn window_panes_set_preview(mode: ModeId) {
     let Some(pane) = with_data(mode, |data| data.target.pane) else {
         return;
     };
+    // The screen that the pane shows now: the mode is not on the screen yet.
     let preview = with_state(|st| {
         st.panes.with_mut_any(pane, |wp| {
-            let src = &mut wp.base;
-            let (sx, sy, hsize) = (src.grid().sx, src.grid().sy, src.grid().hsize);
+            window_pane_with_shown_screen(wp, |src| {
+                let (sx, sy) = (src.grid().sx, src.grid().sy);
 
-            let mut dst = Box::new(screen_new(sx, sy, 0));
-            ScreenWriter::start(&mut dst).fast_copy(src, 0, hsize, sx, sy);
-            dst.mode = src.mode;
-            dst.cx = src.cx;
-            dst.cy = src.cy;
-            dst
+                let mut dst = Box::new(screen_new(sx, sy, 0));
+                window_panes_copy_screen(&mut ScreenWriter::start(&mut dst), src, (0, 0), sx, sy);
+                dst.mode = src.mode;
+                dst.cx = src.cx;
+                dst.cy = src.cy;
+                dst
+            })
         })
-    });
+    })
+    .flatten();
     if let Some(preview) = preview {
         with_data(mode, |data| data.preview = Some(preview));
     }
 }
 
-/// Copy `sx` by `sy` cells of the screen of a pane to the cursor: the cells as they are if the
-/// preview is not smaller than the window, else a part of them.
-fn window_panes_copy(w: &mut ScreenWriter, src: &screen, whole: bool, sx: u32, sy: u32) {
+/// Copy `sx` by `sy` cells of a screen, with its selection, to the cursor, which is at `at`.
+fn window_panes_copy_screen(w: &mut ScreenWriter, src: &screen, at: (u32, u32), sx: u32, sy: u32) {
+    w.fast_copy(src, 0, src.grid().hsize, sx, sy);
+    if src.sel.is_none() {
+        return;
+    }
+    for y in 0..sy.min(src.grid().sy) {
+        for x in 0..sx.min(src.grid().sx) {
+            if !screen_check_selection(src, x, y) {
+                continue;
+            }
+            let gc = grid_view_get_cell(src.grid(), x, y);
+            let mut sel = gc;
+            if !screen_select_cell(src, &mut sel, &gc) {
+                continue;
+            }
+            sel.flags &= !grid_flag::SELECTED;
+            w.cursormove((at.0 + x) as i32, (at.1 + y) as i32);
+            w.cell(&sel);
+        }
+    }
+    w.cursormove(at.0 as i32, at.1 as i32);
+}
+
+/// Copy `sx` by `sy` cells of the screen of a pane to the cursor, which is at `at`: the cells as
+/// they are if the preview is not smaller than the window, else a part of them.
+fn window_panes_copy(
+    w: &mut ScreenWriter,
+    src: &screen,
+    at: (u32, u32),
+    whole: bool,
+    sx: u32,
+    sy: u32,
+) {
     if whole {
-        let hsize = src.grid().hsize;
-        w.fast_copy(src, 0, hsize, sx, sy);
+        window_panes_copy_screen(w, src, at, sx, sy);
     } else {
         w.preview(src, sx, sy);
     }
@@ -1047,7 +1080,10 @@ fn window_panes_draw_pane(p: &mut PanesPaint, wp: PaneId) {
 
     p.w.cursormove(x as i32, y as i32);
     let whole = osx <= dsx && osy <= dsy;
-    let preview = if wp == p.t.pane {
+    // The pane of the mode shows the preview itself, so its own screen is drawn, or the screen
+    // that it showed before.
+    let own = wp == p.t.pane;
+    let preview = if own {
         p.preview
             .as_deref_mut()
             .filter(|preview| sx <= preview.grid().sx && sy <= preview.grid().sy)
@@ -1055,13 +1091,19 @@ fn window_panes_draw_pane(p: &mut PanesPaint, wp: PaneId) {
         None
     };
     match preview {
-        Some(preview) => window_panes_copy(&mut p.w, preview, whole, sx, sy),
+        Some(preview) => window_panes_copy(&mut p.w, preview, (x, y), whole, sx, sy),
         None => {
             // The writer calls no server code (see `ScreenWriter`), so it can read the pane inside
             // the scope.
             with_state(|st| {
                 st.panes.with_mut_any(wp, |wp| {
-                    window_panes_copy(&mut p.w, &wp.base, whole, sx, sy);
+                    if own {
+                        window_panes_copy(&mut p.w, &wp.base, (x, y), whole, sx, sy);
+                    } else {
+                        window_pane_with_shown_screen(wp, |s| {
+                            window_panes_copy(&mut p.w, s, (x, y), whole, sx, sy);
+                        });
+                    }
                 })
             });
         }
@@ -1277,14 +1319,8 @@ fn window_panes_start(mode: ModeId, item: Option<CmdqItemId>, args: Option<&args
         with_state(|st| st.clients.with_mut_any(client, |c| c.references += 1));
     }
 
+    window_panes_set_preview(mode);
     if !args.has(b'Z') {
-        let zoomed = with_state(|st| {
-            st.windows
-                .with_any(w, |w| w.flags.intersects(window_flag::ZOOMED))
-        }) == Some(true);
-        if !zoomed {
-            window_panes_set_preview(mode);
-        }
         let zoomed = window_switch_zoom(pane);
         with_data(mode, |data| data.zoomed = Some(zoomed));
     }
