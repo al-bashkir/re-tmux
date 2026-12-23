@@ -5514,8 +5514,8 @@ impl window_copy_mode_data {
     }
 
     /// Go right, after the match that has the mark of the cell at fx,fy (nothing moves if the
-    /// cell has no mark). The move stops at the end of the grid, or goes to the start of it with
-    /// `wrapflag`.
+    /// cell has no mark). A match does not go on past the end of the grid: from there the move
+    /// stops, or goes to the start of the grid with `wrapflag`.
     fn move_after_search_mark(&self, gd: &grid, fx: &mut u32, fy: &mut u32, wrapflag: bool) {
         if let Some(start) = self.search_mark_at(gd, *fx, *fy)
             && self.mark_at(start as usize) != 0
@@ -5524,8 +5524,9 @@ impl window_copy_mode_data {
                 if self.mark_at(at as usize) != self.mark_at(start as usize) {
                     break;
                 }
-                // Stop if not wrapping and at the end of the grid.
-                if !wrapflag && *fx == gd.sx - 1 && *fy == gd.hsize + gd.sy - 1 {
+                // Without this stop a match that covers the whole grid has no end.
+                if *fx == gd.sx - 1 && *fy == gd.hsize + gd.sy - 1 {
+                    window_copy_move_right(gd, fx, fy, wrapflag);
                     break;
                 }
 
