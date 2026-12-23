@@ -499,7 +499,8 @@ pub fn cmdq_insert_hook_id(
     let args = &cmd.args;
 
     let mut ep = event_payload_create();
-    if let Some(current) = current {
+    // A session or window that is gone gives the hook no target.
+    if let Some(current) = current.filter(|c| c.is_valid()) {
         event_payload_set_target(&mut ep, current);
     }
     event_payload_set_cmdq_item_id(&mut ep, "_cmdq_item", item);
