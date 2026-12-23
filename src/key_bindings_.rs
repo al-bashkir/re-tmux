@@ -669,7 +669,7 @@ fn key_bindings_init_done() {
 
 pub fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 325] = [
+    static DEFAULTS: [&str; 327] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -979,6 +979,8 @@ pub fn key_bindings_init() {
         "bind -Tcopy-mode-vi V { send -X select-line }",
         "bind -Tcopy-mode-vi W { send -X next-space }",
         "bind -Tcopy-mode-vi X { send -X set-mark }",
+        "bind -Tcopy-mode-vi [ { send -X previous-prompt }",
+        "bind -Tcopy-mode-vi ] { send -X next-prompt }",
         "bind -Tcopy-mode-vi ^ { send -X back-to-indentation }",
         "bind -Tcopy-mode-vi b { send -X previous-word }",
         "bind -Tcopy-mode-vi e { send -X next-word-end }",
