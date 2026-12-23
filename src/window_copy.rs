@@ -3548,12 +3548,16 @@ fn window_copy_cmd_jump_to_mark(cs: &mut window_copy_cmd_state) -> window_copy_c
 }
 
 fn window_copy_cmd_next_prompt(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    window_copy_cursor_prompt(cs.id, 1, cs.wargs.has(b'o'));
+    for _ in 0..cs.prefix {
+        window_copy_cursor_prompt(cs.id, 1, cs.wargs.has(b'o'));
+    }
     window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_previous_prompt(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    window_copy_cursor_prompt(cs.id, 0, cs.wargs.has(b'o'));
+    for _ in 0..cs.prefix {
+        window_copy_cursor_prompt(cs.id, 0, cs.wargs.has(b'o'));
+    }
     window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
