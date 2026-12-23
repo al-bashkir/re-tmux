@@ -4250,11 +4250,12 @@ fn server_client_dispatch_command(id: ClientId, msg: &Imsg) -> i32 {
 
     match parsed {
         Ok(new_item) => {
-            cmdq_append_id(Some(id), new_item);
-            cmdq_append_id(
-                Some(id),
-                cmdq_new_callback("server_client_command_done", server_client_command_done),
-            );
+            // Behind the commands, in their sequence: it waits when they wait.
+            if let Some(last) = cmdq_append_id(Some(id), new_item) {
+                let done =
+                    cmdq_new_callback("server_client_command_done", server_client_command_done);
+                cmdq_insert_after_id(last, done);
+            }
         }
         Err(cause) => {
             let error = cmdq_new_callback("cmdq_error_callback", move |item| {

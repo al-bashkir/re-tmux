@@ -1307,23 +1307,28 @@ fn window_tree_get_target(item: &TreeItem) -> Option<(Vec<u8>, cmd_find_state)> 
     Some((target.into_bytes(), fs))
 }
 
-/// Run the command that was typed for the item.
+/// Run the command that was typed for the item, behind the commands of the items before it
+/// (`after` is the last of them).
 fn window_tree_command_each(
     mode: ModeId,
     item: ItemData,
     client: Option<ClientId>,
     entered: &[u8],
+    after: &mut Option<CmdqItemId>,
 ) {
     let Some(item) = item_of(mode, item) else {
         return;
     };
-    if let Some((name, fs)) = window_tree_get_target(&item) {
-        mode_tree_run_command_bytes(client, Some(&fs), entered, Some(&name));
+    if let Some((name, fs)) = window_tree_get_target(&item)
+        && let Some(last) = mode_tree_run_command_after(client, Some(&fs), entered, &name, *after)
+    {
+        *after = Some(last);
     }
 }
 
-/// Build the tree again after the queued commands have run, if the mode is still there.
-fn window_tree_queue_done(client: Option<ClientId>, mode: ModeId) {
+/// Build the tree again after the queued commands have run, if the mode is still there. The
+/// callback goes behind `after`, or at the end of the queue of the client.
+fn window_tree_queue_done(client: Option<ClientId>, mode: ModeId, after: Option<CmdqItemId>) {
     let item = cmdq_new_callback("window_tree_command_done", move |_| {
         if let Some(pane) = with_data(mode, |data| data.pane) {
             mode_tree_build_id(mode);
@@ -1332,7 +1337,10 @@ fn window_tree_queue_done(client: Option<ClientId>, mode: ModeId) {
         }
         cmd_retval::CMD_RETURN_NORMAL
     });
-    cmdq_append_id(client, item);
+    match after {
+        Some(after) => cmdq_insert_after_id(after, item),
+        None => cmdq_append_id(client, item),
+    };
 }
 
 /// The prompt that asks for a command to run for each tagged item.
@@ -1354,10 +1362,11 @@ impl PromptHandler for CommandPrompt {
             return prompt_result::PROMPT_CLOSE;
         }
 
+        let mut after = None;
         mode_tree_each_tagged_id(self.mode, true, |item| {
-            window_tree_command_each(self.mode, item, client, text);
+            window_tree_command_each(self.mode, item, client, text, &mut after);
         });
-        window_tree_queue_done(client, self.mode);
+        window_tree_queue_done(client, self.mode, after);
 
         prompt_result::PROMPT_CLOSE
     }
@@ -1389,11 +1398,12 @@ impl PromptHandler for RenamePrompt {
         let mut line = format!("{} ", self.command).into_bytes();
         line.extend_from_slice(&args_escape_bytes(text));
         // The text is one escaped argument, so the line always parses.
+        let mut after = None;
         if let Ok(cmdlist) = cmd_parse_bytes(&line, None) {
             let state = cmdq_state::new(None, None, cmdq_state_flags::empty());
-            cmdq_append_list(client, &cmdlist, &Rc::new(state));
+            after = cmdq_append_list(client, &cmdlist, &Rc::new(state));
         }
-        window_tree_queue_done(client, self.mode);
+        window_tree_queue_done(client, self.mode, after);
 
         prompt_result::PROMPT_CLOSE
     }
@@ -1512,7 +1522,7 @@ impl PromptHandler for KillPrompt {
         }
         server_renumber_all();
 
-        window_tree_queue_done(client, self.mode);
+        window_tree_queue_done(client, self.mode, None);
 
         prompt_result::PROMPT_CLOSE
     }

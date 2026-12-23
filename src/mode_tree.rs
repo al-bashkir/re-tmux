@@ -2828,7 +2828,19 @@ pub fn mode_tree_run_command_bytes(
     template: &[u8],
     name: Option<&[u8]>,
 ) {
-    mode_tree_run_command(client, fs, template, name, None);
+    mode_tree_run_command(client, fs, template, name, None, None);
+}
+
+/// The same, with the commands behind the item `after` (at the end of the queue with none). It
+/// gives the last item that it queued, so that the next commands can go behind it.
+pub fn mode_tree_run_command_after(
+    client: Option<ClientId>,
+    fs: Option<&cmd_find_state>,
+    template: &[u8],
+    name: &[u8],
+    after: Option<CmdqItemId>,
+) -> Option<CmdqItemId> {
+    mode_tree_run_command(client, fs, template, Some(name), None, after)
 }
 
 /// The same for a line of the file of switch-mode -f: the commands have it as `switch_item`.
@@ -2839,7 +2851,7 @@ pub fn mode_tree_run_command_item(
     name: &[u8],
     switch_item: &[u8],
 ) {
-    mode_tree_run_command(client, fs, template, Some(name), Some(switch_item));
+    mode_tree_run_command(client, fs, template, Some(name), Some(switch_item), None);
 }
 
 fn mode_tree_run_command(
@@ -2848,11 +2860,12 @@ fn mode_tree_run_command(
     template: &[u8],
     name: Option<&[u8]>,
     switch_item: Option<&[u8]>,
-) {
+    after: Option<CmdqItemId>,
+) -> Option<CmdqItemId> {
     let command = template_replace(template, name, 1);
     let command = until_nul(&command);
     if command.is_empty() {
-        return;
+        return None;
     }
     // A client that has no entry is no client.
     let client = client.filter(|&c| client_exists_any(c));
@@ -2867,13 +2880,20 @@ fn mode_tree_run_command(
                 }
                 status_message_set_id(Some(c), -1, 1, false, false, &error);
             }
+            None
         }
         Ok(cmdlist) => {
             let mut state = cmdq_state::new(fs, None, cmdq_state_flags::empty());
             if let Some(item) = switch_item {
                 state.add_format_bytes("switch_item", item);
             }
-            cmdq_append_list(client, &cmdlist, &Rc::new(state));
+            let state = Rc::new(state);
+            match after {
+                Some(after) => {
+                    cmdq_insert_after_id(after, cmdq_new_commands(&cmdlist, Some(&state)))
+                }
+                None => cmdq_append_list(client, &cmdlist, &state),
+            }
         }
     }
 }

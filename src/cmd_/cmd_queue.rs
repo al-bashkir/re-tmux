@@ -402,10 +402,14 @@ pub fn cmdq_merge_formats(item: CmdqItemId, ft: &mut format_tree) {
 
 /// Queue the commands of a parsed list at the end of the queue of a client (`None` for the global
 /// queue). The items share `state`, and they hold the list, so the caller keeps no reference of its
-/// own.
-pub fn cmdq_append_list(client: Option<ClientId>, cmdlist: &Rc<cmd_list>, state: &Rc<cmdq_state>) {
+/// own. It gives the last item of the queue.
+pub fn cmdq_append_list(
+    client: Option<ClientId>,
+    cmdlist: &Rc<cmd_list>,
+    state: &Rc<cmdq_state>,
+) -> Option<CmdqItemId> {
     let first = cmdq_new_commands(cmdlist, Some(state));
-    cmdq_append_id(client, first);
+    cmdq_append_id(client, first)
 }
 
 /// Append an item and the items that follow it in its chain to the queue of a client (`None` for
