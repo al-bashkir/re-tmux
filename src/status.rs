@@ -151,9 +151,7 @@ pub fn status_position_top(c: ClientId) -> bool {
     with_state(|st| {
         let s = st.clients.with_any(c, client_session_id)??;
         st.sessions.with_any(s, |s| {
-            s.options
-                .as_deref()
-                .map(|oo| oo.number("status-position"))
+            s.options.as_deref().map(|oo| oo.number("status-position"))
         })?
     }) == Some(0)
 }
