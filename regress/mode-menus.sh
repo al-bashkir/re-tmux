@@ -56,7 +56,8 @@ OUTER=$($TMUX2 list-panes -F '#{pane_id}' | head -n 1)
 # keys KEY...: send keys to the client.
 # mouse SEQUENCE: send mouse events (SGR) in one write. A click that comes
 # within 300 ms of an earlier one is a double click (the time is fixed in the
-# server): wait before the events.
+# server): wait before the events. A click that opens a menu has no release:
+# one in the same input closes the menu.
 keys() { $TMUX2 send-keys -t "$OUTER" "$@" || fail "send-keys failed"; }
 mouse()
 {
@@ -129,7 +130,7 @@ bufmode()
 	shown "choose-buffer" '(0) one' '(1) three' '(2) two'
 }
 bufmode
-mouse '\033[<2;10;2M\033[<2;10;2m'
+mouse '\033[<2;10;2M'
 shown "buffer menu" \
 	'┌───────three───────┐' \
 	'│ Paste         (p) │' \
@@ -146,23 +147,23 @@ gone "the menu closes" "Delete Tagged"
 shown "the list after Delete" '(0) one' '(1) two'
 
 # A key of the menu: t tags the row, D deletes the tagged rows.
-mouse '\033[<2;10;1M\033[<2;10;1m'
+mouse '\033[<2;10;1M'
 shown "menu of one" '┌────────one────────┐'
 keys t
 gone "the menu closes after t" "Delete Tagged"
 shown "tagged" '(0) one*'
-mouse '\033[<2;10;1M\033[<2;10;1m'
+mouse '\033[<2;10;1M'
 keys D
 buffers "Delete Tagged" "two "
 
 # Escape and a click outside the menu close it; the mode stays.
 bufmode
-mouse '\033[<2;10;2M\033[<2;10;2m'
+mouse '\033[<2;10;2M'
 shown "menu" '│ Cancel        (q) │'
 keys Escape
 gone "Escape closes the menu" "Delete Tagged"
 mode "after Escape" 1
-mouse '\033[<2;10;2M\033[<2;10;2m'
+mouse '\033[<2;10;2M'
 shown "menu again" '│ Cancel        (q) │'
 mouse '\033[<0;70;20M\033[<0;70;20m'
 gone "a click outside closes the menu" "Delete Tagged"
@@ -170,7 +171,7 @@ mode "after a click outside" 1
 buffers "no buffer is deleted" "three two one "
 
 # Cancel (the key q of the menu) leaves the mode.
-mouse '\033[<2;10;2M\033[<2;10;2m'
+mouse '\033[<2;10;2M'
 shown "menu" '│ Cancel        (q) │'
 keys q
 mode "Cancel" 0
@@ -178,7 +179,7 @@ mode "Cancel" 0
 # The menu outside the list (the empty space of the mode, here in the preview)
 # scrolls the preview and has Cancel; the items of the row are not in it.
 bufmode
-mouse '\033[<2;10;22M\033[<2;10;22m'
+mouse '\033[<2;10;22M'
 shown "menu outside" \
 	'│ Scroll Left  (<) │' \
 	'│ Scroll Right (>) │' \
@@ -191,7 +192,7 @@ mode "Cancel outside" 0
 # Expand opens the row.
 $TMUX customize-mode -t a:0 || fail "customize-mode failed"
 shown "customize-mode" '(0)   + Server Options' '(1)   + Session Options'
-mouse '\033[<2;10;2M\033[<2;10;2m'
+mouse '\033[<2;10;2M'
 shown "customize menu" \
 	'┌──Session Options─┐' \
 	'│ Select   (Enter) │' \
@@ -210,7 +211,7 @@ mode "customize-mode left" 0
 # choose-client: the menu of a client has Detach; the key d detaches it.
 $TMUX choose-client -t a:0 || fail "choose-client failed"
 shown "choose-client" '(0) /dev/'
-mouse '\033[<2;10;1M\033[<2;10;1m'
+mouse '\033[<2;10;1M'
 shown "client menu" \
 	'│ Detach        (d) │' \
 	'│ Detach Tagged (D) │' \
