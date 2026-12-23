@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fails on tmux 3.8 on purpose: the usage of list-keys lacks a space there.
+# Fails on tmux 3.8 on purpose: the list-keys usage has another space, and an empty size is "empty".
 
 # The parse of the arguments of a command and the texts of its errors: an
 # unknown or invalid flag, a flag with no argument, -? (the usage), the
@@ -233,7 +233,7 @@ check_split '0::200x35 200x24' -l 20% -l 40%
 check_split '1:invalid tiled geometry too small:' -l -5
 check_split '1:invalid tiled geometry invalid:' -l x
 check_split '1:invalid tiled geometry invalid:' -l 5x
-check_split '1:invalid tiled geometry invalid:' -l ''
+check_split '1:invalid tiled geometry empty:' -l ''
 check_split '1:invalid tiled geometry invalid:' -p x
 check_split '1:invalid tiled geometry too large:' -p 130
 check_split '1:invalid tiled geometry too large:' -l 99999999999

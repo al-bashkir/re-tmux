@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: 3.8 has no cause "empty" for an empty number.
 
 # A number or a percentage in a flag of a command can be a format
 # (send-keys -N, capture-pane -S and -E, new-pane -x -y -X -Y): the format is
@@ -70,7 +71,7 @@ check '0:-4,4 40x6' new-pane -d -X -5 -Y 3 -P -F "$F"
 check '0:4,2 6x2' new-pane -d -x '10%' -y '20%' -P -F "$F"
 check '0:14x10' new-pane -d -x '#{e|*:2,10}%' -y '50%' -P -F '#{pane_width}x#{pane_height}'
 check '1:position invalid' new-pane -d -X abc -P
-check '1:position invalid' new-pane -d -X '' -P
+check '1:position empty' new-pane -d -X '' -P
 check '1:position invalid' new-pane -d -Y '#{x}' -P
 check '1:position invalid' new-pane -d -x 1x -P
 check '1:position too large' new-pane -d -Y '200%' -P
