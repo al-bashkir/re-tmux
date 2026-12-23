@@ -209,7 +209,7 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if args.has(b'N') {
-        match args.strtonum_expand(item, b'N', 1, i64::from(u32::MAX)) {
+        match args.strtonum_expand(item, b'N', 1, 1000) {
             Ok(n) => np = n as u32,
             Err(cause) => {
                 cmdq_error_id!(item, "repeat count {}", cause.to_string_lossy());
