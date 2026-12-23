@@ -396,17 +396,11 @@ impl LayoutTree {
         }
     }
 
-    /// Find the nearest neighbour. Prefers cells "after" the specified cell. This behavior
-    /// defines how cell dimensions are redistributed when a cell is hidden/shown and
-    /// floated/tiled.
+    /// Find a tiled sibling, preferring the preceding cell.
     pub fn neighbour(&self, id: LayoutCellId) -> Option<LayoutCellId> {
-        let parent = self.get(id)?.parent?;
-        let mut direction = true;
-        if Some(id) == self.get(parent)?.cells.last().map(|item| item.id) {
-            direction = !direction;
-        }
-        self.neighbour_dir(id, direction)
-            .or_else(|| self.neighbour_dir(id, !direction))
+        self.get(id)?.parent?;
+        self.neighbour_dir(id, false)
+            .or_else(|| self.neighbour_dir(id, true))
     }
 }
 

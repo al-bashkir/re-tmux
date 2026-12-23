@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the space of a tiled pane comes from the next pane there.
 
 . ./regress-common.inc
 
@@ -44,7 +45,7 @@ $TMUX set -g status off || exit 1
 $TMUX split-window -d 'sleep 100' || exit 1
 $TMUX new-pane -d -x 20 -y 10 -X 5 -Y 3 'sleep 100' || exit 1
 $TMUX join-pane -s %2 -t %2 || fail "tile"
-want='%0 fl=0 80x12 @0,0 act=0|%1 fl=0 80x5 @0,19 act=0|%2 fl=0 80x5 @0,13 act=1|'
+want='%0 fl=0 80x5 @0,0 act=0|%1 fl=0 80x11 @0,13 act=0|%2 fl=0 80x6 @0,6 act=1|'
 [ "$(state)" = "$want" ] || fail "tile: $(state)"
 stop_server $TMUX
 sleep 0.3
@@ -54,7 +55,7 @@ $TMUX new -d -x80 -y8 'sleep 100' || exit 1
 $TMUX set -g status off || exit 1
 $TMUX split-window -d -t %0 'sleep 100' || exit 1
 $TMUX split-window -d -t %1 'sleep 100' || exit 1
-$TMUX new-pane -d -x 20 -y 5 -X 5 -Y 1 'sleep 100' || exit 1
+$TMUX new-pane -d -t %1 -x 20 -y 5 -X 5 -Y 1 'sleep 100' || exit 1
 before=$(state)
 out=$($TMUX join-pane -d -s %3 -t %3 2>&1) && fail "tiled with no space"
 [ "$out" = "no space for a new pane" ] || fail "no space: $out"

@@ -1,11 +1,11 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the space of a closed pane goes to the next pane there.
 
 . ./regress-common.inc
 
-# When a tiled pane is closed, its space goes to the next tiled cell, or to
-# the previous one for the last cell (tmux b1b184cdb8, layout_cell_get_neighbour;
-# it was the previous cell for any cell but the first). A floating pane in the
-# window is never a neighbour.
+# When a tiled pane is closed, its space goes to the previous tiled cell, or to
+# the next one for the first cell (layout_cell_get_neighbour). A floating pane
+# in the window is never a neighbour.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -21,14 +21,14 @@ check() {
 	[ "$got" = "$1 " ] || fail "$2: got '$got', want '$1'"
 }
 
-# Three panes side by side: closing the middle one gives the space to the right.
+# Three panes side by side: closing the middle one gives the space to the left.
 $TMUX new -d -x80 -y24 'sleep 100' || exit 1
 $TMUX set -g status off || exit 1
 $TMUX split-window -h -t %0 'sleep 100' || fail "split 1"
 $TMUX split-window -h -t %1 'sleep 100' || fail "split 2"
 check '%0:40x24 %1:19x24 %2:19x24' "three panes"
 $TMUX kill-pane -t %1 || fail "kill middle"
-check '%0:40x24 %2:39x24' "middle closed"
+check '%0:60x24 %2:19x24' "middle closed"
 stop_server $TMUX
 sleep 1
 
@@ -50,7 +50,7 @@ $TMUX split-window -v -t %1 'sleep 100' || fail "split 6"
 $TMUX new-pane -x 20 -y 5 'sleep 100' || fail "new-pane"
 $TMUX kill-pane -t %1 || fail "kill middle with floating"
 want=$($TMUX list-panes -F '#{pane_id}:#{pane_width}x#{pane_height}' -f '#{!=:#{pane_id},%3}' | tr '\n' ' ')
-[ "$want" = '%0:80x12 %2:80x11 ' ] || fail "floating case: got '$want'"
+[ "$want" = '%0:80x18 %2:80x5 ' ] || fail "floating case: got '$want'"
 
 $TMUX kill-server 2>/dev/null
 exit 0

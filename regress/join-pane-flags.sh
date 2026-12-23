@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the space of a moved pane goes to the next pane there.
 
 # join-pane: the source pane moves to the window of the target pane (also in
 # another session), the window of the source is killed when it has no pane
@@ -105,9 +106,9 @@ $TMUX split-window -d -t u:0 sleep 100 || fail "split failed"
 $TMUX split-window -d -t u:0 sleep 100 || fail "split failed"
 check "$(panes u:0)" '%3@0,0:80x3 %8@0,4:80x2 %7@0,7:80x5 %4@0,13:80x11' "u before the sizes"
 $TMUX join-pane -d -l 5 -s u:0.2 -t u:0.0 || fail "join-pane -l failed"
-check "$(panes u:0)" '%3@0,0:80x1 %7@0,2:80x1 %8@0,4:80x2 %4@0,7:80x17' "-l 5"
+check "$(panes u:0)" '%3@0,0:80x1 %7@0,2:80x1 %8@0,4:80x8 %4@0,13:80x11' "-l 5"
 $TMUX join-pane -d -h -l 25% -s u:0.2 -t u:0.0 || fail "join-pane -l 25% failed"
-check "$(panes u:0)" '%3@0,0:59x1 %8@60,0:20x1 %7@0,2:80x1 %4@0,4:80x20' "-h -l 25%"
+check "$(panes u:0)" '%3@0,0:59x1 %8@60,0:20x1 %7@0,2:80x10 %4@0,13:80x11' "-h -l 25%"
 check "$(err join-pane -d -l 9999 -s u:0.2 -t u:0.0)" "size or position no space for a new pane" "-l 9999"
 check "$(err join-pane -d -l abc -s u:0.2 -t u:0.0)" "size or position invalid tiled geometry invalid" "-l abc"
 check "$(err join-pane -d -p 101 -s u:0.2 -t u:0.0)" "size or position invalid tiled geometry too large" "-p 101"
