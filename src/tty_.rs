@@ -1046,7 +1046,7 @@ pub fn tty_putc(tty: &mut tty, ch: u8) {
         && ch >= 0x20
         && ch != 0x7f
         && tty.cy == tty.sy - 1
-        && tty.cx + 1 >= tty.sx
+        && tty.cx.wrapping_add(1) >= tty.sx
     {
         return;
     }
@@ -1064,7 +1064,7 @@ pub fn tty_putc(tty: &mut tty, ch: u8) {
         if tty.cx >= tty.sx {
             tty.cx = 1;
             if tty.cy != tty.rlower {
-                tty.cy += 1;
+                tty.cy = tty.cy.wrapping_add(1);
             }
 
             // On !am terminals, force the cursor position to where
@@ -1112,16 +1112,17 @@ pub fn tty_putn(tty: &mut tty, mut buf: &[u8], width: u32) {
     }
 
     tty_add(tty, &without_c1(buf));
-    if tty.cx + width > tty.sx {
-        tty.cx = (tty.cx + width) - tty.sx;
+    // The position can be unknown (`u32::MAX`): C `u_int` sums wrap.
+    if tty.cx.wrapping_add(width) > tty.sx {
+        tty.cx = tty.cx.wrapping_add(width) - tty.sx;
         if tty.cx <= tty.sx {
-            tty.cy += 1;
+            tty.cy = tty.cy.wrapping_add(1);
         } else {
             tty.cx = u32::MAX;
             tty.cy = u32::MAX;
         }
     } else {
-        tty.cx += width;
+        tty.cx = tty.cx.wrapping_add(width);
     }
 }
 
@@ -4124,6 +4125,17 @@ mod tests {
     #[test]
     fn a_bright_aixterm_colour_is_kept_for_another_bright_aixterm_colour() {
         assert!(bright_kept_by_fg_change(91, 92));
+    }
+
+    /// The cursor position can be unknown (`u32::MAX`, after `tty_invalidate`): C adds to it and
+    /// wraps.
+    #[test]
+    fn text_at_an_unknown_cursor_position_wraps_the_column() {
+        let mut t = tty::new();
+        t.term = Some(Box::new(tty_term::blank()));
+        (t.sx, t.sy, t.cx, t.cy) = (80, 24, u32::MAX, u32::MAX);
+        tty_putn(&mut t, b"ab", 2);
+        assert_eq!((t.cx, t.cy), (1, u32::MAX));
     }
 
     /// A new tty has the state that all zero bytes had: the numbers are 0, the flags are off, and
