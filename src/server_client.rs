@@ -2807,6 +2807,8 @@ enum ModeScreen {
     Pane(PaneId),
     /// The active screen of the status line of the client.
     Status,
+    /// No screen, only the cursor of a prompt of a pane.
+    PanePrompt(PromptId),
 }
 
 /// Run `f` on the screen that a pane shows. A pane whose mode is gone shows its base screen. It
@@ -2831,6 +2833,8 @@ fn mode_of_screen(c: ClientId, src: ModeScreen) -> Option<mode_flag> {
         ModeScreen::Menu(id) => menu_with_screen(id, |s| s.mode),
         ModeScreen::Pane(id) => with_pane_screen(id, |s| s.mode),
         ModeScreen::Status => with_client(c, |cl| cl.status.active().mode),
+        // Set only after the mode is read.
+        ModeScreen::PanePrompt(_) => None,
     }
 }
 
@@ -2854,6 +2858,14 @@ fn window_has_mouse_all_pane(w: WindowId) -> bool {
 /// end the sync (if no redraw of the window is deferred) and put the flags back. A source with no
 /// screen sets the mode with no screen.
 fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, flags: tty_flags) {
+    let prompt_screen = match src {
+        ModeScreen::PanePrompt(id) => prompt_default_cursor(id).map(|(cstyle, cmode, ccolour)| {
+            let mut s = screen_new(1, 1, 0);
+            (s.default_cstyle, s.default_mode, s.default_ccolour) = (cstyle, cmode, ccolour);
+            s
+        }),
+        _ => None,
+    };
     client_update(c, |cl| {
         let tty = &mut cl.tty;
         let found = match src {
@@ -2868,6 +2880,10 @@ fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, fla
             ModeScreen::Pane(id) => {
                 with_pane_screen(id, |s| tty_update_mode(tty, mode, Some(s))).is_some()
             }
+            ModeScreen::PanePrompt(_) => prompt_screen
+                .as_ref()
+                .map(|s| tty_update_mode(tty, mode, Some(s)))
+                .is_some(),
         };
         if !found {
             tty_update_mode(tty, mode, None);
@@ -2975,6 +2991,13 @@ pub fn server_client_reset_state(c: ClientId) {
             prompt = true;
         } else {
             prompt = server_client_prompt_cursor(c, wp, &mut mode, &mut cx, &mut cy);
+            // The cursor is the one of the prompt, not of the pane.
+            if prompt
+                && let Some(id) = with_state(|st| st.panes.with_any(wp, |p| p.prompt_id)).flatten()
+            {
+                src = ModeScreen::PanePrompt(id);
+                mode &= !mode_flag::MODE_CURSOR_BLINKING_SET;
+            }
         }
         if !prompt {
             let mut cursor = false;

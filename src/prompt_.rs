@@ -1622,6 +1622,20 @@ fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, Vec<u8>, style
     (pl, expanded, sy)
 }
 
+/// The cursor style and colour of a prompt, in command mode or not.
+fn prompt_cursor_of(pr: &prompt) -> (screen_cursor_style, mode_flag, i32) {
+    if pr.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
+        (pr.command_cstyle, pr.command_cmode, pr.command_ccolour)
+    } else {
+        (pr.cstyle, pr.cmode, pr.ccolour)
+    }
+}
+
+/// The cursor style, mode flags and cursor colour of a prompt. None if the prompt is gone.
+pub fn prompt_default_cursor(id: PromptId) -> Option<(screen_cursor_style, mode_flag, i32)> {
+    with_state(|st| st.prompts.with(id, prompt_cursor_of))
+}
+
 /// Draw prompt in the line `prompt_line`, in the columns that begin at `area_x` and are
 /// `area_width` wide. `cursor_x` gets the column of the cursor of the prompt.
 pub fn prompt_draw_to(
@@ -1638,16 +1652,8 @@ pub fn prompt_draw_to(
     };
     let (ax, py, aw) = (area_x, prompt_line, area_width);
 
-    // Choose the cursor colour and style for this prompt.
-    if copy.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-        w.set_default_cursor(
-            copy.command_cstyle,
-            copy.command_cmode,
-            copy.command_ccolour,
-        );
-    } else {
-        w.set_default_cursor(copy.cstyle, copy.cmode, copy.ccolour);
-    }
+    let (cstyle, cmode, ccolour) = prompt_cursor_of(&copy);
+    w.set_default_cursor(cstyle, cmode, ccolour);
 
     let (pl, expanded, sy) = prompt_layout(&copy, ax, aw);
     let mut gc = sy.gc;
