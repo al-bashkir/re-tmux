@@ -26,7 +26,7 @@ sleep 1
 
 menu=$($TMUX list-keys -T root -F '#{key_command}' MouseDown3Pane) ||
 	fail "list-keys MouseDown3Pane"
-for text in "Hide Line Numbers" "Show Line Numbers" "send-keys -X line-numbers-toggle" \
+for text in "Line Numbers Off" "Line Numbers On" "send-keys -X line-numbers-toggle" \
     "Refresh Off" "Refresh On" "send-keys -X refresh-toggle"; do
 	case "$menu" in
 	*"$text"*) ;;

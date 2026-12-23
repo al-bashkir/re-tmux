@@ -28,6 +28,7 @@ check() {
 		[ $n -gt 100 ] && fail "no output of the pane"
 		sleep 0.1
 	done
+	$TMUX set -g copy-mode-line-numbers "${numbers:-off}" || fail "line numbers"
 	$TMUX copy-mode || fail "copy-mode"
 	$TMUX send-keys -X top-line || fail "top-line"
 	$TMUX send-keys -X start-of-line || fail "start-of-line"
@@ -41,6 +42,11 @@ check 'http://x/z' 'http://x/z'
 check 'http://x/\364\220\200\200z' "$(printf 'http://x/\364\220\200\200z')"
 check 'http://x/a\364\220\200\200\364\220\200\200b' "$(printf 'http://x/a\364\220\200\200\364\220\200\200b')"
 check 'http://x/\200\351z' 'http://x/\200\351z'
+
+# Line numbers move the text to the right on the screen: the address is still the
+# one of the cell under the cursor. The first cell of the link is column 5.
+numbers=absolute
+check 'http://x/n' 'http://x/n'
 
 $TMUX display -p ok >/dev/null 2>&1 || fail "the server exited"
 $TMUX kill-server 2>/dev/null

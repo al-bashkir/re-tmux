@@ -2065,7 +2065,10 @@ pub fn window_copy_cursor_hyperlink_cb(ft: &format_tree) -> format_table_type {
         return format_table_type::None;
     };
     let v = window_copy_view(id);
-    window_copy_get_hyperlink(id, v.cx, v.cy).map_or_default(Into::into)
+    // The cursor is on the screen right of the line numbers.
+    let sx = window_copy_with_data(id, |data| data.screen.size_x()).unwrap_or_default();
+    let x = window_copy_cursor_offset(id, v.cx, sx);
+    window_copy_get_hyperlink(id, x, v.cy).map_or_default(Into::into)
 }
 
 /// Callback for `copy_cursor_word`: the word under the cursor.
