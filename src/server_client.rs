@@ -901,6 +901,8 @@ fn server_client_pane_border_side(
         // PANE_SCROLLBARS_RIGHT or none.
         fxoff + fsx + sb_pad + sb_w
     };
+    // The scrollbar is part of the borders of a floating pane.
+    let right_limit = if floating { bdr_right } else { fxoff + fsx };
     // C 3.7 (9aa9a92f72) checks the top border only for a floating pane here, which would make
     // the top border of a tiled pane with a status line "nowhere"; 3.8 checks it for all panes.
     if py >= fyoff - 1 && py <= fyoff + fsy {
@@ -912,10 +914,15 @@ fn server_client_pane_border_side(
             return Some("Left");
         }
     }
-    if px >= bdr_left && px <= fxoff + fsx {
-        // The cell next to a floating left corner also resizes.
-        if floating && px == bdr_left + 1 && (py == bdr_top || py == bdr_bottom) {
-            return Some("Left");
+    if px >= bdr_left && px <= right_limit {
+        // The cells beside the bottom corners of a floating pane also resize.
+        if floating && py == bdr_bottom {
+            if px == bdr_left + 1 {
+                return Some("Left");
+            }
+            if px == bdr_right - 1 {
+                return Some("Right");
+            }
         }
         if py == bdr_bottom {
             return Some("Bottom");
@@ -1034,7 +1041,7 @@ fn server_client_check_mouse_in_pane(
             && (px == bdr_left || py == yoff - 1 || py == yoff + psy)
         {
             // Floating or separate left, bottom or top border.
-            let at = if px == bdr_left || (px == bdr_left + 1 && floating) {
+            let at = if px == bdr_left {
                 "Left"
             } else if py == yoff - 1 {
                 "Top"

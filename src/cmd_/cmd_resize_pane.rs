@@ -267,9 +267,27 @@ pub fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, 
     (mouse_past_side(m, x), y)
 }
 
-/// Resize or move a floating pane (the pane the drag started in) with the mouse. A corner or border
-/// of the pane is dragged; the top border moves the pane. This is the update of
-/// `MouseDragUpdate::ResizeFloating`.
+/// The position of the mouse in the window, kept inside the part of the window that the client
+/// shows: `(ox, oy, width, height)`, of a size that is not zero. A client can send any position.
+fn mouse_position_in_view(m: &mouse_event, view: (u32, u32, u32, u32)) -> (i64, i64) {
+    let (ox, oy, width, height) = view;
+    let mut x = i64::from(m.x) - i64::from(m.sidebar);
+    let mut y = i64::from(m.y);
+    if m.sideat == 0 {
+        x -= i64::from(m.sidewidth);
+    }
+    if m.statusat == 0 {
+        y -= i64::from(m.statuslines);
+    }
+    (
+        x.clamp(0, i64::from(width) - 1) + i64::from(ox),
+        y.clamp(0, i64::from(height) - 1) + i64::from(oy),
+    )
+}
+
+/// Drag the top border to move a floating pane (the pane the drag started in) or any other border
+/// to resize it. Drag a corner to resize in both directions. On the bottom border, the first two
+/// and last two cells act as corners. This is the update of `MouseDragUpdate::ResizeFloating`.
 pub fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
     let min = PANE_MINIMUM as i64;
 
@@ -299,9 +317,7 @@ pub fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
     }) else {
         return;
     };
-    let Some((wsx, wsy, sb_pos)) =
-        with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy, win.sb_pos)))
-    else {
+    let Some(sb_pos) = with_state(|st| st.windows.with_any(w, |win| win.sb_pos)) else {
         return;
     };
     let (lcsx, lcsy) = (lcg.sx as i64, lcg.sy as i64);
@@ -310,6 +326,8 @@ pub fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
     // The left and right borders are outside the scrollbar.
     let mut left = wxoff - 1;
     let mut right = wxoff + sx;
+    let top = wyoff - 1;
+    let bottom = wyoff + sy;
     if window_pane_scrollbar_reserve_id(wp) {
         if sb_pos == PANE_SCROLLBARS_LEFT {
             left -= wp_sb;
@@ -318,82 +336,76 @@ pub fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
         }
     }
 
-    let (x, y) = cmd_resize_pane_mouse_position(m, m.x, m.y);
-    let (lx, ly) = cmd_resize_pane_mouse_position(m, m.lx, m.ly);
+    // Keep the drag inside the part of the window that the client can see.
+    let Some(((_, ox, oy, width, height), drag_x, drag_y)) = with_state(|st| {
+        st.clients.with_any(c, |c| {
+            let tty = &c.tty;
+            (tty_window_offset(tty), tty.mouse_drag_x, tty.mouse_drag_y)
+        })
+    }) else {
+        return;
+    };
+    if width == 0 || height == 0 {
+        return;
+    }
+    let (x, y) = mouse_position_in_view(m, (ox, oy, width, height));
 
-    // A client can send any position: keep the sizes and offsets in the window (positions
-    // that are not in the window would be a pane of any size).
-    let size_x = |v: i64| v.max(min).min((wsx as i64).max(min)) as u32;
-    let size_y = |v: i64| v.max(min).min((wsy as i64).max(min)) as u32;
-    // The tty code adds the pane offsets as unsigned numbers (a pane has no negative offset
-    // yet), so the pane stays at 0 or more.
-    let off_x = |v: i64| v.clamp(0, wsx as i64) as i32;
-    let off_y = |v: i64| v.clamp(0, wsy as i64) as i32;
+    // The grabbed cell stays on its border as the pane changes. (It is an int in C.)
+    let (lx, ly) = (i64::from(drag_x as i32), i64::from(drag_y as i32));
 
-    let new_sx;
-    let new_sy;
-    let new_xoff;
-    let new_yoff;
-    if (lx == left || lx == left + 1) && ly == wyoff - 1 {
+    // A grabbed position that a client made up gives no size or offset past the largest window.
+    let max = i64::from(WINDOW_MAXIMUM);
+    let size = |v: i64| v.clamp(min, max) as u32;
+    let off = |v: i64| v.clamp(-max, max) as i32;
+
+    let (mut new_sx, mut new_sy) = (lcsx as u32, lcsy as u32);
+    let (mut new_xoff, mut new_yoff) = (lcxoff as i32, lcyoff as i32);
+    if lx == left && ly == top {
         // Top left corner.
-        new_sx = size_x(lcsx + (lx - x));
-        new_sy = size_y(lcsy + (ly - y));
-        new_xoff = off_x(x + 1); // because mouse is on border at xoff - 1
-        new_yoff = off_y(y + 1);
-    } else if (lx == right + 1 || lx == right) && ly == wyoff - 1 {
+        new_sx = size(lcsx + (lx - x));
+        new_sy = size(lcsy + (ly - y));
+        new_xoff = off(lcxoff + (x - lx));
+        new_yoff = off(lcyoff + (y - ly));
+    } else if lx == right && ly == top {
         // Top right corner.
-        new_sx = size_x(x - lcxoff);
-        new_sy = size_y(lcsy + (ly - y));
-        new_xoff = lcxoff as i32;
-        new_yoff = off_y(y + 1);
-    } else if (lx == left || lx == left + 1) && ly == wyoff + sy {
+        new_sx = size(lcsx + (x - lx));
+        new_sy = size(lcsy + (ly - y));
+        new_yoff = off(lcyoff + (y - ly));
+    } else if (lx == left || lx == left + 1) && ly == bottom {
         // Bottom left corner.
-        new_sx = size_x(lcsx + (lx - x));
-        if y - lcyoff < min {
+        if lcsy + (y - ly) < min {
             return;
         }
-        new_sy = size_y(y - lcyoff);
-        new_xoff = off_x(x + 1);
-        new_yoff = lcyoff as i32;
-    } else if (lx == right + 1 || lx == right) && ly == wyoff + sy {
+        new_sx = size(lcsx + (lx - x));
+        new_sy = size(lcsy + (y - ly));
+        new_xoff = off(lcxoff + (x - lx));
+    } else if (lx == right || lx == right - 1) && ly == bottom {
         // Bottom right corner.
-        new_sx = size_x(x - lcxoff);
-        new_sy = size_y(y - lcyoff);
-        new_xoff = lcxoff as i32;
-        new_yoff = lcyoff as i32;
+        new_sx = size(lcsx + (x - lx));
+        new_sy = size(lcsy + (y - ly));
     } else if lx == right {
         // Right border.
-        if x - lcxoff < min {
+        if lcsx + (x - lx) < min {
             return;
         }
-        new_sx = size_x(x - lcxoff);
-        new_sy = lcsy as u32;
-        new_xoff = lcxoff as i32;
-        new_yoff = lcyoff as i32;
+        new_sx = size(lcsx + (x - lx));
     } else if lx == left {
         // Left border.
         if lcsx + (lx - x) < min {
             return;
         }
-        new_sx = size_x(lcsx + (lx - x));
-        new_sy = lcsy as u32;
-        new_xoff = off_x(x + 1);
-        new_yoff = lcyoff as i32;
-    } else if ly == wyoff + sy {
+        new_sx = size(lcsx + (lx - x));
+        new_xoff = off(lcxoff + (x - lx));
+    } else if ly == bottom {
         // Bottom border.
-        if y - lcyoff < min {
+        if lcsy + (y - ly) < min {
             return;
         }
-        new_sx = lcsx as u32;
-        new_sy = size_y(y - lcyoff);
-        new_xoff = lcxoff as i32;
-        new_yoff = lcyoff as i32;
-    } else if ly == wyoff - 1 {
+        new_sy = size(lcsy + (y - ly));
+    } else if ly == top {
         // Top border (move instead of resize).
-        new_sx = lcsx as u32;
-        new_sy = lcsy as u32;
-        new_xoff = off_x(lcxoff + (x - lx));
-        new_yoff = off_y(y + 1);
+        new_xoff = off(lcxoff + (x - lx));
+        new_yoff = off(lcyoff + (y - ly));
     } else {
         return;
     }
@@ -409,6 +421,34 @@ pub fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
         },
     );
     layout_fix_panes(w, None);
+
+    // Advance the grab point only along the edges that are resized.
+    if let Some((new_wxoff, new_wyoff, new_wsx, new_wsy)) = with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            (
+                i64::from(p.xoff),
+                i64::from(p.yoff),
+                i64::from(p.sx),
+                i64::from(p.sy),
+            )
+        })
+    }) {
+        let mut dx = new_wxoff - wxoff;
+        let mut dy = new_wyoff - wyoff;
+        if lx == right || (ly == bottom && lx == right - 1) {
+            dx += new_wsx - sx;
+        }
+        if ly == bottom {
+            dy += new_wsy - sy;
+        }
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                c.tty.mouse_drag_x = c.tty.mouse_drag_x.wrapping_add(dx as u32);
+                c.tty.mouse_drag_y = c.tty.mouse_drag_y.wrapping_add(dy as u32);
+            })
+        });
+    }
+
     if let Some(old) = old {
         window_redraw_floating_pane(wp, old);
     }
