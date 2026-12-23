@@ -19,8 +19,8 @@ pub static CMD_RENAME_WINDOW_ENTRY: cmd_entry = cmd_entry {
     name: "rename-window",
     alias: Some("renamew"),
 
-    args: args_parse::new("t:", 1, 1, None),
-    usage: "[-t target-window] new-name",
+    args: args_parse::new("nt:", 1, 1, None),
+    usage: "[-n] [-t target-window] new-name",
 
     target: cmd_entry_flag::new(
         b't',
@@ -39,7 +39,11 @@ fn cmd_rename_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
 
     let template = self_.args.string(0).map_or(&[][..], CStr::to_bytes);
-    let name = format_single_from_target_bytes(item, template);
+    let name = if self_.args.has(b'n') {
+        template.to_vec()
+    } else {
+        format_single_from_target_bytes(item, template)
+    };
     if !check_name_bytes(&name) {
         invalid_name_error_id(item, "window", &name);
         return cmd_retval::CMD_RETURN_ERROR;

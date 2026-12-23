@@ -19,8 +19,8 @@ pub static CMD_SELECT_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "select-pane",
     alias: Some("selectp"),
 
-    args: args_parse::new("DdegLlMmP:RT:t:UZ", 0, 0, None), // -P and -g deprecated
-    usage: "[-DdeLlMmRUZ] [-T title] [-t target-pane]",
+    args: args_parse::new("DdegLlMmnP:RT:t:UZ", 0, 0, None), // -P and -g deprecated
+    usage: "[-DdeLlMmnRUZ] [-T title] [-t target-pane]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -324,7 +324,11 @@ fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if let Some(template) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
-        let title = format_single_from_target_bytes(item, template);
+        let title = if args.has(b'n') {
+            template.to_vec()
+        } else {
+            format_single_from_target_bytes(item, template)
+        };
         if window_pane_set_title_id(wp, &title) {
             window_pane_fire_title_changed_id(wp, &title);
             // Not for each pane-title-changed event: a program can set many titles in a second.
