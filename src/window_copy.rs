@@ -810,7 +810,7 @@ impl window_copy_mode_data {
     /// Put the cursor on the next line of the history that starts a prompt, or the start of the
     /// output of a command (with `start_output`), going up (`direction` 0) or down. It gives false
     /// if there is none.
-    fn cursor_prompt(&mut self, gd: &grid, direction: i32, start_output: bool) -> bool {
+    fn cursor_prompt(&self, gd: &grid, direction: i32, start_output: bool) -> Option<u32> {
         let mut line = (gd.hsize - self.oy) + self.cy;
 
         let line_flag = if start_output {
@@ -829,24 +829,14 @@ impl window_copy_mode_data {
 
         loop {
             if line == end_line {
-                return false;
+                return None;
             }
             line = line.wrapping_add_signed(add);
 
             if grid_peek_line(gd, line).is_some_and(|gl| gl.flags.intersects(line_flag)) {
-                break;
+                return Some(line);
             }
         }
-
-        self.cx = 0;
-        if line > gd.hsize {
-            self.cy = line - gd.hsize;
-            self.oy = 0;
-        } else {
-            self.cy = 0;
-            self.oy = gd.hsize - line;
-        }
-        true
     }
 
     /// Is there a selection (or a selection of lines)?
@@ -7595,15 +7585,12 @@ pub fn window_copy_cursor_down(id: ModeId, scroll_only: i32) {
 }
 
 pub fn window_copy_cursor_prompt(id: ModeId, direction: i32, start_output: bool) {
-    if window_copy_with(id, |data, gd| {
+    let Some(Some(line)) = window_copy_with(id, |data, gd| {
         data.cursor_prompt(gd, direction, start_output)
-    }) != Some(true)
-    {
+    }) else {
         return;
-    }
-
-    window_copy_update_selection(id, 1, 0);
-    window_copy_redraw_screen(id);
+    };
+    window_copy_scroll_to(id, 0, line, false);
 }
 
 /// Draw the screen again after the view scrolled `ny` lines (`up`: to the newer lines): the lines
@@ -7885,23 +7872,16 @@ pub fn window_copy_drag_release(c: Option<ClientId>, m: &mouse_event) {
 }
 
 pub fn window_copy_jump_to_mark(id: ModeId) {
-    window_copy_with(id, |data, gd| {
-        let tmx = data.cx;
-        let tmy = gd.hsize + data.cy - data.oy;
-        data.cx = data.mx;
-        if data.my < gd.hsize {
-            data.cy = 0;
-            data.oy = gd.hsize - data.my;
-        } else {
-            data.cy = data.my - gd.hsize;
-            data.oy = 0;
-        }
-        data.mx = tmx;
-        data.my = tmy;
+    let Some((mx, my)) = window_copy_with(id, |data, gd| {
+        let mark = (data.mx, data.my);
+        data.mx = data.cx;
+        data.my = gd.hsize + data.cy - data.oy;
         data.showmark = 1;
-    });
-    window_copy_update_selection(id, 0, 0);
-    window_copy_redraw_screen(id);
+        mark
+    }) else {
+        return;
+    };
+    window_copy_scroll_to(id, mx, my, false);
 }
 
 /// Scroll up if the cursor went off the visible screen.
@@ -8308,15 +8288,15 @@ mod tests {
         gd.linedata[3].flags |= grid_line_flag::START_OUTPUT;
         let mut d = copy_data(&gd);
         d.cx = 4;
-        assert!(d.cursor_prompt(&gd, 1, false));
-        assert_eq!((d.cx, d.cy, d.oy), (0, 1, 0));
+        assert_eq!(d.cursor_prompt(&gd, 1, false), Some(1));
+        d.cy = 1;
         // Down again: there is no other prompt.
-        assert!(!d.cursor_prompt(&gd, 1, false));
-        assert!(d.cursor_prompt(&gd, 1, true));
-        assert_eq!((d.cx, d.cy), (0, 3));
-        assert!(d.cursor_prompt(&gd, 0, false));
-        assert_eq!((d.cx, d.cy), (0, 1));
-        assert!(!d.cursor_prompt(&gd, 0, false));
+        assert_eq!(d.cursor_prompt(&gd, 1, false), None);
+        assert_eq!(d.cursor_prompt(&gd, 1, true), Some(3));
+        d.cy = 3;
+        assert_eq!(d.cursor_prompt(&gd, 0, false), Some(1));
+        d.cy = 1;
+        assert_eq!(d.cursor_prompt(&gd, 0, false), None);
     }
 
     /// Select the cells from (sx, sy) to (ex, ey): the selection of the screen of the mode and
