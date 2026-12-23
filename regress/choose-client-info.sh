@@ -40,6 +40,13 @@ for text in 'Client Name' 'Terminal Type' 'TERM ' 'Bytes Written' 'Features' 'es
 done
 [ "$(count 'TERM .*xterm-256color')" = 1 ] || fail "i: no TERM value"
 [ "$(count BBBB)" = 0 ] || fail "i: preview shown"
+# The rows of the feature table.
+[ "$(count 'extkeys.*focus')" = 0 ] || fail "i: focus on the clipboard row"
+for text in 'focus  *hyperlinks  *ignorefkeys' 'margins  *mouse  *osc7' \
+    'overline  *programstatus  *progressbar  *rectfill' \
+    'sixel  *strikethrough  *sync  *title' 'usstyle  *utf8'; do
+	[ "$(count "$text")" = 1 ] || fail "i: no row '$text'"
+done
 $TMUX send-keys -t %1 i
 sleep 1
 [ "$(count 'view: preview')" = 1 ] || fail "i again: not the preview view"
