@@ -1692,6 +1692,17 @@ pub fn format_cb_client_name(ft: &format_tree) -> format_table_type {
         .map_or_default(|name| format!("{}", _b(&name)).into())
 }
 
+pub fn format_cb_client_pending(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| {
+        c.tty
+            .flags
+            .intersects(tty_flags::TTY_OPENED)
+            .then(|| format!("{}", c.tty.out_len()))
+    })
+    .flatten()
+    .map_or_default(Into::into)
+}
+
 pub fn format_cb_client_pid(ft: &format_tree) -> format_table_type {
     ft.with_client(|c| format!("{}", c.pid as c_long).into())
         .unwrap_or_default()
@@ -3251,6 +3262,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("client_last_session", format_cb_client_last_session),
     format_table_entry::safe("client_mode_format", format_cb_client_mode_format),
     format_table_entry::safe("client_name", format_cb_client_name),
+    format_table_entry::safe("client_pending", format_cb_client_pending),
     format_table_entry::safe("client_pid", format_cb_client_pid),
     format_table_entry::safe("client_prefix", format_cb_client_prefix),
     format_table_entry::safe("client_readonly", format_cb_client_readonly),

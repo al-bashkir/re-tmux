@@ -448,7 +448,9 @@ fn tty_block_maybe(tty: &mut tty, redraw: usize, expired: bool) -> i32 {
     if size == 0 {
         tty.flags &= !tty_flags::TTY_NOBLOCK;
     }
-    if tty.flags.intersects(tty_flags::TTY_NOBLOCK)
+    if tty
+        .flags
+        .intersects(tty_flags::TTY_NOBLOCK | tty_flags::TTY_NOBACKOFF)
         || size < TTY_BLOCK_START(tty.sx, tty.sy) as usize
         || redraw > 0
     {
@@ -550,6 +552,11 @@ pub fn tty_open(c: &mut client) -> Result<(), Vec<u8>> {
         | tty_flags::TTY_BLOCK
         | tty_flags::TTY_TIMER
         | tty_flags::TTY_GRACE);
+    // Read once, when the terminal is opened.
+    c.tty.flags.set(
+        tty_flags::TTY_NOBACKOFF,
+        options_global_number("disable-backoff") != 0,
+    );
 
     let bits = id_bits(ClientId(c.id));
     let Some(fd) = c.fd.as_deref().map(std::os::fd::AsFd::as_fd) else {

@@ -2290,6 +2290,7 @@ bitflags::bitflags! {
         const TTY_WINSZAPPLY = 0x80000;
         /// The output is large: the timer gives the terminal a short time before the tty blocks.
         const TTY_GRACE = 0x100000;
+        const TTY_NOBACKOFF = 0x200000;
         const TTY_HAVEPROGRAMSTATUS = 0x400000;
     }
 }

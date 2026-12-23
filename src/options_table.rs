@@ -335,7 +335,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 280 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 281 +cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -442,6 +442,14 @@ pub static OPTIONS_TABLE: [options_table_entry; 280 + cfg!(feature = "utempter")
         scope: OPTIONS_TABLE_SERVER,
         default_str: Some(TMUX_TERM),
         text: Some("Default for the 'TERM' environment variable."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "disable-backoff",
+        type_: options_table_type::OPTIONS_TABLE_FLAG,
+        scope: OPTIONS_TABLE_SERVER,
+        default_num: 0,
+        text: Some("Whether to disable output backoff for slow clients."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
