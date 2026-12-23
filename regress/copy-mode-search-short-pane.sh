@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: a match can go below a pane of fewer than four rows
 
 . ./regress-common.inc
 

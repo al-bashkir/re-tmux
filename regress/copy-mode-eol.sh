@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: it has no copy-mode-keep-column
 
 # Keep the cursor column across short lines without padding copied text.
 PATH=/bin:/usr/bin

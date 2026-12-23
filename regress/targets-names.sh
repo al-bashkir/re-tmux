@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: a target made from an empty session name fails
 
 . ./regress-common.inc
 

@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: select-layout -E leaves out cells with tiled panes
 
 . ./regress-common.inc
 

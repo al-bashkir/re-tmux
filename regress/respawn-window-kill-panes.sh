@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: a zoomed window that respawns stops tmux 3.8
 
 # respawn-window -k destroys every pane but the first, including the active
 # pane. The window must be left with the first pane active and must be drawn

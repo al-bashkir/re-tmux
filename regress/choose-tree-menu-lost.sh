@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: tmux 3.8 crashes when the client of the menu is gone
 
 . ./regress-common.inc
 

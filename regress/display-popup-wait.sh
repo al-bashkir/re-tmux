@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: its popups are not modal panes
 
 # Leaving a modal window must not finish its command before the pane exits.
 

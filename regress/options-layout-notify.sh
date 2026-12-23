@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: an option that changes the layout fires no event
 
 . ./regress-common.inc
 

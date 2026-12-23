@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: it has no display-panes -P
 
 . ./regress-common.inc
 
