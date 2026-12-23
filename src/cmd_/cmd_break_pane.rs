@@ -152,6 +152,11 @@ fn cmd_break_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_ERROR;
     }
 
+    // A floating pane stays floating in its new window, at the same place.
+    let floating = layout_pane_is_floating(wp)
+        .then(|| layout_pane_geometry(wp))
+        .flatten();
+
     // C chooses the new active pane of the old window from the links that the removed pane
     // keeps, so read them before the pane leaves the list.
     let stale = pane_neighbours(w, wp);
@@ -210,6 +215,13 @@ fn cmd_break_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     // After session_attach: layout_init resizes the pane and its mode (customize-mode) needs
     // the window in a session to rebuild.
     layout_init(w, wp);
+    if let Some(g) = floating
+        && let Some((_, lc)) = layout_pane_cell(wp)
+    {
+        layout_set_cell_floating(w, lc, true);
+        layout_set_cell_size(w, lc, g.sx, g.sy, g.xoff, g.yoff);
+        layout_fix_panes(w, None);
+    }
     window_pane_set_flags_id(wp, window_pane_flags::PANE_CHANGED);
     window_pane_palette_from_options_id(wp);
 

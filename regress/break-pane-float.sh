@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: 3.8 tiles a floating pane that moves to its own window.
 
 . ./regress-common.inc
 
@@ -70,6 +71,16 @@ $TMUX break-pane -W -s %1 -X 99999999999 2>&1 | grep -q 'failed to float pane: p
 $TMUX break-pane -W -s %1 -x 30 -y 10 -X -20 -Y -8 || fail "negative position"
 $TMUX break-pane -W -s %0 -x 5000 -y 5000 -X 1 -Y 1 || fail "huge size"
 $TMUX list-panes >/dev/null || fail "server stopped"
+
+# A floating pane that moves to a window of its own stays floating, at the same
+# place.
+id=$($TMUX new-pane -dPF '#{pane_id}' -x 30 -y 8 -X 12 -Y 4 'sleep 100') ||
+    fail "new-pane"
+geom='#{pane_floating_flag}:#{pane_width}:#{pane_height}:#{pane_left}:#{pane_top}'
+was=$($TMUX display -p -t "$id" "$geom")
+$TMUX break-pane -d -s "$id" || fail "break-pane of a floating pane"
+got=$($TMUX display -p -t "$id" "$geom")
+[ "$got" = "$was" ] || fail "broken out floating pane: '$got', was '$was'"
 
 $TMUX kill-server 2>/dev/null
 exit 0
