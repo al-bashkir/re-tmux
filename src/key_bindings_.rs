@@ -17,13 +17,15 @@ use std::rc::Rc;
 
 use crate::*;
 
+// `run -C` expands and parses this text, and the menu expands it again: session names are quoted
+// for both (q/s and q/e), and the rename prompt gets its name only when it opens.
 macro_rules! DEFAULT_SESSION_MENU {
     () => {
         concat!(
-            " #{S/t:#{?#{&&:#{<:#{loop_index},6},#{!:#{session_active}}},'Switch To #[underscore]#{session_name}' '' {switch-client -t=#{session_id}#} ,}}",
+            " #{S/t:#{?#{&&:#{<:#{loop_index},6},#{!:#{session_active}}},'Switch To #[underscore]'#{q/s;q/e:session_name} '' {switch-client -t=#{session_id}#} ,}}",
             " ''",
             " 'Renumber' 'N' {move-window -r}",
-            " 'Rename' 'r' {command-prompt -I '#S' {rename-session -- '%%'}}",
+            " 'Rename' 'r' {command-prompt -I '####S' {rename-session -n -- '%%'}}",
             " 'Detach' 'd' {detach-client}",
             " ''",
             " 'New Session' 's' {new-session}",
@@ -42,7 +44,7 @@ macro_rules! DEFAULT_WINDOW_MENU {
             " 'Kill' 'X' {kill-window}",
             " 'Respawn' 'R' {respawn-window -k}",
             " '#{?pane_marked,Unmark,Mark}' 'm' {select-pane -m}",
-            " 'Rename' 'n' {command-prompt -FI \"#W\" {rename-window -t '#{window_id}' -- '%%'}}",
+            " 'Rename' 'n' {command-prompt -FI \"##W\" {rename-window -nt '#{window_id}' -- '%%'}}",
             " ''",
             " 'New After' 'w' {new-window -a}",
             " 'New At End' 'W' {new-window}"
@@ -676,7 +678,7 @@ pub fn key_bindings_init() {
         "bind -N 'Break pane to a new window' ! { break-pane }",
         "bind -N 'Split window vertically' '\"' { split-window }",
         "bind -N 'List all paste buffers' '#' { list-buffers }",
-        "bind -N 'Rename current session' '$' { command-prompt -I'#S' { rename-session -- '%%' } }",
+        "bind -N 'Rename current session' '$' { command-prompt -I'#S' { rename-session -n -- '%%' } }",
         "bind -N 'Split window horizontally' % { split-window -h }",
         "bind -N 'Kill current window' & { confirm-before -p\"kill-window #W? (y/n)\" kill-window }",
         "bind -N 'Prompt for window index to select' \"'\" { command-prompt -pindex { select-window -t ':%%' } }",
@@ -684,7 +686,7 @@ pub fn key_bindings_init() {
         "bind -N 'Toggle pane between floating and tiled' @ { if -F '#{pane_floating_flag}' { join-pane } { break-pane -W } }",
         "bind -N 'Switch to previous client' ( { switch-client -p }",
         "bind -N 'Switch to next client' ) { switch-client -n }",
-        "bind -N 'Rename current window' , { command-prompt -I'#W' { rename-window -- '%%' } }",
+        "bind -N 'Rename current window' , { command-prompt -I'#W' { rename-window -n -- '%%' } }",
         "bind -N 'Delete the most recent paste buffer' - { delete-buffer }",
         "bind -N 'Move the current window' . { command-prompt { move-window -t '%%' } }",
         "bind -N 'Describe key binding' '/' { command-prompt -kpkey  { list-keys -1N '%%' } }",
@@ -706,7 +708,7 @@ pub fn key_bindings_init() {
         "bind -N 'Spread panes out evenly' E { select-layout -E }",
         "bind -N 'Switch to the last client' L { switch-client -l }",
         "bind -N 'Clear the marked pane' M { select-pane -M }",
-        "bind -N 'Change the pane title' T { command-prompt -I'#T' { select-pane -T '%%' } }",
+        "bind -N 'Change the pane title' T { command-prompt -I'#T' { select-pane -nT '%%' } }",
         "bind -N 'Enter copy mode' [ { copy-mode }",
         "bind -N 'Paste the most recent paste buffer' ] { paste-buffer -p }",
         "bind -N 'Show or hide the agents sidebar' a { toggle-agents }",
@@ -816,8 +818,8 @@ pub fn key_bindings_init() {
         /* Mouse wheel up on status line. */
         "bind -n WheelUpStatus { previous-window }",
         /* Mouse button 3 down on status left. */
-        concat!("bind -n MouseDown3StatusLeft { run -C \"display-menu -t= -xM -yW -T '#[align=centre]#{session_name}' ", DEFAULT_SESSION_MENU!(), "\" }"),
-        concat!("bind -n M-MouseDown3StatusLeft { run -C \"display-menu -t= -xM -yW -T '#[align=centre]#{session_name}' ", DEFAULT_SESSION_MENU!(), "\" }"),
+        concat!("bind -n MouseDown3StatusLeft { run -C \"display-menu -t= -xM -yW -T '#[align=centre]'#{q/s;q/e:session_name} ", DEFAULT_SESSION_MENU!(), "\" }"),
+        concat!("bind -n M-MouseDown3StatusLeft { run -C \"display-menu -t= -xM -yW -T '#[align=centre]'#{q/s;q/e:session_name} ", DEFAULT_SESSION_MENU!(), "\" }"),
         /* Mouse button 3 down on status line. */
         concat!( "bind -n MouseDown3Status { display-menu -t= -xW -yW -T '#[align=centre]#{window_index}:#{window_name}' ", DEFAULT_WINDOW_MENU!(), "}"),
         concat!( "bind -n M-MouseDown3Status { display-menu -t= -xW -yW -T '#[align=centre]#{window_index}:#{window_name}' ", DEFAULT_WINDOW_MENU!(), "}"),
