@@ -193,6 +193,8 @@ impl client {
         let mut tty = tty::new();
         tty.sx = 80;
         tty.sy = 24;
+        // Unknown until the terminal reports them; a control client has none.
+        (tty.fg, tty.bg) = (-1, -1);
         tty.theme_colours = [8; COLOUR_THEME_COUNT];
 
         Box::new(client {
