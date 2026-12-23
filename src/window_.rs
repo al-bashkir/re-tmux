@@ -2957,10 +2957,12 @@ pub fn window_pane_set_mode_id(
         st.panes
             .with_mut_any(id, |p| p.screen = ShownScreen::Mode(mode_id))
     });
-    // A copy mode that comes back to the front can have missed a resize.
+    // A copy mode that comes back to the front can have missed a resize. With the redraw flag set
+    // first, the resize sends nothing to the terminal: the redraw of the pane does.
     if std::ptr::eq(mode, &raw const WINDOW_COPY_MODE)
         && let Some((sx, sy)) = with_state(|st| st.panes.with_any(id, |p| (p.sx, p.sy)))
     {
+        window_pane_set_flags_id(id, window_pane_flags::PANE_REDRAW);
         window_mode_resize(mode_id, sx, sy);
     }
 
