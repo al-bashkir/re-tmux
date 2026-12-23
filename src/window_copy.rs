@@ -7826,7 +7826,8 @@ pub fn window_copy_start_drag(c: Option<ClientId>, m: &mouse_event) {
                 window_copy_update_cursor(id, x, y);
                 (x, y) = window_copy_cursor_peek(id, CursorMove::PreviousWordStart(&separators));
                 if let Some(top) = window_copy_with(id, |data, gd| gd.hsize - data.oy) {
-                    y -= top;
+                    // The word can start above the view: the cursor goes to the first row.
+                    y = y.saturating_sub(top);
                 }
             }
             window_copy_update_cursor(id, x, y);
