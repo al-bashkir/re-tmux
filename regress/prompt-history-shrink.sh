@@ -9,6 +9,8 @@
 PATH=/bin:/usr/bin
 TERM=screen
 
+. ./regress-common.inc
+
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
@@ -72,6 +74,42 @@ $TMUX display -p alive >/dev/null 2>&1 || fail "server stopped by Down"
 [ "$(line)" = ">" ] || fail "after Down: '$(line)', want '>'"
 $TMUX2 send-keys Escape
 sleep 0.3
+
+# The index is at the end of the shrunken history: what Up and Down give then
+# is what the prompt runs.
+add_history() {
+	$TMUX command-prompt -b -t "$c2" 'set -g @b "%%"' || fail "command-prompt"
+	$TMUX send-keys -K -c "$c2" -l "$1" || fail "send-keys"
+	$TMUX send-keys -K -c "$c2" Enter || fail "send-keys"
+	wait_for_output "$1" $TMUX show -gqv @b || fail "line $1 not entered"
+}
+
+# Walk three lines up under a prompt of the first client, then shrink the
+# history to one new line.
+shrink() {
+	$TMUX clear-prompt-history -T command || fail "clear-prompt-history"
+	$TMUX set -gu @a
+	for w in one two three; do
+		add_history $w
+	done
+	$TMUX command-prompt -b -t "$c1" 'set -g @a "%%"' || fail "command-prompt"
+	$TMUX send-keys -K -c "$c1" Up Up Up || fail "send-keys"
+	$TMUX clear-prompt-history -T command || fail "clear-prompt-history"
+	add_history new
+}
+
+accepted() {
+	$TMUX send-keys -K -c "$c1" Enter || fail "send-keys"
+	wait_for_output new $TMUX show -gqv @a ||
+		fail "$1: prompt accepted '$($TMUX show -gqv @a)', not 'new'"
+}
+
+shrink
+$TMUX send-keys -K -c "$c1" Up C-u Down Up || fail "server stopped by Up"
+accepted "after Up"
+shrink
+$TMUX send-keys -K -c "$c1" Down Up || fail "server stopped by Down"
+accepted "after Down"
 
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null
