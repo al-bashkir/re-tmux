@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: 3.8 writes %begin before the command waits.
 
 # A foreground run-shell reply belongs in one command block in control mode.
 # Pane output and notifications must still reach the client during the wait.
