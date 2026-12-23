@@ -640,6 +640,7 @@ mod tests {
         sb_always: false,
         sb_width: 0,
         sb_pad: 0,
+        pane_sb: Vec::new(),
     };
 
     /// A tree whose root is a leaf, and panes (the first is the cell of the root's leaf).

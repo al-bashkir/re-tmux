@@ -656,7 +656,7 @@ impl LayoutTree {
             let split_env = LayoutEnv {
                 sb_width,
                 sb_pad,
-                ..*env
+                ..env.clone()
             };
             if !self.split_check_space(lcneighbour, type_, &split_env) {
                 return false;
@@ -1166,6 +1166,7 @@ mod tests {
         sb_always: false,
         sb_width: 0,
         sb_pad: 0,
+        pane_sb: Vec::new(),
     };
 
     /// A tree with a root that is a node of the type, and tiled leaves of the widths and heights.

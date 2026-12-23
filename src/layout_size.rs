@@ -21,7 +21,7 @@
 use crate::*;
 
 /// What the size code needs to know about the window of a tree.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct LayoutEnv {
     /// The setting `pane-border-status` of the window.
     pub status: pane_status,
@@ -30,6 +30,17 @@ pub struct LayoutEnv {
     /// Width and padding of the scrollbar of the active pane.
     pub sb_width: u32,
     pub sb_pad: u32,
+    /// The room of the scrollbar (width and padding) of each pane of the window.
+    pub pane_sb: Vec<(PaneId, u32)>,
+}
+
+impl LayoutEnv {
+    /// The room that the scrollbar takes in a cell: the one of its pane, and for a node the one
+    /// of the active pane.
+    fn scrollbar_room(&self, wp: Option<PaneId>) -> u32 {
+        wp.and_then(|wp| self.pane_sb.iter().find(|p| p.0 == wp))
+            .map_or(self.sb_width.wrapping_add(self.sb_pad), |p| p.1)
+    }
 }
 
 impl layout_cell {
@@ -229,6 +240,27 @@ impl LayoutTree {
         }
     }
 
+    /// The smallest size of a pane cell, with its scrollbar and its status line. `root` is the
+    /// root of the layout that is drawn.
+    pub(crate) fn pane_minimum(
+        &self,
+        id: LayoutCellId,
+        root: Option<LayoutCellId>,
+        type_: layout_type,
+        env: &LayoutEnv,
+    ) -> u32 {
+        let mut minimum = PANE_MINIMUM;
+        if type_ == layout_type::LAYOUT_LEFTRIGHT {
+            if env.sb_always {
+                minimum = minimum
+                    .wrapping_add(env.scrollbar_room(self.get(id).and_then(|lc| lc.wp)));
+            }
+        } else if self.add_horizontal_border(root, id, env.status) {
+            minimum += 1;
+        }
+        minimum
+    }
+
     /// Calculate how much size is available to be removed from a cell.
     pub fn resize_check(&self, id: LayoutCellId, type_: layout_type, env: &LayoutEnv) -> u32 {
         let Some(lc) = self.get(id) else {
@@ -242,24 +274,12 @@ impl LayoutTree {
 
         if lc.type_ == layout_type::LAYOUT_WINDOWPANE {
             // Space available in this cell only.
-            let (available, minimum) = if type_ == layout_type::LAYOUT_LEFTRIGHT {
-                let minimum = if env.sb_always {
-                    PANE_MINIMUM
-                        .wrapping_add(env.sb_width)
-                        .wrapping_add(env.sb_pad)
-                } else {
-                    PANE_MINIMUM
-                };
-                (lc.g.sx, minimum)
+            let available = if type_ == layout_type::LAYOUT_LEFTRIGHT {
+                lc.g.sx
             } else {
-                let minimum = if self.add_horizontal_border(self.root(), id, env.status) {
-                    PANE_MINIMUM + 1
-                } else {
-                    PANE_MINIMUM
-                };
-                (lc.g.sy, minimum)
+                lc.g.sy
             };
-            available.saturating_sub(minimum)
+            available.saturating_sub(self.pane_minimum(id, self.root(), type_, env))
         } else if lc.type_ == type_ {
             // Same type: total of available space in all child cells.
             lc.cells
@@ -413,6 +433,7 @@ mod tests {
         sb_always: false,
         sb_width: 0,
         sb_pad: 0,
+        pane_sb: Vec::new(),
     };
 
     /// A tree with a root of the type and tiled leaves of the sizes. Return the IDs of the
@@ -497,6 +518,19 @@ mod tests {
             t.resize_check(root, layout_type::LAYOUT_TOPBOTTOM, &ENV),
             5 - PANE_MINIMUM
         );
+    }
+
+    #[test]
+    fn a_resize_check_uses_the_scrollbar_of_the_pane_of_the_cell() {
+        let (t, _, kids) = tree(layout_type::LAYOUT_LEFTRIGHT, &[(20, 5), (20, 5)]);
+        let env = LayoutEnv {
+            sb_always: true,
+            sb_width: 1,
+            pane_sb: vec![(PaneId(0), 1), (PaneId(1), 10)],
+            ..ENV.clone()
+        };
+        let room = |k| t.resize_check(k, layout_type::LAYOUT_LEFTRIGHT, &env);
+        assert_eq!((room(kids[0]), room(kids[1])), (18, 9));
     }
 
     #[test]

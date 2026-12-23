@@ -229,11 +229,24 @@ pub(crate) fn layout_window_env(w: WindowId) -> Option<LayoutEnv> {
     let (sb, active) = with_state(|st| st.windows.with_any(w, |win| (win.sb, win.active_id)))?;
     let (sb_width, sb_pad) = pane_scrollbar_size(active);
     let status = window_get_pane_status_id(w);
+    let sb_always = sb == PANE_SCROLLBARS_ALWAYS;
+    let pane_sb = if sb_always {
+        window_pane_ids_of(w, PaneList::Panes)
+            .into_iter()
+            .map(|wp| {
+                let (width, pad) = pane_scrollbar_size(Some(wp));
+                (wp, width.wrapping_add(pad))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Some(LayoutEnv {
         status: pane_status::try_from(status).unwrap(),
-        sb_always: sb == PANE_SCROLLBARS_ALWAYS,
+        sb_always,
         sb_width,
         sb_pad,
+        pane_sb,
     })
 }
 
