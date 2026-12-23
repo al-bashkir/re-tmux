@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: with line numbers tmux 3.8 reads the cell left of the cursor.
 
 # The copy_cursor_hyperlink format gives the address of a hyperlink with its
 # bytes as they are. A pane can print an address with the bytes f4 90 80 80

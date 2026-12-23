@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the preview of tmux 3.8 does not show mode content.
 
 . ./regress-common.inc
 

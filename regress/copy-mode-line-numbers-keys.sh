@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the pane menu of tmux 3.8 has other item names.
 
 # The commands line-numbers-on, line-numbers-off and line-numbers-toggle show
 # and hide the line numbers of copy mode even when copy-mode-line-numbers is

@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: tmux 3.8 dumps core at show-buffer in the configuration.
 
 # Tests of paste buffer command semantics, as implemented in cmd-set-buffer.c
 # (set-buffer and delete-buffer), cmd-paste-buffer.c, cmd-load-buffer.c,

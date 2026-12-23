@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: tmux 3.8 does not escape DEL.
 
 # capture-pane -P -C shows the bytes that the parser has not finished and that
 # are not printable, and the backslash, as \NNN. A byte of 128 or more is not

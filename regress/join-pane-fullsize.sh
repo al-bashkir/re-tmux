@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: tmux 3.8 gives a full size pane the index next to the target.
 
 . ./regress-common.inc
 
