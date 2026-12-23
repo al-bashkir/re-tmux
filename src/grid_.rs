@@ -108,6 +108,7 @@ fn grid_cell_needs_extended(gc: &grid_cell) -> bool {
         // Only supports 256 or RGB.
         || gc.us != 8
         || gc.link != 0
+        || gc.flags.bits() > 0xff
         || gc.flags.intersects(grid_flag::TAB)
 }
 
@@ -187,7 +188,7 @@ impl grid_line {
 
         let gce = &mut self.cells[px];
         gce.set_offset(at - 1);
-        gce.flags = flags | grid_flag::EXTENDED;
+        gce.set_flags(flags | grid_flag::EXTENDED);
     }
 
     /// Set the cell at `px` as extended.
@@ -209,7 +210,7 @@ impl grid_line {
     ) -> &mut grid_extd_entry {
         let flags = gc.flags & !grid_flag::CLEARED;
 
-        if !self.cells[px].flags.contains(grid_flag::EXTENDED) {
+        if !self.cells[px].flags().contains(grid_flag::EXTENDED) {
             self.get_extended_cell(px, flags);
         } else if self.cells[px].offset() >= self.extdsize() {
             fatalx("offset too big");
@@ -247,7 +248,7 @@ impl grid_line {
         let used = &mut self.cells[..self.cellsize as usize];
         let new_extdsize = if self.flags.contains(grid_line_flag::NEEDS_COMPACT) {
             used.iter()
-                .filter(|gce| gce.flags.contains(grid_flag::EXTENDED))
+                .filter(|gce| gce.flags().contains(grid_flag::EXTENDED))
                 .count()
         } else {
             self.extdsize as usize
@@ -271,7 +272,7 @@ impl grid_line {
         // Allocate new array
         let mut new_extd = Vec::with_capacity(new_extdsize);
         for gce in used {
-            if gce.flags.contains(grid_flag::EXTENDED) {
+            if gce.flags().contains(grid_flag::EXTENDED) {
                 new_extd.push(self.extd[gce.offset() as usize]);
                 gce.set_offset(new_extd.len() as u32 - 1);
             }
@@ -298,7 +299,7 @@ impl grid_line {
     /// Check if the cell at `px` should be an extended cell for this cell (an extended entry
     /// stays one).
     fn need_extended_cell(&self, px: usize, gc: &grid_cell) -> bool {
-        self.cells[px].flags.contains(grid_flag::EXTENDED) || grid_cell_needs_extended(gc)
+        self.cells[px].flags().contains(grid_flag::EXTENDED) || grid_cell_needs_extended(gc)
     }
 
     /// Does the cell at `px` hold the byte `c` with the style of `gc`? `compact` is the entry
@@ -311,7 +312,7 @@ impl grid_line {
         c: u8,
     ) -> bool {
         let old = self.cells[px];
-        if old.flags.contains(grid_flag::EXTENDED) {
+        if old.flags().contains(grid_flag::EXTENDED) {
             let flags = (gc.flags & !grid_flag::CLEARED).bits();
             self.extd.get(old.offset() as usize).is_some_and(|gee| {
                 gee.data == utf8_build_one(c)
@@ -340,11 +341,11 @@ impl grid_line {
         let Some([first, rest @ ..]) = self.cells.get(px - 1..end) else {
             return 0;
         };
-        if first.flags.intersects(grid_flag::EXTENDED) {
+        if first.flags().intersects(grid_flag::EXTENDED) {
             return self.collect_extended(*first, rest, buf);
         }
         let palette_flags = grid_flag::FG256 | grid_flag::BG256 | grid_flag::NOPALETTE;
-        if !(first.flags - palette_flags).is_empty()
+        if !(first.flags() - palette_flags).is_empty()
             || u16::from(first.attr()) & grid_attr::GRID_ATTR_CHARSET.bits() != 0
             || !(0x20..=0x7e).contains(&first.data())
         {
@@ -387,7 +388,7 @@ impl grid_line {
         }
         let mut n = 0;
         for (gce, slot) in rest.iter().zip(buf) {
-            if !gce.flags.intersects(grid_flag::EXTENDED) {
+            if !gce.flags().intersects(grid_flag::EXTENDED) {
                 break;
             }
             let Some(next) = self.extd.get(gce.offset() as usize) else {
@@ -428,7 +429,7 @@ impl grid_line {
         cells
             .iter()
             .take_while(|gce| {
-                if gce.flags.intersects(grid_flag::EXTENDED) {
+                if gce.flags().intersects(grid_flag::EXTENDED) {
                     return self.extd.get(gce.offset() as usize).is_some_and(|gee| {
                         gee.flags == nopalette.bits()
                             && gee.attr == 0
@@ -439,14 +440,14 @@ impl grid_line {
                 }
                 let compact = own | grid_flag::FG256 | grid_flag::BG256;
                 let mut bg = i32::from(gce.bg());
-                if gce.flags.intersects(grid_flag::BG256) {
+                if gce.flags().intersects(grid_flag::BG256) {
                     bg |= COLOUR_FLAG_256;
                 }
-                (gce.flags - compact).is_empty()
+                (gce.flags() - compact).is_empty()
                     && gce.attr() == 0
-                    && gce.flags & grid_flag::NOPALETTE == nopalette
+                    && gce.flags() & grid_flag::NOPALETTE == nopalette
                     && bg == gc.bg
-                    && (gce.flags.intersects(grid_flag::CLEARED) || gce.data() == b' ')
+                    && (gce.flags().intersects(grid_flag::CLEARED) || gce.data() == b' ')
             })
             .count()
     }
@@ -461,7 +462,7 @@ impl grid_line {
 
         let mut blank = GRID_CLEARED_ENTRY;
         if bg & COLOUR_FLAG_256 as u32 != 0 {
-            blank.flags |= grid_flag::BG256;
+            blank.set_flags(blank.flags() | grid_flag::BG256);
         }
         blank.set_bg(bg as c_uchar);
         if !rgb && !keep {
@@ -480,8 +481,8 @@ impl grid_line {
         };
         for px in range {
             let gce = &mut self.cells[px];
-            if keep && gce.flags.contains(grid_flag::EXTENDED) && gce.offset() < self.extdsize {
-                gce.flags = grid_flag::CLEARED | grid_flag::EXTENDED;
+            if keep && gce.flags().contains(grid_flag::EXTENDED) && gce.offset() < self.extdsize {
+                gce.set_flags(grid_flag::CLEARED | grid_flag::EXTENDED);
             } else if rgb {
                 self.get_extended_cell(px, grid_flag::CLEARED);
             } else {
@@ -498,7 +499,7 @@ impl grid_line {
     fn get_cell1(&self, px: c_uint) -> grid_cell {
         let gce = &self.cells[px as usize];
 
-        if gce.flags.contains(grid_flag::EXTENDED) {
+        if gce.flags().contains(grid_flag::EXTENDED) {
             let Some(gee) = self.extd.get(gce.offset() as usize) else {
                 return GRID_DEFAULT_CELL;
             };
@@ -520,24 +521,24 @@ impl grid_line {
         }
 
         let mut fg = gce.fg() as i32;
-        if gce.flags.contains(grid_flag::FG256) {
+        if gce.flags().contains(grid_flag::FG256) {
             fg |= COLOUR_FLAG_256;
         }
         let mut bg = gce.bg() as i32;
-        if gce.flags.contains(grid_flag::BG256) {
+        if gce.flags().contains(grid_flag::BG256) {
             bg |= COLOUR_FLAG_256;
         }
         // One expression, so the cell is built in the caller's place: a copy of a cell built with
         // narrow stores waits for the stores (this is a hot path for pane output).
         grid_cell::new(
             // A compact padding cell has no width.
-            if gce.flags.contains(grid_flag::PADDING) {
+            if gce.flags().contains(grid_flag::PADDING) {
                 GRID_PADDING_CELL.data
             } else {
                 utf8_data::new([gce.data()], 1, 1, 1)
             },
             grid_attr::from_bits_retain(gce.attr() as u16),
-            gce.flags & !(grid_flag::FG256 | grid_flag::BG256),
+            gce.flags() & !(grid_flag::FG256 | grid_flag::BG256),
             fg,
             bg,
             8,
@@ -942,7 +943,7 @@ pub fn grid_set_cells(
     for (i, &byte) in s.iter().enumerate().take(end).skip(start) {
         let cx = px as usize + i;
         match compact {
-            Some(mut entry) if !gl.cells[cx].flags.contains(grid_flag::EXTENDED) => {
+            Some(mut entry) if !gl.cells[cx].flags().contains(grid_flag::EXTENDED) => {
                 entry.set_data(byte);
                 gl.cells[cx] = entry;
             }
@@ -2177,6 +2178,7 @@ pub fn grid_cell_flags_string(flags: grid_flag) -> String {
         (flags.intersects(grid_flag::CLEARED), "CLEARED"),
         (flags.intersects(grid_flag::TAB), "TAB"),
         (flags.intersects(grid_flag::NOPALETTE), "NOPALETTE"),
+        (flags.intersects(grid_flag::NOERASE), "NOERASE"),
     ])
 }
 
@@ -2249,7 +2251,21 @@ mod tests {
     #[test]
     fn cell_entry_sizes() {
         assert_eq!(std::mem::size_of::<grid_cell_entry>(), 5);
-        assert_eq!(std::mem::size_of::<grid_extd_entry>(), 23);
+        assert_eq!(std::mem::size_of::<grid_extd_entry>(), 24);
+        assert_eq!(std::mem::size_of::<grid_cell>(), 56);
+    }
+
+    /// A flag above 0xff does not fit in a compact entry: the cell is an extended cell.
+    #[test]
+    fn a_noerase_cell_is_extended_and_keeps_the_flag() {
+        let mut gd = grid_create(10, 1, 0);
+        let mut gc = GRID_DEFAULT_CELL;
+        gc.flags |= grid_flag::NOERASE;
+        grid_set_cell(&mut gd, 0, 0, &gc);
+        let gce = *grid_get_line(&mut gd, 0).cell_entry(0).unwrap();
+        assert!(gce.flags().contains(grid_flag::EXTENDED));
+        assert!(grid_get_cell(&gd, 0, 0).flags.contains(grid_flag::NOERASE));
+        assert_eq!(grid_cell_flags_string(grid_flag::NOERASE), "NOERASE");
     }
 
     /// The line is 56 bytes (the formats count the 40 bytes of C), and the time counts from the

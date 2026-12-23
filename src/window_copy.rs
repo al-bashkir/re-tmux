@@ -5096,13 +5096,14 @@ fn window_copy_cellstring(gl: &grid_line, px: u32) -> CellBytes {
     let Some(gce) = gl.cell_entry(px) else {
         return CellBytes::new(b" ");
     };
-    if gce.flags.intersects(grid_flag::PADDING) {
+    let flags = gce.flags();
+    if flags.intersects(grid_flag::PADDING) {
         return CellBytes::new(b"");
     }
-    if !gce.flags.intersects(grid_flag::EXTENDED) {
+    if !flags.intersects(grid_flag::EXTENDED) {
         return CellBytes::new(&[gce.data()]);
     }
-    if gce.flags.intersects(grid_flag::TAB) {
+    if flags.intersects(grid_flag::TAB) {
         return CellBytes::new(b"\t");
     }
 

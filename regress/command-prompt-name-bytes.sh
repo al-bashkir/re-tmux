@@ -78,6 +78,8 @@ t()
 	settle
 	got=$(cat -v "$DIR/log" | tr '\n' '|' | grep -a -o '\[24d[^^|]*' | head -1)
 	$INNER send-keys -K -c "$client" C-c || fail "$name: no C-c"
+	# The spaces of the label and at the cursor come after it: not compared.
+	got=$(printf '%s' "$got" | sed 's/ *$//')
 	[ "$got" = "[24d$want" ] || fail "$name: drew '$got', want '[24d$want'"
 }
 

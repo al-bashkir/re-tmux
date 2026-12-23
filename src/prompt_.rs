@@ -1453,6 +1453,10 @@ fn prompt_redraw_cell(
 
     for ud in items {
         let ch = ud.data[0];
+        if ud.size == 1 && ch == b' ' {
+            prompt_draw_space(w, gc);
+            continue;
+        }
         if ud.size == 1 && (ch <= 0x1f || ch == 0x7f) {
             gc.data.data[0] = b'^';
             gc.data.data[1] = if ch == 0x7f { b'?' } else { ch | 0x40 };
@@ -1465,6 +1469,15 @@ fn prompt_redraw_cell(
         w.cell(gc);
     }
     true
+}
+
+/// Write a space that the terminal gets as a space, so that a cursor which takes the foreground
+/// colour of its cell has it.
+fn prompt_draw_space(w: &mut impl PromptCanvas, base: &grid_cell) {
+    let mut gc = *base;
+    gc.flags |= grid_flag::NOERASE;
+    gc.data = item(b' ');
+    w.cell(&gc);
 }
 
 /// The input as it is shown: with the quote indicator '^' at the cursor.
@@ -1607,6 +1620,10 @@ fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, Vec<u8>, style
     }
 
     pl.content_width = pl.label_width + pl.input_width;
+    // The cell of a cursor after the last character is part of the content.
+    if p.index >= input.len() && pl.cursor_x == pl.content_width && pl.content_width < aw {
+        pl.content_width += 1;
+    }
     if let Some(display) = &p.complete_display
         && p.index == p.buffer.len()
         && pl.cursor_x < aw
@@ -1678,6 +1695,13 @@ pub fn prompt_draw_to(
     }
 
     let p = &copy;
+    let input = prompt_display_buffer(p);
+
+    // C counts in u_int: a cursor left of the area is not in it.
+    if p.index >= input.len() && pl.cursor_x.wrapping_sub(ax) < aw {
+        w.cursormove(pl.cursor_x as i32, py as i32);
+        prompt_draw_space(w, &gc);
+    }
 
     if pl.content_width != 0 {
         w.cursormove(pl.content_x as i32, py as i32);
@@ -1687,7 +1711,6 @@ pub fn prompt_draw_to(
 
         w.cursormove(pl.input_x as i32, py as i32);
         let mut width = 0;
-        let input = prompt_display_buffer(p);
         let mut rest: &[utf8_data] = &input;
         loop {
             let (used, cell) = utf8_cellwidth(rest);

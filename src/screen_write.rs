@@ -4071,7 +4071,7 @@ impl screen_write_ctx<'_> {
             if cx >= cellsize {
                 skip = grid_cells_equal(gc, &GRID_DEFAULT_CELL);
             } else if let Some(gce) = entry
-                && gce.flags.intersects(grid_flag::EXTENDED)
+                && gce.flags().intersects(grid_flag::EXTENDED)
             {
                 skip = check_utf8
                     && !gc
@@ -4084,7 +4084,7 @@ impl screen_write_ctx<'_> {
                         cx < gl.cellused as u32 && gl.extd_matches(gce.offset(), gc)
                     };
             } else if let Some(gce) = entry
-                && (gc.flags != gce.flags
+                && (gc.flags != gce.flags()
                     || gc.attr.bits() != gce.attr() as u16
                     || gc.fg != gce.fg() as i32
                     || gc.bg != gce.bg() as i32

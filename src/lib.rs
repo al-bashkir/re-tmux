@@ -765,7 +765,7 @@ bitflags::bitflags! {
     /// Grid flags.
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
-    struct grid_flag : u8 {
+    struct grid_flag : u16 {
         const FG256 = 0x1;
         const BG256 = 0x2;
         const PADDING = 0x4;
@@ -774,6 +774,9 @@ bitflags::bitflags! {
         const NOPALETTE = 0x20;
         const CLEARED = 0x40;
         const TAB = 0x80;
+        /// A space that the terminal gets as a space, not as an erase. A flag above 0xff is
+        /// stored in an extended cell.
+        const NOERASE = 0x100;
     }
 }
 
@@ -896,7 +899,7 @@ impl grid_cell {
 struct grid_extd_entry {
     data: utf8_char,
     attr: u16,
-    flags: u8,
+    flags: u16,
     fg: i32,
     bg: i32,
     us: i32,
@@ -910,15 +913,24 @@ struct grid_extd_entry {
 #[repr(C)]
 struct grid_cell_entry {
     bytes: [u8; 4],
-    flags: grid_flag,
+    /// The flags of `grid_flag` below 0x100: the others need an extended cell.
+    flags: u8,
 }
 
 impl grid_cell_entry {
     const fn new(attr: u8, fg: u8, bg: u8, data: u8, flags: grid_flag) -> Self {
         Self {
             bytes: [attr, fg, bg, data],
-            flags,
+            flags: flags.bits() as u8,
         }
+    }
+
+    fn flags(self) -> grid_flag {
+        grid_flag::from_bits_retain(u16::from(self.flags))
+    }
+
+    fn set_flags(&mut self, flags: grid_flag) {
+        self.flags = flags.bits() as u8;
     }
 
     /// The offset of the extended entry (for a cell with the flag `EXTENDED`).

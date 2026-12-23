@@ -77,6 +77,8 @@ t()
 	settle
 	got=$(cat -v "$DIR/log" | tr '\n' '|' | grep -a -o '\[24d[^|]*' | head -1 | sed 's/\^\[.*//')
 	$INNER send-keys -K -c "$client" C-c || fail "$name: no C-c"
+	# Then comes the space at the cursor.
+	want="$want "
 	[ "$got" = "[24d$want" ] || fail "$name: drew '$got', want '[24d$want'"
 }
 

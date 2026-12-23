@@ -38,7 +38,10 @@ fn tty_draw_line_get_empty(gc: &grid_cell, last_bg: i32, nx: u32) -> u32 {
         // Padding or a cell with no width cannot be drawn so it must not stop the line from
         // advancing.
         1
-    } else if gc.flags.intersects(grid_flag::SELECTED) {
+    } else if gc
+        .flags
+        .intersects(grid_flag::SELECTED | grid_flag::NOERASE)
+    {
         0
     } else if gc.bg == last_bg && gc.attr.is_empty() && gc.link == 0 {
         if gc.flags.intersects(grid_flag::CLEARED) {
