@@ -135,6 +135,16 @@ fn cmd_source_file_done(data: &SourceFileRef, call: FileCall<'_>) {
         (d.item, d.client_id(), d.after, d.flags)
     };
 
+    // A lost client reads no more files: end the command.
+    let dead = c
+        .and_then(client_flags_and_session)
+        .is_some_and(|(flags, _)| flags.intersects(client_flag::DEAD));
+    if dead {
+        cmd_source_file_complete(data);
+        cmdq_continue_id(item);
+        return;
+    }
+
     if call.error != 0 {
         cmdq_error_bytes_id(
             item,

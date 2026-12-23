@@ -4596,23 +4596,22 @@ pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, 
             FileEvent::Check => return,
         };
         let alive = with_state(|st| st.panes.contains(wp));
-        let dead = client_flags_and_session(c)
-            .is_none_or(|(flags, _)| flags.intersects(client_flag::DEAD));
-        if let Some(id) = handler_file.get()
-            && (!alive || dead)
-        {
-            if !alive {
-                with_state(|st| {
-                    st.clients.with_mut_any(c, |c| {
-                        c.retval = 1;
-                        c.flags |= client_flag::EXIT;
-                    })
-                });
-            }
-            file_cancel_id(id);
-        } else if handler_file.get().is_none() || done || call.error != 0 {
+        let file = handler_file.get();
+        if file.is_some() && !alive {
+            with_state(|st| {
+                st.clients.with_mut_any(c, |c| {
+                    c.retval = 1;
+                    c.flags |= client_flag::EXIT;
+                })
+            });
+        }
+        if file.is_none() || done || call.error != 0 {
             cmdq_continue_id(item);
             drop(held.take());
+        } else if let Some(id) = file
+            && !alive
+        {
+            file_cancel_id(id);
         } else {
             let len = call.buffer.len();
             let data = call.buffer.data();

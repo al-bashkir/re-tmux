@@ -74,6 +74,8 @@ pub struct client_file {
     stream: i32,
     error: i32,
     closed: bool,
+    /// The end of the file is queued (`file_fire_done`): later messages for it are ignored.
+    done: bool,
     /// The client of the file: the file holds a reference to it until the file is freed. This
     /// is the last field, so the reference goes after the rest of the file.
     client: Option<Held<ClientId>>,
@@ -186,6 +188,7 @@ fn file_new(c: Option<ClientId>, stream: i32, handler: Option<FileHandler>) -> c
         stream,
         error: 0,
         closed: false,
+        done: false,
         client: c.map(|c| Held::new(c, "file_create_with_client")),
     }
 }
@@ -215,26 +218,22 @@ fn file_create_with_client(
     file_new(c, stream, handler)
 }
 
-/// Run the handler of a file at the end, then free the file. A handler of a client that is lost
-/// does not run, unless the file is closed.
+/// Run the handler of a file at the end, then free the file. The handler runs also for a client
+/// that is lost: it lets its command go on.
 fn file_done(id: FileId) {
     let spare = EvBuffer::new();
     let taken = with_file(id, |cf| {
         (
             cf.handler.take(),
             std::mem::replace(&mut cf.buffer, spare),
-            cf.client.as_ref().map(Held::id),
             cf.path.clone(),
             cf.error,
-            cf.closed,
         )
     });
-    let Some((handler, mut buffer, client, path, error, closed)) = taken else {
+    let Some((handler, mut buffer, path, error)) = taken else {
         return;
     };
-    if let Some(mut handler) = handler
-        && (closed || client.is_none_or(|c| !client_flags_of(c).intersects(client_flag::DEAD)))
-    {
+    if let Some(mut handler) = handler {
         handler(FileEvent::Done(FileCall {
             path: &path,
             error,
@@ -251,9 +250,16 @@ fn file_once(f: impl FnOnce() + 'static) {
     event_once_fn(Box::new(f));
 }
 
-/// Run the handler of a file at the end, at the next pass of the loop.
+/// Run the handler of a file at the end, at the next pass of the loop. A file ends only once.
 pub fn file_fire_done(id: FileId) {
-    file_once(move || file_done(id));
+    if with_file(id, |cf| std::mem::replace(&mut cf.done, true)) == Some(false) {
+        file_once(move || file_done(id));
+    }
+}
+
+/// Is the file there, with no end queued?
+fn file_is_open(id: FileId) -> bool {
+    with_file(id, |cf| !cf.done) == Some(true)
 }
 
 /// Run the handler of a file for the data that came in.
@@ -616,16 +622,11 @@ pub fn file_write_ready(c: ClientId, msg: &[u8]) -> i32 {
         client: Some(c),
         stream,
     };
-    if with_file(id, |cf| {
-        if error != 0 {
-            cf.error = error;
-        }
-    })
-    .is_none()
-    {
+    if !file_is_open(id) {
         return 0;
     }
     if error != 0 {
+        with_file(id, |cf| cf.error = error);
         file_fire_done(id);
     } else {
         file_push(id);
@@ -643,7 +644,7 @@ pub fn file_write_done(c: ClientId, msg: &[u8]) -> i32 {
         client: Some(c),
         stream,
     };
-    if with_file(id, |_| ()).is_none() || !client_flags_of(c).intersects(client_flag::WRITE_ACK) {
+    if !file_is_open(id) || !client_flags_of(c).intersects(client_flag::WRITE_ACK) {
         return 0;
     }
 
@@ -662,6 +663,9 @@ pub fn file_read_data(c: ClientId, msg: &[u8]) -> i32 {
         client: Some(c),
         stream,
     };
+    if !file_is_open(id) {
+        return 0;
+    }
     let state = with_file(id, |cf| {
         log_debug!("file {} read {} bytes", stream, data.len());
         if cf.error == 0 && !cf.closed {
@@ -691,9 +695,10 @@ pub fn file_read_done(c: ClientId, msg: &[u8]) -> i32 {
         client: Some(c),
         stream,
     };
-    if with_file(id, |cf| cf.error = error).is_none() {
+    if !file_is_open(id) {
         return 0;
     }
+    with_file(id, |cf| cf.error = error);
 
     log_debug!("file {} read done", stream);
     file_fire_done(id);
@@ -1193,7 +1198,23 @@ pub fn file_read_cancel(data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_path, msg_bytes, msg_field};
+    use super::{file_done, file_insert, file_new, file_path, msg_bytes, msg_field};
+    use crate::server_state::{ClientId, with_state};
+    use crate::{client, client_flag};
+
+    /// The handler frees what the command holds, so it runs also for a client that is lost.
+    #[test]
+    fn a_dead_client_gets_the_end_of_a_file_that_is_not_closed() {
+        const C: ClientId = ClientId(907);
+        let mut c = client::new(C.0);
+        c.flags = client_flag::DEAD;
+        with_state(|st| st.clients.insert(C, c, 1));
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&ran);
+        let cf = file_new(Some(C), 3, Some(Box::new(move |_| seen.set(true))));
+        file_done(file_insert(cf));
+        assert!(ran.get());
+    }
 
     #[test]
     fn file_path_keeps_bytes_and_expands_home() {
