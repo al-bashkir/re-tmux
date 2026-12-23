@@ -80,6 +80,9 @@ pub struct cmdq_item {
     /// The sequence of the item, set when it goes into a queue: an error of a command removes the
     /// later items of its sequence.
     seq: u64,
+    /// The first sequence of the run that was appended, which the items inserted later share. A
+    /// deferred wait holds the items of one root.
+    root: u64,
 
     number: u32,
     time: time_t,
@@ -120,6 +123,7 @@ impl cmdq_item {
             target_client: None,
             type_,
             seq: 0,
+            root: 0,
             number: 0,
             time: 0,
             guard: CmdqGuard::None,
@@ -179,6 +183,10 @@ pub fn cmdq_item_exists(id: CmdqItemId) -> bool {
 pub struct cmdq_list {
     pub item: Option<CmdqItemId>,
     pub list: VecDeque<CmdqItemId>,
+    /// The item that the whole queue waits for.
+    waiting: Option<CmdqItemId>,
+    /// The roots that wait, each with the item that it waits for. There are few of them.
+    deferred: Vec<(u64, CmdqItemId)>,
 }
 
 impl cmdq_list {
@@ -186,7 +194,17 @@ impl cmdq_list {
         Self {
             item: None,
             list: VecDeque::new(),
+            waiting: None,
+            deferred: Vec::new(),
         }
+    }
+
+    /// An item does not wait any more (it goes on, or it goes).
+    fn forget_wait(&mut self, id: CmdqItemId) {
+        if self.waiting == Some(id) {
+            self.waiting = None;
+        }
+        self.deferred.retain(|&(_, item)| item != id);
     }
 }
 
@@ -450,6 +468,8 @@ fn cmdq_insert(
         })
     });
 
+    // The items behind `after` share its root; an appended run has its first sequence as root.
+    let mut root = after.and_then(|after| with_item(after, |item| item.root));
     let mut seq = None;
     let mut cur = Some(first);
     while let Some(id) = cur {
@@ -463,6 +483,7 @@ fn cmdq_insert(
             _ => CMDQ_NEXT_SEQ.fetch_add(1, atomic::Ordering::Relaxed),
         };
         seq = Some(number);
+        let root = *root.get_or_insert(number);
         // The reference is made outside the scope of the item.
         let held = client.map(|c| Held::new(c, __func__));
         cur = with_item_mut(id, |item| {
@@ -470,6 +491,7 @@ fn cmdq_insert(
             item.client_ref = held;
             item.queue = queue;
             item.seq = number;
+            item.root = root;
             item.next.take()
         })
         .flatten();
@@ -542,12 +564,16 @@ pub fn cmdq_insert_hook_id(
     events_fire(&name, ep);
 }
 
-/// Let a waiting item go on: the queue takes it from the front at its next run. An item that is
-/// gone is left alone.
+/// Let a waiting item go on: the queue takes it at its next run. An item that is gone is left
+/// alone.
 pub fn cmdq_continue_id(id: CmdqItemId) {
     if with_item(id, |item| item.guard != CmdqGuard::None) == Some(true) {
         cmdq_close_guard(id, c"end");
     }
+    let Some(queue) = with_item(id, |item| item.queue) else {
+        return;
+    };
+    with_queue(queue, |queue| queue.forget_wait(id));
     with_state(|st| {
         st.cmdq_items
             .with_mut(id, |item| item.flags &= !CMDQ_WAITING)
@@ -573,6 +599,7 @@ pub fn cmdq_remove_id(id: CmdqItemId) {
         if let Some(p) = queue.list.iter().position(|&i| i == id) {
             queue.list.remove(p);
         }
+        queue.forget_wait(id);
     });
     let Some(mut item) = with_state(|st| st.cmdq_items.remove(id)) else {
         return;
@@ -852,9 +879,7 @@ fn cmdq_fire_command(id: CmdqItemId) -> cmd_retval {
         with_item_mut(id, |item| item.client = saved);
     }
     // A command that waits and has written nothing has its reply at `cmdq_continue_id`.
-    if retval == cmd_retval::CMD_RETURN_WAIT
-        && with_item(id, |item| item.guard == CmdqGuard::Pending) == Some(true)
-    {
+    if retval.is_wait() && with_item(id, |item| item.guard == CmdqGuard::Pending) == Some(true) {
         return retval;
     }
 
@@ -945,14 +970,59 @@ pub fn cmdq_set_prompt_id(id: CmdqItemId) {
     with_state(|st| st.cmdq_items.with_mut(id, |item| item.flags |= CMDQ_PROMPT));
 }
 
-/// The next key behind a prompt that has not been offered to it. None if `front` does not wait
-/// for a prompt, or if another waiting item comes first.
-fn cmdq_prompt_key(queue: Option<ClientId>, front: CmdqItemId) -> Option<CmdqItemId> {
-    if with_item(front, |item| item.flags & CMDQ_PROMPT == 0) != Some(false) {
+/// True if the root of an item waits.
+fn cmdq_is_deferred(queue: Option<ClientId>, id: CmdqItemId) -> bool {
+    let Some(root) = with_item(id, |item| item.root) else {
+        return false;
+    };
+    with_queue(queue, |q| q.deferred.iter().any(|&(r, _)| r == root))
+}
+
+/// The item that the queue waits for, or the first item whose root does not wait.
+fn cmdq_next_item(queue: Option<ClientId>) -> Option<CmdqItemId> {
+    let (first, deferred) = with_queue(queue, |q| {
+        (
+            q.waiting.or_else(|| q.list.front().copied()),
+            q.waiting.is_none() && !q.deferred.is_empty(),
+        )
+    });
+    if !deferred {
+        return first;
+    }
+    let items: Vec<CmdqItemId> = with_queue(queue, |q| q.list.iter().copied().collect());
+    items.into_iter().find(|&id| !cmdq_is_deferred(queue, id))
+}
+
+/// True if a queue can let one root wait: it is the queue of an attached client that is not a
+/// control client. The global queue and the other clients wait as a whole.
+fn cmdq_can_defer(queue: Option<ClientId>) -> bool {
+    queue.is_some_and(|c| {
+        with_state(|st| {
+            st.clients.with_any(c, |c| {
+                client_session_id(c).is_some() && !c.flags.intersects(client_flag::CONTROL)
+            })
+        }) == Some(true)
+    })
+}
+
+/// The next key behind a prompt that has not been offered to it, not a key of a root that waits.
+/// None if `prompt` does not wait for a prompt, or if another waiting item comes first.
+fn cmdq_prompt_key(queue: Option<ClientId>, prompt: CmdqItemId) -> Option<CmdqItemId> {
+    if with_item(prompt, |item| item.flags & CMDQ_PROMPT == 0) != Some(false) {
         return None;
     }
-    let behind: Vec<CmdqItemId> = with_queue(queue, |q| q.list.iter().skip(1).copied().collect());
+    let behind: Vec<CmdqItemId> = with_queue(queue, |q| {
+        q.list
+            .iter()
+            .skip_while(|&&id| id != prompt)
+            .skip(1)
+            .copied()
+            .collect()
+    });
     for id in behind {
+        if cmdq_is_deferred(queue, id) {
+            continue;
+        }
         let (waiting, offer) = with_item(id, |item| {
             (
                 item.flags & CMDQ_WAITING != 0,
@@ -993,32 +1063,30 @@ fn cmdq_fire_callback(id: CmdqItemId) -> cmd_retval {
     }
 }
 
-/// Run the items of a queue (`None` for the global queue) from the front, until one waits or the
-/// queue is empty. The front item is read again at each step, as the commands add and remove
-/// items. A prompt that waits at the front can take the keys behind it; a key that it does not
-/// use keeps its place. It gives the number of items that ran.
+/// Run the items of a queue (`None` for the global queue) in order, until the queue waits, or no
+/// item is left that can run. The next item is found again at each step, as the commands add and
+/// remove items and the waits change. A prompt that the queue waits for can take the keys behind
+/// it; a key that it does not use keeps its place. It gives the number of items that ran.
 pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
     let __func__ = "cmdq_next";
     let mut items = 0;
     let name = QueueName(queue);
 
-    let Some(first) = with_queue(queue, |q| q.list.front().copied()) else {
-        return 0;
-    };
+    let (empty, waiting) = with_queue(queue, |q| (q.list.is_empty(), q.waiting));
     // Too noisy to log that the queue is empty or that it waits.
-    let waiting = with_item(first, |item| {
-        item.flags & (CMDQ_WAITING | CMDQ_PROMPT) == CMDQ_WAITING
+    let quiet = waiting.and_then(|item| {
+        with_item(item, |item| {
+            item.flags & (CMDQ_WAITING | CMDQ_PROMPT) == CMDQ_WAITING
+        })
     });
-    if waiting == Some(true) {
+    if empty || quiet == Some(true) {
         return 0;
     }
 
     log_debug!("{} {}: enter", __func__, name);
     loop {
-        let item = with_queue(queue, |q| {
-            q.item = q.list.front().copied();
-            q.item
-        });
+        let item = cmdq_next_item(queue);
+        with_queue(queue, |q| q.item = item);
         let Some(mut item) = item else {
             break;
         };
@@ -1070,7 +1138,7 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
                 }
                 cmdq_type::CMDQ_CALLBACK => cmdq_fire_callback(item),
             };
-            let waits = retval == cmd_retval::CMD_RETURN_WAIT;
+            let waits = retval.is_wait();
             with_state(|st| {
                 st.cmdq_items.with_mut(item, |item| {
                     item.flags |= CMDQ_FIRED;
@@ -1081,8 +1149,19 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
             });
 
             if waits {
-                log_debug!("{} {}: exit (wait)", __func__, name);
-                return items;
+                // The client is looked at after the command ran: it can have attached. An item
+                // that is gone holds nothing.
+                let Some(root) = with_item(item, |item| item.root) else {
+                    continue;
+                };
+                if retval == cmd_retval::CMD_RETURN_WAIT || !cmdq_can_defer(queue) {
+                    with_queue(queue, |q| q.waiting = Some(item));
+                    log_debug!("{} {}: exit (wait)", __func__, name);
+                    return items;
+                }
+                with_queue(queue, |q| q.deferred.push((root, item)));
+                items += 1;
+                continue;
             }
             items += 1;
         }
@@ -1090,8 +1169,24 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
     }
     with_queue(queue, |q| q.item = None);
 
-    log_debug!("{} {}: exit (empty)", __func__, name);
+    log_debug!("{} {}: exit", __func__, name);
     items
+}
+
+/// The lost clients whose queue still has items (C `dead_clients`): the server runs these queues
+/// too, so that an item that waited when its client went does not keep the client.
+pub fn cmdq_dead_clients() -> Vec<ClientId> {
+    with_state(|st| {
+        st.cmdq_clients
+            .borrow()
+            .iter()
+            .filter(|(id, queue)| {
+                let dead = |c: &client| c.flags.intersects(client_flag::DEAD);
+                !queue.list.is_empty() && st.clients.with_any(**id, dead) == Some(true)
+            })
+            .map(|(&id, _)| id)
+            .collect()
+    })
 }
 
 /// The item that runs now in a queue (`None` for the global queue), or none if no item runs or
@@ -1303,6 +1398,155 @@ mod tests {
         for id in ids {
             cmdq_remove_id(id);
         }
+    }
+
+    /// A client with a session (`attached`) or without one, with its queue.
+    fn client_with_queue(n: u64, attached: bool, flags: client_flag) -> ClientId {
+        let id = ClientId(n);
+        with_state(|st| {
+            st.clients.insert(id, client::new(n), 0);
+            st.clients.with_mut_any(id, |c| {
+                c.references = 1;
+                c.flags = flags;
+                c.session = attached.then_some(SessionId(1));
+            });
+        });
+        cmdq_new(id);
+        id
+    }
+
+    fn waiter(retval: cmd_retval) -> CmdqItemId {
+        cmdq_new_callback("wait", move |_| retval)
+    }
+
+    fn defer() -> CmdqItemId {
+        waiter(cmd_retval::CMD_RETURN_WAIT_DEFER)
+    }
+
+    /// Chain two items: they go into a queue as one run.
+    fn chain(first: CmdqItemId, second: CmdqItemId) -> CmdqItemId {
+        with_item_mut(first, |item| item.next = Some(second));
+        first
+    }
+
+    /// A deferred wait holds its own root: the items appended with it and the items inserted
+    /// behind it wait, the other roots run.
+    #[test]
+    fn a_deferred_wait_holds_only_its_root() {
+        let c = client_with_queue(1, true, client_flag::empty());
+        let a = defer();
+        cmdq_append_id(Some(c), chain(a, callback(1)));
+        cmdq_append_id(Some(c), callback(2));
+        assert_eq!(cmdq_next_in(Some(c)), 2);
+        assert_eq!(ran(), [2]);
+        assert_eq!(cmdq_running_in(Some(c)), None);
+
+        cmdq_insert_after_id(a, callback(3));
+        cmdq_append_id(Some(c), callback(4));
+        assert_eq!(cmdq_next_in(Some(c)), 1);
+        assert_eq!(ran(), [4]);
+        assert_eq!(cmdq_next_in(Some(c)), 0);
+
+        cmdq_continue_id(a);
+        assert_eq!(cmdq_next_in(Some(c)), 2);
+        assert_eq!(ran(), [3, 1]);
+        assert_eq!(queue_len(Some(c)), 0);
+    }
+
+    /// Each root continues alone, also one that is not at the front.
+    #[test]
+    fn a_root_behind_another_one_continues() {
+        let c = client_with_queue(1, true, client_flag::empty());
+        let (a, b) = (defer(), defer());
+        cmdq_append_id(Some(c), chain(a, callback(1)));
+        cmdq_append_id(Some(c), chain(b, callback(2)));
+        assert_eq!(cmdq_next_in(Some(c)), 2);
+        assert!(ran().is_empty());
+
+        cmdq_continue_id(b);
+        cmdq_next_in(Some(c));
+        assert_eq!(ran(), [2]);
+        cmdq_continue_id(a);
+        cmdq_next_in(Some(c));
+        assert_eq!(ran(), [1]);
+        assert_eq!(queue_len(Some(c)), 0);
+    }
+
+    /// An item that goes while it waits takes its wait with it.
+    #[test]
+    fn a_removed_waiting_item_holds_nothing() {
+        let c = client_with_queue(1, true, client_flag::empty());
+        for retval in [
+            cmd_retval::CMD_RETURN_WAIT_DEFER,
+            cmd_retval::CMD_RETURN_WAIT,
+        ] {
+            let a = waiter(retval);
+            cmdq_append_id(Some(c), chain(a, callback(1)));
+            cmdq_next_in(Some(c));
+            assert!(ran().is_empty());
+            cmdq_remove_id(a);
+            assert_eq!(cmdq_next_in(Some(c)), 1);
+            assert_eq!(ran(), [1]);
+        }
+    }
+
+    /// The global queue, a client with no session and a control client wait as a whole.
+    #[test]
+    fn a_queue_with_no_attached_client_waits_as_a_whole() {
+        let detached = client_with_queue(1, false, client_flag::empty());
+        let control = client_with_queue(2, true, client_flag::CONTROL);
+        for queue in [None, Some(detached), Some(control)] {
+            let a = defer();
+            cmdq_append_id(queue, a);
+            cmdq_append_id(queue, callback(1));
+            assert_eq!(cmdq_next_in(queue), 0);
+            assert!(ran().is_empty());
+            cmdq_continue_id(a);
+            assert_eq!(cmdq_next_in(queue), 1);
+            assert_eq!(ran(), [1]);
+        }
+    }
+
+    /// A prompt that waits takes a key behind it, not a key of a root that waits.
+    #[test]
+    fn a_prompt_takes_no_key_of_a_waiting_root() {
+        let key = || {
+            cmdq_new_key(Box::new(key_event {
+                client: None,
+                key: 'a' as key_code,
+                m: mouse_event::default(),
+                buf: None,
+            }))
+        };
+        let c = client_with_queue(1, true, client_flag::empty());
+        let a = defer();
+        cmdq_append_id(Some(c), a);
+        let prompt = waiter(cmd_retval::CMD_RETURN_WAIT);
+        cmdq_set_prompt_id(prompt);
+        cmdq_append_id(Some(c), prompt);
+        cmdq_next_in(Some(c));
+
+        let (held, free) = (key(), key());
+        cmdq_insert_after_id(prompt, free);
+        cmdq_insert_after_id(a, held);
+        assert_eq!(cmdq_prompt_key(Some(c), prompt), Some(free));
+        for id in [a, prompt, held, free] {
+            cmdq_remove_id(id);
+        }
+    }
+
+    /// The queue of a lost client is run while it has items.
+    #[test]
+    fn a_lost_client_with_items_has_its_queue_run() {
+        let live = client_with_queue(1, true, client_flag::empty());
+        let lost = client_with_queue(2, true, client_flag::DEAD);
+        for c in [live, lost] {
+            cmdq_append_id(Some(c), callback(1));
+        }
+        assert_eq!(cmdq_dead_clients(), [lost]);
+        cmdq_next_in(Some(lost));
+        assert!(cmdq_dead_clients().is_empty());
+        clear_queue(Some(live));
     }
 
     /// The ID of an item that is gone does not find the item that takes its slot.

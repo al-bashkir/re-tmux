@@ -440,6 +440,9 @@ fn server_loop() -> i32 {
                 items += cmdq_next_in(Some(c));
             }
         }
+        for c in cmdq_dead_clients() {
+            items += cmdq_next_in(Some(c));
+        }
 
         if items == 0 {
             break;

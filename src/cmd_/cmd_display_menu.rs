@@ -757,5 +757,5 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     window_pane_set_wait_item_id(new_wp, item);
     server_redraw_session_id(s);
-    cmd_retval::CMD_RETURN_WAIT
+    cmd_retval::CMD_RETURN_WAIT_DEFER
 }

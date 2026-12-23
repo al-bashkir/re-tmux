@@ -136,7 +136,7 @@ fn cmd_if_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if !wait {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
-    cmd_retval::CMD_RETURN_WAIT
+    cmd_retval::CMD_RETURN_WAIT_DEFER
 }
 
 /// The job has ended: make the commands of the if or the else, queue them and let the item go on.

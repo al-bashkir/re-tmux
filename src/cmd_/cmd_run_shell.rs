@@ -285,7 +285,7 @@ fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if !wait {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
-    cmd_retval::CMD_RETURN_WAIT
+    cmd_retval::CMD_RETURN_WAIT_DEFER
 }
 
 extern "C-unwind" fn cmd_run_shell_timer(_fd: c_int, _events: c_short, arg: *mut c_void) {

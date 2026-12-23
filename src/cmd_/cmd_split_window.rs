@@ -336,7 +336,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         // With -W, block this command queue item until the command of the pane exits;
         // window_pane_wait_finish continues it.
         window_pane_set_wait_item_id(new_wp, item);
-        return cmd_retval::CMD_RETURN_WAIT;
+        return cmd_retval::CMD_RETURN_WAIT_DEFER;
     }
     cmd_retval::CMD_RETURN_NORMAL
 }

@@ -2661,7 +2661,16 @@ enum cmd_retval {
     CMD_RETURN_ERROR = -1,
     CMD_RETURN_NORMAL = 0,
     CMD_RETURN_WAIT,
+    /// Wait, but in a queue of an attached client only the run of the command waits.
+    CMD_RETURN_WAIT_DEFER,
     CMD_RETURN_STOP,
+}
+
+impl cmd_retval {
+    /// True if the item waits for `cmdq_continue_id`.
+    fn is_wait(self) -> bool {
+        matches!(self, Self::CMD_RETURN_WAIT | Self::CMD_RETURN_WAIT_DEFER)
+    }
 }
 
 bitflags::bitflags! {
