@@ -57,6 +57,13 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         .as_ref()
         .map_or_else(mouse_event::default, |event| event.m);
 
+    // A read-only client gives no mode the kill flag, and a mode that it starts leaves the pane.
+    let read_only = cmd_send_keys::cmd_issuer_read_only(item);
+    if read_only && args.has(b'k') {
+        cmdq_error_id!(item, "client is read-only");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
     if args.has(b'q') {
         window_pane_reset_mode_all_id(wp);
         return cmd_retval::CMD_RETURN_NORMAL;
@@ -87,6 +94,9 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     let swp = if args.has(b's') { source.wp } else { Some(wp) };
     let line_numbers = event.is_none_or(|event| !KEYC_IS_MOUSE(event.key));
+    if read_only {
+        window_pane_clear_ending_kill(wp);
+    }
     // The mode reads the arguments in its `init` and keeps none of them.
     let set = window_pane_set_mode_id(wp, swp, &WINDOW_COPY_MODE, Some(item), None, Some(args));
     if set == -1 {

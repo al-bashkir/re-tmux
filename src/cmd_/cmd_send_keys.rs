@@ -175,6 +175,18 @@ pub fn cmd_send_keys_inject_string(
     after
 }
 
+/// True if the client is there and is read-only.
+fn cmd_client_read_only(c: Option<ClientId>) -> bool {
+    c.and_then(client_flags_and_session)
+        .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY))
+}
+
+/// True if the client that runs the command of an item is read-only. An item of the global queue
+/// has no client of its own (its client is only the best one), so it is not.
+pub(super) fn cmd_issuer_read_only(item: CmdqItemId) -> bool {
+    cmd_client_read_only(cmdq_get_client_id(item)) && cmdq_running_in(None) != Some(item)
+}
+
 fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     let target = cmdq_get_target_id(item);
@@ -191,18 +203,12 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let mut np: u32 = 1;
     let count = args.count();
 
-    // A read-only client must not send keys. The client that runs the command is checked (an item
-    // of the global queue has none of its own: its client is only the best one), and the target
-    // client when -K gives it the key.
-    let readonly = |c: Option<ClientId>| {
-        c.and_then(client_flags_and_session)
-            .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY))
-    };
-    let issuer = cmdq_get_client_id(item);
-    let issuer_refused = readonly(issuer)
-        && cmdq_running_in(None) != Some(item)
-        && (issuer != tc || !args.has(b'X'));
-    let key_refused = !args.has(b'X') && !args.has(b'M') && args.has(b'K') && readonly(tc);
+    // A read-only client must not send keys. The client that runs the command is checked, and the
+    // target client when -K gives it the key.
+    let issuer_refused =
+        cmd_issuer_read_only(item) && (cmdq_get_client_id(item) != tc || !args.has(b'X'));
+    let key_refused =
+        !args.has(b'X') && !args.has(b'M') && args.has(b'K') && cmd_client_read_only(tc);
     if issuer_refused || key_refused {
         cmdq_error_id!(item, "client is read-only");
         return cmd_retval::CMD_RETURN_ERROR;

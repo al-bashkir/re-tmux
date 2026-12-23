@@ -468,7 +468,7 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     cmdq_insert_hook_id(item, Some(&fs), format_args!("after-new-session"));
 
     if CFG_FINISHED.load(atomic::Ordering::Acquire) {
-        cfg_show_causes_id(Some(s));
+        cfg_show_causes_id(Some(s), false);
     }
 
     cmd_retval::CMD_RETURN_NORMAL

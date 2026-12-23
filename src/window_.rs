@@ -2873,6 +2873,16 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
     events_fire("pane-resized", ep);
 }
 
+/// For a mode that a read-only client starts: the mode that shows ends now if it does not stack,
+/// so clear its kill flag and the pane stays. A mode that stays below keeps its flag.
+pub fn window_pane_clear_ending_kill(id: PaneId) {
+    if let Some(head) = window_pane_mode_first_id(id)
+        && window_mode_static(head).is_some_and(|mode| mode.flags & WINDOW_MODE_NO_STACK != 0)
+    {
+        window_mode_set_kill(head, false);
+    }
+}
+
 /// Put a pane in a mode, or make a mode of the pane the first one. The result is 0 if the pane is
 /// in the mode now, 1 if it was in the mode already (the first one), or the mode cannot start, or
 /// the pane is gone, and -1 if leaving the mode that shows killed the pane. A mode that does not

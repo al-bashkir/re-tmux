@@ -77,7 +77,7 @@ fn cfg_done() -> cmd_retval {
     }
     CFG_FINISHED.store(true, atomic::Ordering::Release);
 
-    cfg_show_causes_id(None);
+    cfg_show_causes_id(None, false);
 
     // Before the command of the first client: it finds the restored sessions.
     persist_restore();
@@ -289,7 +289,7 @@ pub fn cfg_print_causes(item: CmdqItemId) {
 /// view mode of the active pane of the session `s` (or of the session of the first client, or of
 /// the first session). Nothing is shown, and the causes stay, if there is no session that a client
 /// has attached.
-pub fn cfg_show_causes_id(s: Option<SessionId>) {
+pub fn cfg_show_causes_id(s: Option<SessionId>, read_only: bool) {
     let c = all_client_ids().next();
 
     if CFG_CAUSES.lock().unwrap().is_empty() {
@@ -324,6 +324,9 @@ pub fn cfg_show_causes_id(s: Option<SessionId>) {
 
     if !pane_exists_any(wp) {
         return;
+    }
+    if read_only {
+        window_pane_clear_ending_kill(wp);
     }
     if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE
         && window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None) == -1
