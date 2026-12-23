@@ -710,7 +710,7 @@ impl window_copy_mode_data {
             CursorMove::NextWordEnd(separators) => {
                 if vi {
                     if !gr.in_set(WHITESPACE) {
-                        gr.cursor_right(0, 0, 0);
+                        gr.cursor_right(1, 0, 0);
                     }
                     gr.cursor_next_word_end(separators);
                     gr.cursor_left(1);
