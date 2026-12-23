@@ -76,6 +76,7 @@ fn server_acl_update() {
         let entry = server_acl_check(c);
         with_state(|st| {
             st.clients.with_mut_any(c, |c| match entry {
+                None if c.flags.intersects(client_flag::EXIT) => (),
                 None => {
                     c.exit_message = Some(Box::from(*b"access not allowed"));
                     c.flags |= client_flag::EXIT;
@@ -212,6 +213,28 @@ mod tests {
     const GROUP: server_acl_flags = server_acl_flags::SERVER_ACL_IS_GROUP;
     const USER: server_acl_flags = server_acl_flags::empty();
     const UNKNOWN: u32 = -1i32 as u32;
+
+    /// A client that already exits keeps its message; another one that has no entry gets one.
+    #[test]
+    fn an_exiting_client_keeps_its_message() {
+        let exiting = ClientId(1);
+        let other = ClientId(2);
+        with_state(|st| {
+            st.clients.insert(exiting, client::new(1), 0);
+            st.clients.insert(other, client::new(2), 0);
+            st.clients.with_mut_any(exiting, |c| {
+                c.flags |= client_flag::EXIT;
+                c.exit_message = Some(Box::from(*b"first"));
+            });
+        });
+        server_acl_update();
+        let message = |id| with_state(|st| st.clients.with_any(id, |c| c.exit_message.clone()));
+        assert_eq!(message(exiting).flatten().as_deref(), Some(&b"first"[..]));
+        assert_eq!(
+            message(other).flatten().as_deref(),
+            Some(&b"access not allowed"[..])
+        );
+    }
 
     /// The state is the global list, so everything is one test.
     #[test]
