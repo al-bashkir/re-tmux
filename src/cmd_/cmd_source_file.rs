@@ -135,8 +135,10 @@ fn cmd_source_file_done(data: &SourceFileRef, call: FileCall<'_>) {
         (d.item, d.client_id(), d.after, d.flags)
     };
 
-    // A lost client reads no more files: end the command.
-    let dead = c
+    // A lost client reads no more files: end the command. The server goes on with the files that
+    // it reads itself.
+    let dead = call
+        .client
         .and_then(client_flags_and_session)
         .is_some_and(|(flags, _)| flags.intersects(client_flag::DEAD));
     if dead {

@@ -44,6 +44,9 @@ pub static FILE_NEXT_STREAM: atomic::AtomicI32 = atomic::AtomicI32::new(3);
 
 /// What a handler gets for a read or the end of a file.
 pub struct FileCall<'a> {
+    /// The client that reads or writes the file. None if the server does it itself, as it does for
+    /// an attached client.
+    pub client: Option<ClientId>,
     pub path: &'a [u8],
     /// An errno, or 0.
     pub error: i32,
@@ -235,6 +238,7 @@ fn file_done(id: FileId) {
     };
     if let Some(mut handler) = handler {
         handler(FileEvent::Done(FileCall {
+            client: id.client,
             path: &path,
             error,
             buffer: &mut buffer,
@@ -279,6 +283,7 @@ pub fn file_fire_read(id: FileId) {
         return;
     };
     handler(FileEvent::Read(FileCall {
+        client: id.client,
         path: &path,
         error,
         buffer: &mut buffer,
