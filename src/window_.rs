@@ -3253,7 +3253,7 @@ fn window_pane_prompt_mouse(
         return not_handled;
     };
     // The prompt is on the last row of the pane, the first one with the status line at the top.
-    let at_top = c.is_some_and(|c| status_at_line_id(c) == 0);
+    let at_top = c.is_some_and(status_position_top);
     let py = if at_top { Some(0) } else { sy.checked_sub(1) };
     if py != Some(y) {
         return not_handled;

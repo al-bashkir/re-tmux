@@ -2775,14 +2775,13 @@ fn server_client_prompt_cursor(
     ) else {
         return true;
     };
-    let at_top = status_at_line_id(c) == 0;
-    let py = if at_top {
+    let py = if status_position_top(c) {
         geom.yoff
     } else {
         geom.yoff + geom.sy - 1
     };
     let px = geom.xoff + prompt_cx as i64;
-    if px < ox || px > ox + sx || py < oy || py > oy + sy {
+    if px < ox || px > ox + sx || py < oy || py >= oy + sy {
         return true;
     }
 
@@ -2792,7 +2791,7 @@ fn server_client_prompt_cursor(
     // The cursor must not be under a floating pane (the ranges are in window positions).
     let r = window_visible_ranges_id(wp, px as u32, py as u32, 1, None);
     if window_position_is_visible(Some(&r), px as u32) {
-        if at_top {
+        if status_at_line_id(c) == 0 {
             *cy += status_line_size_id(c);
         }
         *mode |= mode_flag::MODE_CURSOR;

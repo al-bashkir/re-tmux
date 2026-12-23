@@ -145,6 +145,19 @@ pub fn status_at_line_in(st: &ServerState, c: &client) -> i32 {
     c.tty.sy as i32 - status_line_size_in(st, c) as i32
 }
 
+/// Is `status-position` of the session of a client `top`? It is also so when the status line is
+/// off. False for a client that is gone or has no session.
+pub fn status_position_top(c: ClientId) -> bool {
+    with_state(|st| {
+        let s = st.clients.with_any(c, client_session_id)??;
+        st.sessions.with_any(s, |s| {
+            s.options
+                .as_deref()
+                .map(|oo| oo.number("status-position"))
+        })?
+    }) == Some(0)
+}
+
 /// Get screen line of status line of a client by its ID. -1 means off (also for a client that is
 /// gone).
 pub fn status_at_line_id(c: ClientId) -> i32 {
