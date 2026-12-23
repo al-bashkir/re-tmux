@@ -26,7 +26,7 @@
 //! `BufferEvent` and its descriptor, and the callbacks of the event get the stream number.
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, OwnedFd};
 
@@ -740,6 +740,8 @@ thread_local! {
     /// The files of the client process.
     static PROCESS_FILES: RefCell<BTreeMap<i32, ProcessFile>> =
         const { RefCell::new(BTreeMap::new()) };
+    /// Was stdin given to a read and closed? Its number can then be any new descriptor.
+    static STDIN_CLOSED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Run `f` on the file of the client process with this stream, if it is there. `f` calls no other
@@ -1137,14 +1139,22 @@ pub fn file_read_open(
             )
         });
 
-        let fd = match file_open_fd(
+        // Stdin can be used only once.
+        if fd == STDIN_FILENO && allow_streams && STDIN_CLOSED.get() {
+            break 'reply EBADF;
+        }
+        let opened = file_open_fd(
             path,
             fd,
             allow_streams,
             close_received,
             &[sys::StdFd::In],
             flags,
-        ) {
+        );
+        if fd == STDIN_FILENO && allow_streams && close_received {
+            STDIN_CLOSED.set(true);
+        }
+        let fd = match opened {
             Ok(fd) => fd,
             Err(error) => break 'reply error,
         };
