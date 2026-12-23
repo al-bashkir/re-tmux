@@ -4610,7 +4610,7 @@ pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, 
         let (call, done) = match event {
             FileEvent::Read(call) => (call, false),
             FileEvent::Done(call) => (call, true),
-            FileEvent::Check => return,
+            FileEvent::Check(_) => return,
         };
         let alive = with_state(|st| st.panes.contains(wp));
         let file = handler_file.get();

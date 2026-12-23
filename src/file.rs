@@ -59,8 +59,9 @@ pub enum FileEvent<'a> {
     Read(FileCall<'a>),
     /// The file is done: closed, or it has an error.
     Done(FileCall<'a>),
-    /// A write of the client process moved on (the client process has no data to give).
-    Check,
+    /// A write of the client process moved on (the client process has no data to give). It has
+    /// the errno of a failed write to the standard output, or 0.
+    Check(i32),
 }
 
 /// The code that gets the data and the end of a file. It is called once for each read and once
@@ -768,11 +769,11 @@ fn file_free(stream: i32) {
 
 /// Tell the handler of a file of the client process that a write moved on. The handler is out of
 /// the file while it runs, so it can look at the files of the client process.
-fn file_check(stream: i32) {
+fn file_check(stream: i32, error: i32) {
     let Some(Some(mut handler)) = with_process_file(stream, |cf| cf.handler.take()) else {
         return;
     };
-    handler(FileEvent::Check);
+    handler(FileEvent::Check(error));
     let mut back = Some(handler);
     with_process_file(stream, |cf| cf.handler = back.take());
     drop(back);
@@ -815,7 +816,7 @@ fn file_write_finished(stream: i32) {
     debug_assert_eq!(msg.len(), size_of::<msg_write_done>());
     peer_send(peer, msgtype::MSG_WRITE_DONE, &msg);
 
-    file_check(stream);
+    file_check(stream, 0);
     file_free(stream);
 }
 
@@ -851,7 +852,8 @@ extern "C-unwind" fn file_write_error_callback(
     if closed {
         file_write_finished(stream);
     } else {
-        file_check(stream);
+        // Only the standard output (stream 1) tells its error.
+        file_check(stream, if stream == 1 { error } else { 0 });
     }
 }
 
@@ -873,7 +875,7 @@ extern "C-unwind" fn file_write_callback(_bev: *mut bufferevent, arg: *mut c_voi
     if finished {
         file_write_finished(stream);
     } else {
-        file_check(stream);
+        file_check(stream, 0);
     }
 }
 

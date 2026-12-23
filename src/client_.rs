@@ -640,7 +640,14 @@ fn client_signal(sig: i32) {
             }
         }
     } else if !with_client(|c| c.attached) {
-        if sig == SIGTERM || sig == SIGHUP {
+        let control = client_flags().intersects(client_flag::CONTROL);
+        if sig == SIGINT && control {
+            return;
+        }
+        if sig == SIGINT || sig == SIGTERM || sig == SIGHUP {
+            if !control {
+                with_client(|c| c.exit_val = 1);
+            }
             client_proc_exit();
         }
     } else {
@@ -678,7 +685,23 @@ fn client_signal(sig: i32) {
 
 /// The handler of the files of the client process: it runs when a write moved on.
 fn client_file_check_handler() -> Option<FileHandler> {
-    Some(Box::new(|_event| {
+    Some(Box::new(|event| {
+        // A command client whose output cannot be written stops; a pipe that the reader has
+        // closed is not a failure of it.
+        if let FileEvent::Check(error) = event
+            && error != 0
+            && !with_client(|c| c.attached)
+            && !client_flags().intersects(client_flag::CONTROL)
+        {
+            with_client(|c| {
+                if error != EPIPE {
+                    c.exit_val = 1;
+                }
+                c.exit_flag = true;
+            });
+            client_proc_exit();
+            return;
+        }
         if with_client(|c| c.exit_flag) {
             client_exit();
         }
