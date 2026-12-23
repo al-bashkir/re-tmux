@@ -302,8 +302,8 @@ pub fn cmd_parse_build_command(
     }
 }
 
-/// Make the list of the commands: one group for each line, or one group for all of them with the
-/// flag `CMD_PARSE_ONEGROUP`.
+/// Make the list of the commands: one sequence for each line, or one sequence for all of them with
+/// the flag `CMD_PARSE_ONESEQUENCE`.
 pub fn cmd_parse_build_commands(
     cmds: &mut [cmd_parse_command],
     pi: &cmd_parse_input,
@@ -317,13 +317,10 @@ pub fn cmd_parse_build_commands(
     }
     cmd_parse_log_commands(cmds, "cmd_parse_build_commands");
 
-    // Parse each command into a command list. Create a new command list
-    // for each line (unless the flag is set) so they get a new group (so
-    // the queue knows which ones to remove if a command fails when
-    // executed).
+    // By default, an error skips only the rest of the current line.
     let mut result = cmd_list_new();
     for cmd in cmds {
-        if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP) && cmd.line != line {
+        if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_ONESEQUENCE) && cmd.line != line {
             if let Some(mut current) = current.take() {
                 cmd_parse_print_commands(pi, &current);
                 result.move_from(&mut current);
@@ -360,13 +357,13 @@ pub fn cmd_parse_file<'a>(
     cmd_parse_build_commands(&mut cmds, pi).map(Rc::new)
 }
 
-/// The list of the commands in a command string, all in one group. The bytes that are not valid
+/// The list of the commands in a command string, all in one sequence. The bytes that are not valid
 /// UTF-8 stay as they are.
 pub fn cmd_parse_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> Result<Rc<cmd_list>, Vec<u8>> {
     let input = cmd_parse_input::default();
     let pi = pi.unwrap_or(&input);
 
-    pi.add_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP);
+    pi.add_flags(cmd_parse_input_flags::CMD_PARSE_ONESEQUENCE);
     cmd_parse_buffer(s, Some(pi))
 }
 

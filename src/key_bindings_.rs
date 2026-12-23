@@ -337,7 +337,7 @@ pub fn key_binding_info(table: KeyTableId, key: key_code) -> Option<KeyBindingIn
         note,
         table,
         repeat: flags & KEY_BINDING_REPEAT != 0,
-        command: cmdlist.print(CMD_LIST_PRINT_ESCAPED | CMD_LIST_PRINT_NO_GROUPS),
+        command: cmdlist.print(CMD_LIST_PRINT_ESCAPED | CMD_LIST_PRINT_ONESEQUENCE),
     })
 }
 

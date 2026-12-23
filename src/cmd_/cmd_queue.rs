@@ -21,6 +21,9 @@ use std::rc::Rc;
 use crate::cfg_::cfg_add_cause_bytes;
 use crate::*;
 
+/// The number of the next sequence.
+static CMDQ_NEXT_SEQ: atomic::AtomicU64 = atomic::AtomicU64::new(1);
+
 // Command queue flags.
 pub const CMDQ_FIRED: i32 = 0x1;
 pub const CMDQ_WAITING: i32 = 0x2;
@@ -74,7 +77,9 @@ pub struct cmdq_item {
     target_client: Option<ClientId>,
 
     type_: cmdq_type,
-    group: u32,
+    /// The sequence of the item, set when it goes into a queue: an error of a command removes the
+    /// later items of its sequence.
+    seq: u64,
 
     number: u32,
     time: time_t,
@@ -105,7 +110,7 @@ type CmdqCallback = Box<dyn FnOnce(CmdqItemId) -> cmd_retval>;
 
 impl cmdq_item {
     /// The item before it is in a queue.
-    fn new(name: &'static str, type_: cmdq_type, group: u32, state: Rc<cmdq_state>) -> Self {
+    fn new(name: &'static str, type_: cmdq_type, state: Rc<cmdq_state>) -> Self {
         Self {
             client_ref: None,
             name,
@@ -114,7 +119,7 @@ impl cmdq_item {
             client: None,
             target_client: None,
             type_,
-            group,
+            seq: 0,
             number: 0,
             time: 0,
             guard: CmdqGuard::None,
@@ -413,81 +418,77 @@ pub fn cmdq_append_list(
 }
 
 /// Append an item and the items that follow it in its chain to the queue of a client (`None` for
-/// the global queue). Each item takes a reference to the client. It gives the last item of the
-/// queue.
+/// the global queue). Each item takes a reference to the client. It gives the last item that it
+/// appended.
 pub fn cmdq_append_id(client: Option<ClientId>, first: CmdqItemId) -> Option<CmdqItemId> {
-    let __func__ = "cmdq_append";
-
-    let mut cur = Some(first);
-    while let Some(id) = cur {
-        // The reference is made outside the scope of the item.
-        let held = client.map(|c| Held::new(c, __func__));
-        let next = with_state(|st| {
-            st.cmdq_items.with_mut(id, |item| {
-                item.client = client;
-                item.client_ref = held;
-                item.queue = client;
-                item.next.take()
-            })
-        });
-        // The item is gone: C reads a freed item here.
-        let Some(next) = next else { break };
-        cur = next;
-        with_queue(client, |queue| queue.list.push_back(id));
-        log_debug!("{} {}: {}", __func__, QueueName(client), LogItem(id));
-    }
-    with_queue(client, |queue| queue.list.back().copied())
+    cmdq_insert(client, client, None, first)
 }
 
 /// Insert an item and the items that follow it in its chain after an item of a queue. The items
 /// have the client and the queue of `after`, and each takes a reference to the client. It gives
 /// the last item that it inserted.
-pub fn cmdq_insert_after_id(mut after: CmdqItemId, first: CmdqItemId) -> Option<CmdqItemId> {
-    let __func__ = "cmdq_insert_after";
+pub fn cmdq_insert_after_id(after: CmdqItemId, first: CmdqItemId) -> Option<CmdqItemId> {
+    let (client, queue) = with_item(after, |item| (item.client, item.queue))?;
+    cmdq_insert(client, queue, Some(after), first)
+}
 
-    let (client, queue) =
-        with_state(|st| st.cmdq_items.with(after, |item| (item.client, item.queue)))?;
-    // The place of the first item. The next items go after it, one by one.
-    let mut place = with_queue(queue, |queue| {
-        queue.list.iter().position(|&id| id == after).map(|p| p + 1)
+/// Put a chain of items in a queue, at the end or behind `after`, and give each one its sequence:
+/// the first item and each command that starts a sequence of its list begin a new one. The chain
+/// is taken apart. It gives the last item that it put there.
+fn cmdq_insert(
+    client: Option<ClientId>,
+    queue: Option<ClientId>,
+    mut after: Option<CmdqItemId>,
+    first: CmdqItemId,
+) -> Option<CmdqItemId> {
+    let __func__ = "cmdq_insert";
+
+    // The place of the first item behind `after`. The next items go after it, one by one.
+    let mut place = after.and_then(|after| {
+        with_queue(queue, |queue| {
+            queue.list.iter().position(|&id| id == after).map(|p| p + 1)
+        })
     });
 
+    let mut seq = None;
     let mut cur = Some(first);
     while let Some(id) = cur {
+        // The item is gone: C reads a freed item here.
+        let Some(starts) = with_item(id, |item| item.cmd().is_some_and(|c| c.starts_sequence))
+        else {
+            break;
+        };
+        let number = match seq {
+            Some(number) if !starts => number,
+            _ => CMDQ_NEXT_SEQ.fetch_add(1, atomic::Ordering::Relaxed),
+        };
+        seq = Some(number);
         // The reference is made outside the scope of the item.
         let held = client.map(|c| Held::new(c, __func__));
-        // The chain of the items links the item behind `after`, as C does.
-        let after_next =
-            with_state(|st| st.cmdq_items.with_mut(after, |a| a.next.replace(id))).flatten();
-        let next = with_state(|st| {
-            st.cmdq_items.with_mut(id, |item| {
-                let next = item.next;
-                item.next = after_next;
-                item.client = client;
-                item.client_ref = held;
-                item.queue = queue;
-                next
-            })
-        });
-        // The item is gone: C reads a freed item here.
-        let Some(next) = next else { break };
-        cur = next;
+        cur = with_item_mut(id, |item| {
+            item.client = client;
+            item.client_ref = held;
+            item.queue = queue;
+            item.seq = number;
+            item.next.take()
+        })
+        .flatten();
         with_queue(queue, |queue| match place {
             Some(p) if p <= queue.list.len() => queue.list.insert(p, id),
             _ => queue.list.push_back(id),
         });
         place = place.map(|p| p + 1);
         log_debug!(
-            "{} {}: {} after {}",
+            "{} {}: {} sequence {}",
             __func__,
             QueueName(client),
             LogItem(id),
-            LogItem(after)
+            number
         );
 
-        after = id;
+        after = Some(id);
     }
-    Some(after)
+    after
 }
 
 /// Fire the hook `name` for the command of an item. `current` is the target of the hook. The
@@ -583,15 +584,12 @@ pub fn cmdq_remove_id(id: CmdqItemId) {
     // The item drops its reference of the state here.
 }
 
-/// Remove the items after an item that are in its group, in the order of the queue.
-pub fn cmdq_remove_group_id(id: CmdqItemId) {
-    let Some((group, queue)) = with_state(|st| st.cmdq_items.with(id, |i| (i.group, i.queue)))
-    else {
+/// Remove the rest of a failed sequence: the later items of the queue that are in the sequence of
+/// an item.
+pub fn cmdq_remove_sequence_id(id: CmdqItemId) {
+    let Some((seq, queue)) = with_item(id, |i| (i.seq, i.queue)) else {
         return;
     };
-    if group == 0 {
-        return;
-    }
     let later: Vec<CmdqItemId> = with_queue(queue, |queue| {
         queue
             .list
@@ -602,7 +600,7 @@ pub fn cmdq_remove_group_id(id: CmdqItemId) {
             .collect()
     });
     for this in later {
-        if with_state(|st| st.cmdq_items.with(this, |i| i.group)) == Some(group) {
+        if with_item(this, |i| i.seq) == Some(seq) {
             cmdq_remove_id(this);
         }
     }
@@ -624,7 +622,6 @@ pub fn cmdq_new_commands(cmdlist: &Rc<cmd_list>, state: Option<&Rc<cmdq_state>>)
         let mut item = Box::new(cmdq_item::new(
             cmd.entry.name,
             cmdq_type::CMDQ_COMMAND,
-            cmd.group,
             Rc::clone(state),
         ));
         item.cmdlist = Some(Rc::clone(cmdlist));
@@ -733,12 +730,12 @@ fn cmdq_fire_command(id: CmdqItemId) -> cmd_retval {
     let __func__ = "cmdq_fire_command";
 
     // The list keeps the command alive while it runs, also if the item goes.
-    let Some((saved, list, index, group, state_flags)) = with_item(id, |item| {
+    let Some((saved, list, index, seq, state_flags)) = with_item(id, |item| {
         (
             item.client,
             item.cmdlist.clone(),
             item.index,
-            item.group,
+            item.seq,
             item.state.flags,
         )
     }) else {
@@ -764,7 +761,7 @@ fn cmdq_fire_command(id: CmdqItemId) -> cmd_retval {
             cmdq_add_message(id, cmd);
         }
         if log_get_level() > 1 {
-            log_debug!("{} {}: ({}) {}", __func__, name, group, _b(&cmd.print()));
+            log_debug!("{} {}: ({}) {}", __func__, name, seq, _b(&cmd.print()));
         }
 
         if entry.flags.intersects(cmd_flag::CMD_DEFERGUARD)
@@ -896,14 +893,9 @@ fn cmdq_close_guard(id: CmdqItemId, guard: &CStr) {
 
 /// Make an item in the slab that is not in a queue yet. The caller sets its state, command and
 /// callback.
-fn cmdq_new_item(
-    name: &'static str,
-    type_: cmdq_type,
-    group: u32,
-    state: Rc<cmdq_state>,
-) -> CmdqItemId {
+fn cmdq_new_item(name: &'static str, type_: cmdq_type, state: Rc<cmdq_state>) -> CmdqItemId {
     let id = with_state(|st| st.cmdq_items.reserve());
-    let item = Box::new(cmdq_item::new(name, type_, group, state));
+    let item = Box::new(cmdq_item::new(name, type_, state));
     with_state(|st| st.cmdq_items.insert(id, item));
     id
 }
@@ -916,7 +908,7 @@ pub fn cmdq_new_callback(
     callback: impl FnOnce(CmdqItemId) -> cmd_retval + 'static,
 ) -> CmdqItemId {
     let state = Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty()));
-    let id = cmdq_new_item(name, cmdq_type::CMDQ_CALLBACK, 0, state);
+    let id = cmdq_new_item(name, cmdq_type::CMDQ_CALLBACK, state);
     with_state(|st| {
         st.cmdq_items
             .with_mut(id, |item| item.callback = Some(Box::new(callback)))
@@ -1072,7 +1064,7 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
                     let retval = cmdq_fire_command(item);
 
                     if retval == cmd_retval::CMD_RETURN_ERROR {
-                        cmdq_remove_group_id(item);
+                        cmdq_remove_sequence_id(item);
                     }
                     retval
                 }
@@ -1292,6 +1284,27 @@ mod tests {
         }
     }
 
+    /// The same list twice in a queue is two sequences: a failure of the first run leaves the
+    /// second one.
+    #[test]
+    fn a_failed_sequence_leaves_the_other_runs_of_its_list() {
+        let list = cmd_parse_bytes(b"start-server ; start-server ; start-server", None).unwrap();
+        let first = cmdq_new_commands(&list, None);
+        cmdq_append_id(None, first);
+        cmdq_append_id(None, cmdq_new_commands(&list, None));
+
+        cmdq_remove_sequence_id(first);
+        assert_eq!(queue_len(None), 4);
+        clear_queue(None);
+    }
+
+    fn clear_queue(queue: Option<ClientId>) {
+        let ids: Vec<CmdqItemId> = with_queue(queue, |q| q.list.iter().copied().collect());
+        for id in ids {
+            cmdq_remove_id(id);
+        }
+    }
+
     /// The ID of an item that is gone does not find the item that takes its slot.
     #[test]
     fn id_of_a_removed_item_is_dead() {
@@ -1422,8 +1435,8 @@ mod tests {
 
         // The items of a group share the state: a write of one is seen by the other.
         let shared = Rc::new(state);
-        let one_id = cmdq_new_item("one", cmdq_type::CMDQ_CALLBACK, 0, Rc::clone(&shared));
-        let two_id = cmdq_new_item("two", cmdq_type::CMDQ_CALLBACK, 0, Rc::clone(&shared));
+        let one_id = cmdq_new_item("one", cmdq_type::CMDQ_CALLBACK, Rc::clone(&shared));
+        let two_id = cmdq_new_item("two", cmdq_type::CMDQ_CALLBACK, Rc::clone(&shared));
         let mut current = cmd_find_state::EMPTY;
         current.idx = 7;
         cmdq_set_current_id(one_id, current);

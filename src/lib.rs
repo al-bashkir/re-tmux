@@ -2672,7 +2672,7 @@ bitflags::bitflags! {
         const CMD_PARSE_PARSEONLY = 0x2;
         const CMD_PARSE_NOALIAS = 0x4;
         const CMD_PARSE_VERBOSE = 0x8;
-        const CMD_PARSE_ONEGROUP = 0x10;
+        const CMD_PARSE_ONESEQUENCE = 0x10;
     }
 }
 
