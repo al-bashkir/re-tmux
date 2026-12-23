@@ -346,25 +346,27 @@ fn cmd_wait_for_wake(self_: &cmd, name: &[u8]) -> cmd_retval {
         .and_then(args_value::as_bytes)
         .unwrap_or_default();
 
-    with_channels(|channels| {
-        let found = channels.get_mut(name).is_some_and(|wc| {
-            [&mut wc.waiters, &mut wc.lockers].into_iter().any(|queue| {
-                let Some(i) = queue
+    // The item to wake, and if it waits for the lock.
+    let woken = with_channels(|channels| {
+        let wc = channels.get_mut(name)?;
+        let woken = [(&mut wc.waiters, false), (&mut wc.lockers, true)]
+            .into_iter()
+            .find_map(|(queue, locker)| {
+                let i = queue
                     .iter()
-                    .position(|&wi| cmd_wait_for_item_client_name(wi) == client_name)
-                else {
-                    return false;
-                };
-                if let Some(wi) = queue.remove(i) {
-                    cmdq_continue_id(wi);
-                }
-                true
-            })
-        });
-        if found {
-            cmd_wait_for_remove_empty(channels, name);
-        }
+                    .position(|&wi| cmd_wait_for_item_client_name(wi) == client_name)?;
+                Some((queue.remove(i)?, locker))
+            })?;
+        cmd_wait_for_remove_empty(channels, name);
+        Some(woken)
     });
+    if let Some((wi, locker)) = woken {
+        // The client does not get the lock: its wait-for -L fails.
+        if locker {
+            cmdq_error_bytes_id(wi, &[b"channel ", name, b" still locked"].concat());
+        }
+        cmdq_continue_id(wi);
+    }
     cmd_retval::CMD_RETURN_NORMAL
 }
 
