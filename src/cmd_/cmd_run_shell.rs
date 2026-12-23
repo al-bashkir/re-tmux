@@ -25,8 +25,8 @@ pub static CMD_RUN_SHELL_ENTRY: cmd_entry = cmd_entry {
     name: "run-shell",
     alias: Some("run"),
 
-    args: args_parse::new("bd:Ct:Es:c:", 0, -1, Some(cmd_run_shell_args_parse)),
-    usage: "[-bCE] [-c start-directory] [-d delay] [-t target-pane] [shell-command [argument ...]]",
+    args: args_parse::new("bc:Cd:En:s:t:", 0, -1, Some(cmd_run_shell_args_parse)),
+    usage: "[-bCE] [-c start-directory] [-d delay] [-n name] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -55,6 +55,8 @@ struct RunShell {
     item: Option<CmdqItemId>,
     wp: Option<PaneId>,
     flags: job_flag,
+    /// The name of -n, while the timer waits.
+    name: Option<Vec<u8>>,
 }
 
 /// The key of a `RunShell` that waits for its timer.
@@ -149,11 +151,32 @@ fn cmd_run_shell_print(data: &RunShell, msg: &[u8]) {
     window_copy_add_bytes(wp, msg);
 }
 
-/// The delay of -d as `strtod` reads it, or `None` if there is more text after the number.
+/// The delay of -d as `strtod` reads it, or `None` if it is not all of the text or not a number of
+/// seconds from 0 to `INT_MAX`.
 fn cmd_run_shell_delay(text: &[u8]) -> Option<f64> {
     let text = until_nul(text);
     let (d, taken) = strtod_prefix(text);
-    (taken == text.len()).then_some(d)
+    let range = 0.0..=f64::from(i32::MAX);
+    (!text.is_empty() && taken == text.len() && range.contains(&d)).then_some(d)
+}
+
+/// Cancel the timer of this name, if one waits. A command that waits for it goes on.
+fn cmd_run_shell_cancel(name: &[u8]) {
+    let data = SHELLS.with_borrow_mut(|shells| {
+        let key = shells
+            .map
+            .iter()
+            .find(|(_, data)| data.name.as_deref() == Some(name))
+            .map(|(&key, _)| key)?;
+        shells.map.remove(&key)
+    });
+    let Some(data) = data else {
+        return;
+    };
+    log_debug!("cmd_run_shell_cancel: cancelling timer {}", _b(name));
+    if let Some(item) = data.item {
+        cmdq_continue_id(item);
+    }
 }
 
 fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
@@ -166,6 +189,19 @@ fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let mut d: f64 = 0.0;
     let wait = !args.has(b'b');
 
+    let name = args
+        .flag_values(b'n')
+        .last()
+        .and_then(args_value::as_bytes)
+        .map(|name| format_single_from_target_bytes(item, name));
+    if name
+        .as_deref()
+        .is_some_and(|name| until_nul(name).is_empty())
+    {
+        cmdq_error_id!(item, "empty timer name");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
     let delay = args.flag_values(b'd').last().and_then(args_value::as_bytes);
     if let Some(delay) = delay {
         match cmd_run_shell_delay(delay) {
@@ -175,7 +211,12 @@ fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
-    } else if args.count() == 0 {
+    }
+
+    if let Some(name) = &name {
+        cmd_run_shell_cancel(name);
+    }
+    if delay.is_none() && args.count() == 0 {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
@@ -226,6 +267,7 @@ fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         item: item_wait,
         wp: if args.has(b't') { wp } else { None },
         flags,
+        name,
     };
     data.timer.set(cmd_run_shell_timer, id_bits(ShellId(key)));
     let data = Rc::new(data);
