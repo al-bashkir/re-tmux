@@ -1,8 +1,9 @@
 #!/bin/sh
 
-# tmux e37a2e54ab "Fix regsub with anchor at start of pattern": a pattern that
-# starts with ^ replaces the first match only, also when the match is empty
-# (the text was cut after the first character before).
+# Fails on tmux 3.8 on purpose: ^a|b goes on after its first match
+# tmux e37a2e54ab "Fix regsub with anchor at start of pattern": ^ matches at the
+# start of the text only, also when the match is empty (the text was cut after
+# the first character before). tmux 3fbf213536: other branches go on.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -30,7 +31,7 @@ t abab '#{s/^a/x/:@v}' xbab
 t abbbc '#{s/^ab*/X/:@v}' Xc
 t abab '#{s/^b/x/:@v}' abab
 t abab '#{s/^(a)(b)/\2\1/:@v}' baab
-t abab '#{s/^a|b/x/:@v}' xbab
+t abab '#{s/^a|b/x/:@v}' xxax
 t abab '#{s/b/x/:@v}' axax
 t abab '#{s/a*/x/:@v}' xbxbx
 
