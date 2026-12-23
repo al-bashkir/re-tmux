@@ -139,6 +139,8 @@ times short.
 - `regress/persist-names.sh`: the names after a restart. The title of a pane, a
   window with its own `automatic-rename-format`, and a window that the user
   named with the mark of the tmux-window-name plugin.
+- `regress/persist-many-panes.sh`: a window with many small panes comes back
+  with all of them: the layout, the active pane and the title of each pane.
 - `regress/persist-attach.sh`: a bare `new-session` from a client that is not
   attached yet attaches to the restored last session, once; flags do not use it
   up; a client that is attached already makes a new session. The clients run in

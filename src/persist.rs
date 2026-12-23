@@ -1249,6 +1249,17 @@ fn session_name(s: SessionId) -> String {
     with_state(|st| st.sessions.with_any(s, |s| s.name.to_string())).unwrap_or_default()
 }
 
+/// Split a pane in two across its longer side. None if it has no space for two.
+fn split_longer_way(wp: PaneId, flags: spawn_flags) -> Option<LayoutCellId> {
+    let (sx, sy) = with_state(|st| st.panes.with_any(wp, |p| (p.sx, p.sy)))?;
+    let type_ = if sx > 2 * sy {
+        layout_type::LAYOUT_LEFTRIGHT
+    } else {
+        layout_type::LAYOUT_TOPBOTTOM
+    };
+    layout_split_pane(wp, type_, -1, flags)
+}
+
 /// Make the window and the panes of `sw` in session `s`. False if the window was not made.
 fn restore_window(r: &Restore, s: SessionId, sw: &SavedWindow) -> bool {
     let Some(first) = sw.panes.first() else {
@@ -1316,19 +1327,17 @@ fn restore_window(r: &Restore, s: SessionId, sw: &SavedWindow) -> bool {
         note,
     }];
     for saved in sw.panes.iter().skip(1) {
-        // Split the last pane, the longer way: the saved layout is set on the panes later.
+        // Split the last pane: the saved layout is set on the panes later.
         let Some(last) = window_pane_ids_of(w, PaneList::Panes).last().copied() else {
             break;
         };
         let flags = spawn_flags::SPAWN_DETACHED | spawn_flags::SPAWN_NONOTIFY;
-        let (sx, sy) =
-            with_state(|st| st.panes.with_any(last, |p| (p.sx, p.sy))).unwrap_or_default();
-        let type_ = if sx > 2 * sy {
-            layout_type::LAYOUT_LEFTRIGHT
-        } else {
-            layout_type::LAYOUT_TOPBOTTOM
-        };
-        let Some(lc) = layout_split_pane(last, type_, -1, flags) else {
+        let split = split_longer_way(last, flags).or_else(|| {
+            // Each split halves the last pane: give all panes the same space and try again.
+            layout_set_select(w, layout_set_lookup(b"tiled").max(0) as u32);
+            split_longer_way(last, flags)
+        });
+        let Some(lc) = split else {
             log_debug!(
                 "persist: no space for pane {} of window {}",
                 saved.index,
