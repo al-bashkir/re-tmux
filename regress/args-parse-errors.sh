@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the usage of list-keys lacks a space there.
 
 # The parse of the arguments of a command and the texts of its errors: an
 # unknown or invalid flag, a flag with no argument, -? (the usage), the
@@ -59,7 +60,7 @@ check '1:command display-message: -F expects an argument' display-message -p -F
 check '1:command rotate-window: unknown flag -x' rotate-window -x
 check '1:command list-windows: -F expects an argument' list-windows -F
 check '1:usage: new-window [-abdEkPS] [-c start-directory] [-e environment] [-F format] [-n window-name] [-t target-window] [shell-command [argument ...]]' new-window '-?'
-check '1:usage: list-keys [-1aNr] [-F format] [-O order] [-P prefix-string][-T key-table] [key]' list-keys '-?'
+check '1:usage: list-keys [-1aNr] [-F format] [-O order] [-P prefix-string] [-T key-table] [key]' list-keys '-?'
 
 # The end of the flags: -- and a single - are arguments.
 check '0:-x' display-message -p -- -x
