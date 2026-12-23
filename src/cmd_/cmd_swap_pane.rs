@@ -185,7 +185,7 @@ fn cmd_swap_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             } else {
                 window_set_active_pane_id(src_w, dst_wp, true);
             }
-        } else {
+        } else if src_w != dst_w {
             if window_active_id(src_w) == Some(src_wp) {
                 window_set_active_pane_id(src_w, dst_wp, true);
             }
