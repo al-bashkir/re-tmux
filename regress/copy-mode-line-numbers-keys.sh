@@ -33,6 +33,9 @@ for text in "Hide Line Numbers" "Show Line Numbers" "send-keys -X line-numbers-t
 	*) fail "menu has no: $text" ;;
 	esac
 done
+case "$menu" in
+*"{send -X open-output}"*|*"send-keys -X open-output"*) fail "menu has Edit" ;;
+esac
 
 # The option is off: the numbers are not shown until a command asks for them.
 [ "$($TMUX show -gwv copy-mode-line-numbers)" = off ] || fail "default is not off"
