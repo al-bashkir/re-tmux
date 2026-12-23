@@ -987,6 +987,9 @@ struct grid {
     scroll_added: u32,
     scroll_collected: u32,
     scroll_generation: u32,
+    /// Counts the changes of the size of the screen (`screen_resize_cursor`): a resize can move
+    /// history lines to the screen, where they are edited.
+    resize_generation: u32,
 
     /// The lines: the history, then the screen. The length is always `hsize + sy`.
     linedata: VecDeque<grid_line>,

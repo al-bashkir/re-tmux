@@ -388,6 +388,7 @@ pub struct window_copy_mode_data {
     sync_added: u32,
     sync_collected: u32,
     sync_generation: u32,
+    sync_resize_generation: u32,
 
     viewmode: i32, // view mode entered
 
@@ -489,6 +490,7 @@ impl window_copy_mode_data {
             sync_added: 0,
             sync_collected: 0,
             sync_generation: 0,
+            sync_resize_generation: 0,
             viewmode: 0,
             oy: 0,
             selx: 0,
@@ -1274,6 +1276,7 @@ fn window_copy_sync_snapshot(data: &mut window_copy_mode_data, src: &grid) {
     data.sync_added = src.scroll_added;
     data.sync_collected = src.scroll_collected;
     data.sync_generation = src.scroll_generation;
+    data.sync_resize_generation = src.resize_generation;
 }
 
 /// Reconcile the backing screen with the live pane grid in place, copying only the history that
@@ -1301,9 +1304,13 @@ fn window_copy_sync_backing(
         return false;
     }
 
-    // Indices only line up at the same size and generation.
+    // A resize can expose history for editing.
     let dg = data.backing.grid();
-    if sg.sx != dg.sx || sg.sy != dg.sy || sg.scroll_generation != data.sync_generation {
+    if sg.sx != dg.sx
+        || sg.sy != dg.sy
+        || sg.scroll_generation != data.sync_generation
+        || sg.resize_generation != data.sync_resize_generation
+    {
         return false;
     }
 
@@ -1324,8 +1331,16 @@ fn window_copy_sync_backing(
     let kept = old_hsize - collected;
 
     let dg = data.backing.grid_mut();
+
+    // Clearing the top row can unwrap the last history row.
+    if kept != 0
+        && grid_peek_line(sg, kept - 1)
+            .is_some_and(|gl| !gl.flags.intersects(grid_line_flag::WRAPPED))
+    {
+        grid_get_line(dg, old_hsize - 1).flags &= !grid_line_flag::WRAPPED;
+    }
+
     if added == 0 && collected == 0 {
-        // History is unchanged; only the viewport can have mutated.
         let (dhsize, shsize) = (dg.hsize, sg.hsize);
         grid_duplicate_lines(dg, dhsize, sg, shsize, sy);
     } else {

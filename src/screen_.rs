@@ -435,6 +435,10 @@ pub fn screen_resize_cursor(
     let sx = if sx < 1 { 1 } else { sx };
     let sy = if sy < 1 { 1 } else { sy };
 
+    if sx != s.grid().sx || sy != s.grid().sy {
+        let gd = s.grid_mut();
+        gd.resize_generation = gd.resize_generation.wrapping_add(1);
+    }
     if sx != s.grid().sx {
         s.grid_mut().sx = sx;
         screen_reset_tabs(s);

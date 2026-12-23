@@ -657,6 +657,7 @@ fn grid_new(sx: u32, sy: u32, hlimit: u32) -> grid {
         scroll_added: 0,
         scroll_collected: 0,
         scroll_generation: 0,
+        resize_generation: 0,
         linedata,
     }
 }
