@@ -3626,6 +3626,13 @@ fn window_copy_cmd_search_incremental(
         .map_or((b'\0', &b""[..]), |(&prefix, rest)| (prefix, rest));
     let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
 
+    // With emacs keys a search that finds nothing leaves the cursor and the view here.
+    let saved = if window_copy_emacs(id) {
+        window_copy_with(id, |data, _| (data.cx, data.cy, data.oy))
+    } else {
+        None
+    };
+
     let reset = window_copy_with(id, |data, _| {
         data.timeout = 0;
 
@@ -3648,9 +3655,8 @@ fn window_copy_cmd_search_incremental(
         }
     });
     if reset == Some(true) {
-        // As in C 3.8 this replaces the x position by the limit of the line.
-        let cx = window_copy_cursor_limit(id, window_copy_view(id).line, false);
-        window_copy_with(id, |data, _| data.cx = cx);
+        let limit = window_copy_cursor_limit(id, window_copy_view(id).line, false);
+        window_copy_with(id, |data, _| data.cx = data.cx.min(limit));
         action = window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
     }
     if !arg.is_empty() && rest.is_empty() {
@@ -3678,9 +3684,28 @@ fn window_copy_cmd_search_incremental(
         window_copy_search_down(id, regex)
     };
     if !found {
+        if let Some((cx, cy, oy)) = saved {
+            let moved = window_copy_with(id, |data, _| {
+                let moved = data.oy != oy;
+                (data.cx, data.cy, data.oy) = (cx, cy, oy);
+                moved
+            });
+            if moved == Some(true) {
+                window_copy_search_marks(id, regex, 1);
+            }
+        }
         return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
     }
     action
+}
+
+/// Forget where the last incremental search started: the next one starts at the cursor.
+fn window_copy_cmd_search_reset(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    window_copy_with(cs.id, |data, _| {
+        data.searchx = -1;
+        data.searchy = -1;
+    });
+    window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
 }
 
 fn window_copy_cmd_search_backward_incremental(
@@ -3961,7 +3986,7 @@ struct window_copy_cmd_table_entry {
 
 /// The commands a read-only client may not use (C 3.8 has a flag for the others in its table):
 /// copying, pipes, selections, jumps, searches and the scroll exit switches.
-const WINDOW_COPY_CMD_NOT_READONLY: [&str; 55] = [
+const WINDOW_COPY_CMD_NOT_READONLY: [&str; 56] = [
     "append-selection",
     "append-selection-and-cancel",
     "copy-output",
@@ -4012,6 +4037,7 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 55] = [
     "search-forward-text",
     "search-forward-incremental",
     "search-forward-incremental-regex",
+    "search-reset",
     "search-reverse",
     "select-line",
     "select-word",
@@ -4019,7 +4045,7 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 55] = [
     "stop-selection",
 ];
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 111] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 112] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -4625,6 +4651,12 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 111] = [
         args: args_parse::new("", 1, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_forward_incremental_regex,
+    },
+    window_copy_cmd_table_entry {
+        command: "search-reset",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_search_reset,
     },
     window_copy_cmd_table_entry {
         command: "search-reverse",

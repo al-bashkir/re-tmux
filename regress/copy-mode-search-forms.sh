@@ -161,7 +161,7 @@ want "search-forward-incremental -" "$(pos s)" "0,1 1:5:Two"
 X s search-forward-incremental '-two'
 want "search-forward-incremental - 2" "$(pos s)" "0,1 1:5:Two"
 X s search-forward-incremental ''
-want "search-forward-incremental with no text" "$(pos s)" "12,0 1:5:"
+want "search-forward-incremental with no text" "$(pos s)" "0,0 1:5:"
 
 # The marks of the shell: a prompt is the line with the mark A, and with -o the
 # first line of the output (the mark C). The commands stop at the last and the
