@@ -346,7 +346,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 288 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 289 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -1347,6 +1347,16 @@ pub static OPTIONS_TABLE: [options_table_entry; 288 + cfg!(feature = "utempter")
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: Some(","),
         text: Some("Style of the status line."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "prompt-completion-format",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_SESSION,
+        default_str: Some(
+            "#[dim]#{q/e:completion_prefix}#[default,bold,underscore]#{q/e:completion_suffix}",
+        ),
+        text: Some("Format of each inline command prompt completion."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
