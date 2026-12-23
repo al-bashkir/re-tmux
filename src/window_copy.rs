@@ -7931,9 +7931,8 @@ pub fn window_copy_drag_update(c: Option<ClientId>, m: &mouse_event) {
         return;
     };
 
-    window_copy_with(id, |data, _| data.dragtimer.del());
-
     let Some((x, y)) = mouse_at(wp, m, false) else {
+        window_copy_with(id, |data, _| data.dragtimer.del());
         return;
     };
     let v = window_copy_view(id);
@@ -7945,6 +7944,11 @@ pub fn window_copy_drag_update(c: Option<ClientId>, m: &mouse_event) {
         window_copy_redraw_selection(id, old_cy);
     }
     let v = window_copy_view(id);
+    // A move along an edge line leaves the scroll timer running.
+    if old_cy == v.cy && old_cx != v.cx && (y == 0 || y == v.sy - 1) {
+        return;
+    }
+    window_copy_with(id, |data, _| data.dragtimer.del());
     if old_cy != v.cy || old_cx == v.cx {
         if y == 0 {
             window_copy_with(id, |data, _| data.dragtimer.add(Some(&tv)));
