@@ -1,7 +1,9 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: 3.8 refuses send-keys of the command line when the client is read-only.
 
 # A read-only client can use copy mode to look around, but not the copy
-# commands, and still not send keys to the pane.
+# commands. send-keys from the command line reaches the pane, also when the
+# client that it names as default is read-only, but -K to that client does not.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -41,8 +43,12 @@ $TMUX2 send-keys Space || exit 1
 sleep 1
 [ "$($TMUX display -p '#{selection_active}')" = 0 ] || fail "selection started"
 
-# send-keys to the pane is refused for the read-only client (its -X is not).
-[ "$($TMUX send-keys x 2>&1)" = "client is read-only" ] || fail "send-keys allowed"
+# The command line client is not read-only: its keys go to the pane.
+[ -z "$($TMUX send-keys x 2>&1)" ] || fail "send-keys refused"
+# A key for the read-only client itself (-K) is refused.
+client=$($TMUX list-clients -F '#{client_name}')
+[ "$($TMUX send-keys -K -c "$client" x 2>&1)" = "client is read-only" ] ||
+    fail "send-keys -K allowed"
 
 # q leaves copy mode.
 $TMUX2 send-keys q || exit 1

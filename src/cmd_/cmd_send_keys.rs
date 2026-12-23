@@ -191,15 +191,19 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let mut np: u32 = 1;
     let count = args.count();
 
-    // A read-only client must not send keys: check the client that runs the command as well
-    // as the target client (with -c or the best client they are not the same).
+    // A read-only client must not send keys. The client that runs the command is checked (an item
+    // of the global queue has none of its own: its client is only the best one), and the target
+    // client when -K gives it the key.
     let readonly = |c: Option<ClientId>| {
         c.and_then(client_flags_and_session)
             .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY))
     };
     let issuer = cmdq_get_client_id(item);
-    let issuer_readonly = readonly(issuer);
-    if (issuer_readonly && issuer != tc) || ((issuer_readonly || readonly(tc)) && !args.has(b'X')) {
+    let issuer_refused = readonly(issuer)
+        && cmdq_running_in(None) != Some(item)
+        && (issuer != tc || !args.has(b'X'));
+    let key_refused = !args.has(b'X') && !args.has(b'M') && args.has(b'K') && readonly(tc);
+    if issuer_refused || key_refused {
         cmdq_error_id!(item, "client is read-only");
         return cmd_retval::CMD_RETURN_ERROR;
     }
