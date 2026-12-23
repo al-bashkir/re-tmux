@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: tmux 3.8 gives stdin to a second read.
 
 . ./regress-common.inc
 
