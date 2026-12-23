@@ -6,6 +6,7 @@
 
 - Fix the session menu (right click on the session name) and the rename prompts: the name of a session or window and the title of a pane are always plain text. This is a security fix: update retmux and start its server again, because a running server keeps the old key bindings
 - Add the flag `-n` to `rename-session`, `rename-window` and `select-pane -T`, as in tmux after 3.8: it takes the new name or title as it is, with no formats, and the default rename prompts use it
+- Fix the restore (`@persist`) losing panes: a window with many small panes (more than 8 in 80x24) comes back with all of them
 
 ## 0.5.0 - 2026-12-21
 
