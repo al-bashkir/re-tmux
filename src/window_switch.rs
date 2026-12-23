@@ -22,16 +22,22 @@ const WINDOW_SWITCH_DEFAULT_COMMAND: &str = "switch-client -Zt '%%'";
 const WINDOW_SWITCH_DEFAULT_FORMAT: &str = concat!(
     "#{?window_format,",
     "#{window_name} ",
-    "#[dim]#{session_name}:#{window_index}#{window_flags}#[default] ",
-    "#[dim]#{pane_current_command}#[default] ",
-    "#[dim]#{?#{!=:#{pane_title},#{host_short}},#{pane_title},}#[default]",
-    "#{?pane_program_state, #[dim]#{q/e:pane_program_name} #{pane_program_state}",
+    "#{?is_selected,,#[dim]}",
+    "#{session_name}:#{window_index}#{window_flags}#[default] ",
+    "#{?is_selected,,#[dim]}#{pane_current_command}#[default] ",
+    "#{?is_selected,,#[dim]}",
+    "#{?#{!=:#{pane_title},#{host_short}},#{pane_title},}",
+    "#[default]",
+    "#{?pane_program_state, #{?is_selected,,#[dim]}",
+    "#{q/e:pane_program_name} #{pane_program_state}",
     "#{?pane_program_kind, (#{q/e:pane_program_kind}),}#[default],}",
     ",",
     "#{session_name} ",
-    "#[dim]#{session_windows} windows#[default] ",
-    "#{?session_attached,attached,#[dim]detached#[default]} ",
-    "#[dim]#{window_name}#[default]",
+    "#{?is_selected,,#[dim]}",
+    "#{session_windows} windows#[default] ",
+    "#{?session_attached,attached,",
+    "#{?is_selected,,#[dim]}detached#[default]} ",
+    "#{?is_selected,,#[dim]}#{window_name}#[default]",
     "}"
 );
 
@@ -72,6 +78,8 @@ struct window_switch_itemdata {
     winlink: i32,
 
     text: Vec<u8>,
+    /// The text of the row when it is selected; None if it is the same as `text`.
+    selected_text: Option<Vec<u8>>,
     /// The line of the file of an input row.
     value: Vec<u8>,
     /// The columns of the text that the filter matched; None with no filter.
@@ -293,6 +301,17 @@ fn window_switch_with_screen(mode: ModeId, f: &mut dyn FnMut(&mut screen)) {
     });
 }
 
+/// The text of a row, and the text that it has as the selected row if that differs: the format
+/// sees `is_selected`.
+fn window_switch_expand(ft: &mut FormatTree, format: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    ft.add("is_selected", 0);
+    let text = until_nul(&ft.expand(format)).to_vec();
+    ft.add("is_selected", 1);
+    let selected = until_nul(&ft.expand(format)).to_vec();
+    let selected = (selected != text).then_some(selected);
+    (text, selected)
+}
+
 /// A row for a session or window. The text is the format expanded for it: the names in it are
 /// text, they are not expanded again. None if the winlink is gone.
 fn window_switch_item(
@@ -303,8 +322,7 @@ fn window_switch_item(
 ) -> Option<window_switch_itemdata> {
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(None, Some(s), wl, None);
-    let expanded = ft.expand(format);
-    let text = until_nul(&expanded).to_vec();
+    let (text, selected_text) = window_switch_expand(&mut ft, format);
     drop(ft);
 
     let (type_, winlink) = match wl {
@@ -319,6 +337,7 @@ fn window_switch_item(
         session: s.0,
         winlink,
         text,
+        selected_text,
         value: Vec::new(),
         columns: None,
         score: 0,
@@ -348,12 +367,13 @@ fn window_switch_input_items(mode: ModeId, format: &[u8]) -> Vec<window_switch_i
         .zip(0..)
         .map(|(value, idx)| {
             ft.add_bytes("switch_item", &value);
-            let expanded = ft.expand(format);
+            let (text, selected_text) = window_switch_expand(&mut ft, format);
             window_switch_itemdata {
                 type_: window_switch_type::WINDOW_SWITCH_TYPE_INPUT,
                 session: 0,
                 winlink: -1,
-                text: until_nul(&expanded).to_vec(),
+                text,
+                selected_text,
                 value,
                 columns: None,
                 score: 0,
@@ -470,10 +490,21 @@ fn window_switch_draw_screen(mode: ModeId) {
             .map_while(|i| {
                 let idx = data.list.offset.saturating_add(i);
                 let item = data.list.get(idx)?;
+                let selected = idx == data.list.current;
+                let mut text = &item.text;
+                let mut columns = item.columns.clone();
+                // The selected row can have another text, with the matches at other places.
+                if selected && let Some(other) = &item.selected_text {
+                    text = other;
+                    if columns.is_some() {
+                        columns =
+                            fuzzy_match(&data.filter, text, s.grid().sx).map(|found| found.columns);
+                    }
+                }
                 Some(window_switch_row {
-                    text: item.text.clone(),
-                    columns: item.columns.clone(),
-                    selected: idx == data.list.current,
+                    text: text.clone(),
+                    columns,
+                    selected,
                 })
             })
             .collect();
@@ -933,6 +964,7 @@ mod tests {
                     session: 0,
                     winlink: order as i32,
                     text: text.as_bytes().to_vec(),
+                    selected_text: None,
                     value: Vec::new(),
                     columns: None,
                     score: 0,
