@@ -278,8 +278,12 @@ fn cmd_wait_for_event_list(item: CmdqItemId, name: &str) -> cmd_retval {
             .map(|wei| wei.item)
             .collect()
     });
-    for waiter in waiters {
-        let client_name = cmd_wait_for_item_client_name(waiter);
+    // All the names before the first print: a print can end a waiter.
+    let names: Vec<_> = waiters
+        .into_iter()
+        .map(cmd_wait_for_item_client_name)
+        .collect();
+    for client_name in names {
         cmdq_print_id!(item, "{}", String::from_utf8_lossy(&client_name));
     }
     cmd_retval::CMD_RETURN_NORMAL
