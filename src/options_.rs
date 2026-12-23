@@ -480,6 +480,20 @@ fn options_entry_release(mut o: Box<options_entry>) {
     }
 }
 
+/// End the hook monitors of the set of an owner. The monitor of a session holds a reference to it,
+/// so a destroyed session ends them to be freed.
+pub fn options_free_monitors(owner: OptionsOwner) {
+    let monitors = options_write(owner, |set| {
+        set.tree
+            .values_mut()
+            .filter_map(|o| o.set_monitor(None))
+            .collect::<Vec<_>>()
+    });
+    for hm in monitors.unwrap_or_default() {
+        hooks_monitor_free(hm);
+    }
+}
+
 /// Set the parent of a set of options.
 pub fn options_set_parent(oo: &mut options, parent: Option<OptionsOwner>) {
     oo.parent = parent;

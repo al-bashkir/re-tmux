@@ -270,6 +270,7 @@ pub fn session_destroy_id(s: SessionId, notify: bool, from: impl std::fmt::Displ
     let cwd = with_state(|st| st.sessions.with_mut_any(s, |s| s.cwd.take()));
     drop(cwd);
 
+    options_free_monitors(OptionsOwner::Session(s));
     session_remove_ref_id(s, "session_destroy");
 }
 
