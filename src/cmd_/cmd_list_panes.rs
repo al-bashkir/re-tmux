@@ -120,11 +120,9 @@ fn cmd_list_panes_window(
         return;
     };
     let l = sort_get_pane_ids_window(w, &sort_crit);
-    // tmux 3.8 sets line to the count of the list, not the index.
-    let n = l.len();
-    for wp in l {
+    for (i, wp) in l.into_iter().enumerate() {
         let mut ft = FormatTree::new(c, Some(item), FORMAT_NONE, format_flags::empty());
-        ft.add("line", n);
+        ft.add("line", i);
         ft.defaults(c, Some(s), Some(wl), Some(wp));
 
         if filter.is_none_or(|filter| format_true_bytes(&ft.expand(filter))) {

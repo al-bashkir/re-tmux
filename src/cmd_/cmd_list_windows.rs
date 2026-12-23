@@ -62,11 +62,9 @@ fn cmd_list_windows_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         )
     };
 
-    // tmux 3.8 sets line to the count of the list, not the index.
-    let n = l.len();
-    for wl in l {
+    for (i, wl) in l.into_iter().enumerate() {
         let mut ft = FormatTree::new(c, Some(item), FORMAT_NONE, format_flags::empty());
-        ft.add("line", n);
+        ft.add("line", i);
         ft.defaults(c, winlink_session(wl), Some(wl), None);
 
         if filter.is_none_or(|filter| format_true_bytes(&ft.expand(filter))) {
