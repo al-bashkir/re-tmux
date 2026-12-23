@@ -1198,7 +1198,7 @@ fn window_tree_init(
         command,
         squash_groups: !has(b'G'),
         hide_preview_this_pane: has(b'h'),
-        preview_is_info: false,
+        preview_is_info: has(b'i'),
         prompt_flags: if has(b'y') {
             prompt_flags::PROMPT_ACCEPT
         } else {
@@ -1230,7 +1230,7 @@ fn window_tree_init(
         return false;
     }
     mode_tree_zoom_id(mode, args);
-    mode_tree_view_name_id(mode, "preview");
+    mode_tree_view_name_id(mode, if has(b'i') { "info" } else { "preview" });
 
     mode_tree_build_id(mode);
     mode_tree_draw_id(mode);

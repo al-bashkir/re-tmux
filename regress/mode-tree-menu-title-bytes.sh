@@ -54,7 +54,8 @@ run()
 	sleep 0.3
 	$INNER send-keys -t t:0 M-+
 	sleep 0.3
-	$OUTER send-keys -t a -l "$(printf '\033[<2;12;3M\033[<2;12;3m')"
+	# No button release: one in the same input closes the menu.
+	$OUTER send-keys -t a -l "$(printf '\033[<2;12;3M')"
 	got=
 	i=0
 	while [ -z "$got" ] && [ $i -lt 50 ]; do

@@ -21,12 +21,12 @@ pub static CMD_CHOOSE_TREE_ENTRY: cmd_entry = cmd_entry {
     alias: None,
 
     args: args_parse::new(
-        "F:f:GhK:kNO:rst:wyZ",
+        "F:f:GhiK:kNO:rst:wyZ",
         0,
         1,
         Some(cmd_choose_tree_args_parse),
     ),
-    usage: "[-GhkNrswyZ] [-F format] [-f filter] [-K key-format] [-O sort-order] [-t target-pane] [template]",
+    usage: "[-GhikNrswyZ] [-F format] [-f filter] [-K key-format] [-O sort-order] [-t target-pane] [template]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     source: cmd_entry_flag::zeroed(),
