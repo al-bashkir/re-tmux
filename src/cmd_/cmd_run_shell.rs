@@ -191,7 +191,7 @@ fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             }
             cmd = Some(ft.expand(text.to_bytes()));
         }
-    } else {
+    } else if args.count() != 0 {
         state = Some(args_command_state::new(self_, item, 0, None, wait, true));
     }
 
