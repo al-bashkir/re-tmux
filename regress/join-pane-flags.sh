@@ -78,9 +78,9 @@ check "$(panes t:0)" '%0@0,0:80x12 %2@0,13:40x11 %1@41,13:39x11' "joined before"
 
 # -f uses the full size of the window.
 $TMUX join-pane -d -f -h -s t:0.2 -t t:0.0 || fail "join-pane -f -h failed"
-check "$(panes t:0)" '%0@0,0:40x12 %1@41,0:39x24 %2@0,13:40x11' "-f -h"
+check "$(panes t:0)" '%0@0,0:40x12 %2@0,13:40x11 %1@41,0:39x24' "-f -h"
 $TMUX join-pane -d -f -v -s t:0.1 -t t:0.0 || fail "join-pane -f -v failed"
-check "$(panes t:0)" '%0@0,0:80x6 %1@0,13:80x11 %2@0,7:80x5' "-f -v"
+check "$(panes t:0)" '%0@0,0:40x12 %1@41,0:39x12 %2@0,13:80x11' "-f -v"
 
 # Another session.
 $TMUX new-window -d -t t:3 sleep 100 || fail "new-window failed"

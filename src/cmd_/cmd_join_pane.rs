@@ -511,12 +511,18 @@ fn cmd_join_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         src_wp,
         window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED,
     );
-    let pos = if flags.intersects(SPAWN_BEFORE) {
-        PaneListPos::Before(dst_wp)
+    let (pos, end) = if flags.intersects(SPAWN_BEFORE) {
+        (PaneListPos::Before(dst_wp), PaneListPos::Head)
     } else {
-        PaneListPos::After(dst_wp)
+        (PaneListPos::After(dst_wp), PaneListPos::Tail)
     };
-    pane_list_insert(dst_w, PaneList::Panes, pos, src_wp);
+    // A full size pane is at an edge of the window: the index order follows.
+    let index_pos = if flags.intersects(SPAWN_FULLSIZE) {
+        end
+    } else {
+        pos
+    };
+    pane_list_insert(dst_w, PaneList::Panes, index_pos, src_wp);
     pane_list_insert(dst_w, PaneList::ZIndex, pos, src_wp);
     layout_assign_pane(lc, src_wp, false);
     redraw_invalidate_scene_id(dst_w);
