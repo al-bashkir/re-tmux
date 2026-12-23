@@ -325,11 +325,10 @@ pub fn cfg_show_causes_id(s: Option<SessionId>, read_only: bool) {
     if !pane_exists_any(wp) {
         return;
     }
-    if read_only {
-        window_pane_clear_ending_kill(wp);
-    }
     if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE
-        && window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None) == -1
+        && window_pane_keep_through(wp, read_only, || {
+            window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None)
+        }) == -1
     {
         return;
     }

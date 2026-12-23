@@ -105,6 +105,28 @@ mode_is view-mode "cause over display-panes -k"
 panes_are 2 || fail "cause over display-panes -k: the pane is gone"
 stop_server $TMUX2
 
+# The flag that another client set stays on its mode, and a command of a
+# read-only client that ends the mode leaves the pane.
+for cmd in 'send-keys -X -t s:0.1 cancel' 'copy-mode -de -t s:0.1' \
+    'send-keys -X -t s:0.1 page-down-and-cancel' \
+    'send-keys -X -t s:0.1 page-down'; do
+	new_session
+	control '' 'copy-mode -e -k -t s:0.1'
+	mode_is copy-mode "copy-mode -e -k"
+	control -r "$cmd"
+	mode_is '' "$cmd"
+	panes_are 2 || fail "$cmd: the pane is gone"
+done
+
+# A read-only client that only moves leaves the flag for the next end.
+new_session
+control '' 'copy-mode -k -t s:0.1'
+mode_is copy-mode "copy-mode -k"
+control -r 'send-keys -X -t s:0.1 cursor-up'
+mode_is copy-mode cursor-up
+control '' 'send-keys -X -t s:0.1 cancel'
+wait_until panes_are 1 || fail "cursor-up removed the kill flag"
+
 # A client that can write gets what tmux does.
 new_session
 panes_mode

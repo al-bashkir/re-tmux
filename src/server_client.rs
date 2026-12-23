@@ -4574,11 +4574,11 @@ pub fn server_client_print(c: Option<ClientId>, parse: bool, data: &[u8]) {
     let Some(pane) = client_window(id).and_then(window_active_id) else {
         return;
     };
-    if flags.intersects(client_flag::READONLY) {
-        window_pane_clear_ending_kill(pane);
-    }
+    let read_only = flags.intersects(client_flag::READONLY);
     if window_pane_mode_id(pane) != WINDOW_PANE_VIEW_MODE
-        && window_pane_set_mode_id(pane, None, &WINDOW_VIEW_MODE, None, None, None) == -1
+        && window_pane_keep_through(pane, read_only, || {
+            window_pane_set_mode_id(pane, None, &WINDOW_VIEW_MODE, None, None, None)
+        }) == -1
     {
         return;
     }

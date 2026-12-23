@@ -239,7 +239,9 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             return cmd_retval::CMD_RETURN_ERROR;
         };
         // The mouse event is the local copy, which the mode reads for this call only.
-        window_mode_command_id(mode, tc, target.s, target.wl, args, m.valid.then_some(&m));
+        window_pane_keep_through(wp, cmd_issuer_read_only(item), || {
+            window_mode_command_id(mode, tc, target.s, target.wl, args, m.valid.then_some(&m));
+        });
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
