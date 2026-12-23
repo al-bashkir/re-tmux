@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::libc::{sscanf_pane, sscanf_size, sscanf_size_comma, sscanf_window, sscanf_window_size};
+use crate::libc::{sscanf_size, sscanf_size_comma, sscanf_window, sscanf_window_size};
 use crate::*;
 
 pub static CMD_REFRESH_CLIENT_ENTRY: cmd_entry = cmd_entry {
@@ -113,9 +113,7 @@ fn cmd_refresh_client_pane_value(value: &[u8]) -> Option<(PaneId, &[u8])> {
         return None;
     }
     let colon = value.iter().position(|&b| b == b':')?;
-    let pane = CString::new(&value[..colon]).ok()?;
-    let wp = PaneId(sscanf_pane(&pane)?);
-    pane_exists(wp).then_some(())?;
+    let wp = window_pane_find_by_id_str(std::str::from_utf8(&value[..colon]).ok()?)?;
     Some((wp, &value[colon + 1..]))
 }
 

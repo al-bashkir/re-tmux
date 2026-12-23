@@ -386,24 +386,31 @@ pub fn sscanf_hex(s: &std::ffi::CStr) -> Option<u32> {
     (n == 1).then_some(v)
 }
 
-/// Read `User%u` from the start of `s` with `sscanf`: white space and a sign are allowed
-/// before the number. None if there is no number.
-pub fn sscanf_user(s: &std::ffi::CStr) -> Option<u32> {
-    let mut v = 0u32;
-    // SAFETY: s and the format are NUL-terminated. The format has one %u conversion and
-    // &mut v is valid for a write of an unsigned int.
-    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"User%u".as_ptr(), &raw mut v) };
-    (n == 1).then_some(v)
-}
-
-/// Read `pause-after=%u` from the start of `s` with `sscanf`: white space and a sign are allowed
-/// before the number, and text after it is ignored. None if there is no number.
-pub fn sscanf_pause_after(s: &std::ffi::CStr) -> Option<u32> {
-    let mut v = 0u32;
-    // SAFETY: s and the format are NUL-terminated. The format has one %u conversion and
-    // &mut v is valid for a write of an unsigned int.
-    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"pause-after=%u".as_ptr(), &raw mut v) };
-    (n == 1).then_some(v)
+/// The number of a `sscanf` `%u` that takes all of `s`: white space and a sign may come before
+/// the digits, a number over 32 bits keeps its low 32 bits and a minus sign negates. None if
+/// there is no number or if text follows it.
+pub fn scan_whole_uint(s: &[u8]) -> Option<u32> {
+    let start = s
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))?;
+    let (negative, digits) = match s.get(start..)? {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        rest => (false, rest),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    // As strtoul: a number over its range is the largest one.
+    let value = digits.iter().try_fold(0u64, |v, &d| {
+        v.checked_mul(10)?.checked_add(u64::from(d - b'0'))
+    });
+    let value = match value {
+        Some(v) if negative => v.wrapping_neg(),
+        Some(v) => v,
+        None => u64::MAX,
+    };
+    Some(value as u32)
 }
 
 /// Read `%ux%u` from the start of `s` with `sscanf`: white space and a sign are allowed before
@@ -452,16 +459,6 @@ pub fn sscanf_window(s: &std::ffi::CStr) -> Option<u32> {
     // SAFETY: s and the format are NUL-terminated. The format has one %u conversion and
     // &mut v is valid for a write of an unsigned int.
     let n = unsafe { ::libc::sscanf(s.as_ptr(), c"@%u:".as_ptr(), &raw mut v) };
-    (n == 1).then_some(v)
-}
-
-/// Read `%%%u` (a percent sign and a number) from the start of `s` with `sscanf`: white space and
-/// a sign are allowed before the number, and text after it is ignored. None if there is no number.
-pub fn sscanf_pane(s: &std::ffi::CStr) -> Option<u32> {
-    let mut v = 0u32;
-    // SAFETY: s and the format are NUL-terminated. The format has one %u conversion and
-    // &mut v is valid for a write of an unsigned int.
-    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"%%%u".as_ptr(), &raw mut v) };
     (n == 1).then_some(v)
 }
 
@@ -1000,15 +997,15 @@ mod multibyte_tests {
     }
 
     #[test]
-    fn sscanf_pause_after_needs_the_name_and_a_number() {
-        let scan = |s: &std::ffi::CStr| sscanf_pause_after(s);
-        assert_eq!(scan(c"pause-after=5"), Some(5));
-        assert_eq!(scan(c"pause-after= 7x"), Some(7));
-        assert_eq!(scan(c"pause-after=-1"), Some(u32::MAX));
-        assert_eq!(scan(c"pause-after="), None);
-        assert_eq!(scan(c"pause-after=a"), None);
-        assert_eq!(scan(c"pause-after"), None);
-        assert_eq!(scan(c"Pause-after=5"), None);
+    fn scan_whole_uint_takes_all_of_the_text() {
+        assert_eq!(scan_whole_uint(b"5"), Some(5));
+        assert_eq!(scan_whole_uint(b" \t+7"), Some(7));
+        assert_eq!(scan_whole_uint(b"-1"), Some(u32::MAX));
+        assert_eq!(scan_whole_uint(b"4294967297"), Some(1));
+        assert_eq!(scan_whole_uint(b"99999999999999999999"), Some(u32::MAX));
+        for s in [&b""[..], b" ", b"-", b"7x", b"7 ", b"0x5", b"a"] {
+            assert_eq!(scan_whole_uint(s), None, "{}", String::from_utf8_lossy(s));
+        }
     }
 }
 

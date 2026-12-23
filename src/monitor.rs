@@ -587,8 +587,8 @@ pub fn monitor_parse_bytes(value: &[u8]) -> Option<(Vec<u8>, monitor_type, i32, 
     let (name, rest) = split_colon(value)?;
     let (what, format) = split_colon(rest)?;
 
-    // Like sscanf "%d" and a test for an id of 0 or more: the digits may follow white space and
-    // a sign (so "-0" is 0), and text after them is ignored.
+    // Like sscanf "%d" of all of the text and a test for an id of 0 or more: the digits may
+    // follow white space and a sign (so "-0" is 0).
     let number = |text: &[u8]| {
         let start = text.iter().take_while(|b| b.is_ascii_whitespace()).count();
         let text = &text[start..];
@@ -596,11 +596,10 @@ pub fn monitor_parse_bytes(value: &[u8]) -> Option<(Vec<u8>, monitor_type, i32, 
             Some(text) => (true, text),
             None => (false, text.strip_prefix(b"+").unwrap_or(text)),
         };
-        let end = text.iter().take_while(|b| b.is_ascii_digit()).count();
-        let id = std::str::from_utf8(&text[..end])
-            .ok()?
-            .parse::<i32>()
-            .ok()?;
+        if !text.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let id = std::str::from_utf8(text).ok()?.parse::<i32>().ok()?;
         (!negative || id == 0).then_some(id)
     };
 
@@ -763,10 +762,11 @@ mod tests {
 
     #[test]
     fn id_is_read_like_scanf() {
-        // White space and a plus sign are skipped, and text after the digits is ignored.
-        let (_, type_, id, _) = monitor_parse("n:% +7x:f").unwrap();
+        // White space and a plus sign are skipped, and nothing may follow the digits.
+        let (_, type_, id, _) = monitor_parse("n:% +7:f").unwrap();
         assert!(type_ == monitor_type::MONITOR_PANE);
         assert_eq!(id, 7);
+        assert!(monitor_parse("n:%7x:f").is_none());
         // A minus sign gives an id only for 0.
         let (_, type_, id, _) = monitor_parse("n:@-0:f").unwrap();
         assert!(type_ == monitor_type::MONITOR_WINDOW);

@@ -290,15 +290,12 @@ fn server_client_control_flag(next: &[u8]) -> Option<(client_flag, Option<u32>)>
     if next == b"pause-after" {
         return Some((client_flag::CONTROL_PAUSEAFTER, Some(0)));
     }
-    if let Some(age) = CString::new(next)
-        .ok()
-        .and_then(|next| crate::libc::sscanf_pause_after(&next))
+    if let Some(age) = next
+        .strip_prefix(b"pause-after=")
+        .and_then(crate::libc::scan_whole_uint)
+        .filter(|&age| age <= u32::MAX / 1000)
     {
-        // The product wraps as an unsigned int does in C.
-        return Some((
-            client_flag::CONTROL_PAUSEAFTER,
-            Some(age.wrapping_mul(1000)),
-        ));
+        return Some((client_flag::CONTROL_PAUSEAFTER, Some(age * 1000)));
     }
     Some(match next {
         b"no-output" => (client_flag::CONTROL_NOOUTPUT, None),

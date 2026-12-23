@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::libc::{sscanf_hex, sscanf_user};
+use crate::libc::{scan_whole_uint, sscanf_hex};
 use crate::*;
 
 #[repr(C)]
@@ -587,9 +587,7 @@ pub fn key_string_search_table(string: &[u8]) -> key_code {
         }
     }
 
-    // The string has no NUL, so CString::new does not fail.
-    if let Ok(text) = std::ffi::CString::new(string)
-        && let Some(user) = sscanf_user(&text)
+    if let Some(user) = string.strip_prefix(b"User").and_then(scan_whole_uint)
         && user <= KEYC_NUSER as u32
     {
         return KEYC_USER + user as u64;
@@ -1123,20 +1121,26 @@ mod tests {
 
     #[test]
     fn lookup_user_forms() {
-        // "User%u": sscanf skips white space, takes a sign and reads the digits only.
+        // "User%u": sscanf skips white space and takes a sign. Nothing may follow the digits.
         for (s, n) in [
             (&b"User5"[..], 5),
             (b"User 5", 5),
             (b"User+5", 5),
             (b"User 05", 5),
-            (b"User5x", 5),
-            (b"User0x5", 0),
             (b"User1000", 1000),
             (b"User4294967297", 1),
         ] {
             assert_eq!(lookup(s), KEYC_USER + n, "{}", String::from_utf8_lossy(s));
         }
-        for s in [&b"User"[..], b"user5", b"User-1", b"User1001", b"User 1001"] {
+        for s in [
+            &b"User"[..],
+            b"user5",
+            b"User-1",
+            b"User1001",
+            b"User 1001",
+            b"User5x",
+            b"User0x5",
+        ] {
             assert_eq!(lookup(s), KEYC_UNKNOWN, "{}", String::from_utf8_lossy(s));
         }
     }
