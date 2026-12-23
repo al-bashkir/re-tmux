@@ -714,6 +714,9 @@ pub fn tty_start_tty(c: &mut client) {
     tty.mouse_drag_flag = 0;
     tty.mouse_drag_update = MouseDragUpdate::Off;
     tty.mouse_drag_release = MouseDragRelease::Off;
+    tty.mouse_scrolling_flag = 0;
+    tty.mouse_slider_mpos = -1;
+    tty.mouse_last_pane = -1;
 }
 
 pub fn tty_send_requests(tty: &mut tty) {

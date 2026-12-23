@@ -1566,8 +1566,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
         // Begin a drag by setting the flag to a non-zero value that
         // corresponds to the mouse button in use. If starting to drag
         // the scrollbar, store the relative position in the slider
-        // where the user grabbed. (px and py are 0 after an event on the status line, where
-        // C reads them unset.)
+        // where the user grabbed. (An event with no position in the window keeps the last one.)
         let (update, drag_status) = client_update(c, |cl| {
             let update = cl.tty.mouse_drag_update;
             if cl.tty.mouse_drag_flag == 0 {
@@ -1575,7 +1574,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
                 if cl.tty.mouse_drag_status != 0 {
                     cl.tty.mouse_drag_x = x;
                     cl.tty.mouse_drag_y = y;
-                } else {
+                } else if have_pos {
                     cl.tty.mouse_drag_x = px;
                     cl.tty.mouse_drag_y = py;
                 }
@@ -1588,8 +1587,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
             key = keyc::KEYC_DRAGGING as u64;
         }
 
-        // Change the pane if the drag did not start on status line. (C does not check for a
-        // missing pane or for an event on the status line, where px and py are not set.)
+        // Change the pane if the drag did not start on status line.
         if drag_status == 0
             && lwp.is_none()
             && have_pos
@@ -1656,7 +1654,8 @@ fn server_client_is_fast(activity: timeval, last: timeval, t: i32) -> bool {
         sec -= 1;
         usec += 1000000;
     }
-    sec == 0 && usec < t as libc::suseconds_t * 1000
+    // In milliseconds: `t * 1000` does not fit where the microseconds are 32 bits wide.
+    sec == 0 && usec / 1000 < t as libc::suseconds_t
 }
 
 /// Is this fast enough to probably be a paste?
