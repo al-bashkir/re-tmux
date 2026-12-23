@@ -802,6 +802,20 @@ static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
     ),
     window_tree_info_row!("Mode         ", "#{?pane_in_mode,#{pane_mode},none}"),
     window_tree_info_row!(
+        "Command Line ",
+        "#{?#{!=:#{pane_command_line},},#{q/e:pane_command_line},not set}"
+    ),
+    window_tree_info_row!(
+        "Command Start",
+        "#{?#{t:pane_command_start_time},#{t:pane_command_start_time},never}"
+    ),
+    window_tree_info_row!(
+        "Command End  ",
+        "#{?#{t:pane_command_end_time},#{t:pane_command_end_time},never}",
+        "#{?#{!=:#{pane_command_status},}, ",
+        "#[fg=themelightgrey](status #{pane_command_status})#[default],}"
+    ),
+    window_tree_info_row!(
         "Flags        ",
         window_tree_flag!("active", "pane_active"),
         " ",
@@ -813,7 +827,9 @@ static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
         " ",
         window_tree_flag!("dead", "pane_dead"),
         " ",
-        window_tree_flag!("piped", "pane_pipe")
+        window_tree_flag!("piped", "pane_pipe"),
+        " ",
+        window_tree_flag!("running", "pane_command_running")
     ),
 ];
 
