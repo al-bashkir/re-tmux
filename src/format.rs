@@ -3683,8 +3683,8 @@ pub(crate) fn pretty_time(t: time_t, seconds: bool) -> Vec<u8> {
         // Older than that.
         b"%h%y"
     };
-    // The buffer of C has 9 bytes.
-    strftime_bytes(format, &tm, 9).unwrap_or_default()
+    // The buffer of C has 64 bytes: month names can be long.
+    strftime_bytes(format, &tm, 64).unwrap_or_default()
 }
 
 /// The text for a time `t` seen from `now`: at most two units (days and hours, hours and minutes,
