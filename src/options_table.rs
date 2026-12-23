@@ -335,7 +335,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 281 +cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry; 282 + cfg!(feature = "utempter") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -1978,6 +1978,16 @@ pub static OPTIONS_TABLE: [options_table_entry; 281 +cfg!(feature = "utempter") 
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_num: 0,
         text: Some("Whether typing should be sent to all panes simultaneously."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "tiled-layout-min-columns",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_WINDOW,
+        minimum: 1,
+        maximum: u16::MAX as u32,
+        default_num: 1,
+        text: Some("Minimum number of columns in the 'tiled' layout. "),
         ..options_table_entry::const_default()
     },
     options_table_entry {

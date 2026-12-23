@@ -488,30 +488,39 @@ fn layout_set_tiled(w: WindowId) {
         return;
     }
 
-    // Get maximum columns from window option.
-    let max_columns = with_state(|st| {
-        st.windows.with_any(w, |win| {
-            win.options
-                .as_ref()
-                .map(|o| o.number("tiled-layout-max-columns"))
+    // Get column limits from window option.
+    let limit = |name| {
+        with_state(|st| {
+            st.windows
+                .with_any(w, |win| win.options.as_ref().map(|o| o.number(name)))
         })
-    })
-    .flatten()
-    .unwrap_or(0) as u32;
+        .flatten()
+        .unwrap_or(0) as u32
+    };
+    let max_columns = limit("tiled-layout-max-columns");
+    let mut min_columns = limit("tiled-layout-min-columns");
+
+    // Ensure that min-columns =< max-columns.
+    if max_columns > 0 && min_columns > max_columns {
+        min_columns = max_columns;
+    }
 
     // How many rows and columns are wanted?
     let mut rows = 1;
     let mut columns = 1;
     while rows * columns < n {
-        rows += 1;
+        if columns >= min_columns {
+            rows += 1;
+        }
         if rows * columns < n && (max_columns == 0 || columns < max_columns) {
             columns += 1;
         }
     }
 
-    // What width and height should they be?
-    let width = ((wsx - (columns - 1)) / columns).max(PANE_MINIMUM);
-    let height = ((wsy - (rows - 1)) / rows).max(PANE_MINIMUM);
+    // What width and height should they be? A minimum of more columns than the window has cells
+    // for wraps, as the C `u_int` arithmetic does.
+    let width = (wsx.wrapping_sub(columns - 1) / columns).max(PANE_MINIMUM);
+    let height = (wsy.wrapping_sub(rows - 1) / rows).max(PANE_MINIMUM);
 
     let grid = Grid {
         n,
@@ -521,8 +530,16 @@ fn layout_set_tiled(w: WindowId) {
         height,
         window: (wsx, wsy),
         root: (
-            (((width + 1) * columns) - 1).max(wsx),
-            (((height + 1) * rows) - 1).max(wsy),
+            width
+                .wrapping_add(1)
+                .wrapping_mul(columns)
+                .wrapping_sub(1)
+                .max(wsx),
+            height
+                .wrapping_add(1)
+                .wrapping_mul(rows)
+                .wrapping_sub(1)
+                .max(wsy),
         ),
     };
     with_tree(w, |t| layout_set_grid(t, &panes, &grid, &env));
@@ -608,7 +625,7 @@ fn layout_set_grid(t: &mut LayoutTree, panes: &PaneCells, grid: &Grid, env: &Lay
         if i == columns {
             i -= 1;
         }
-        let used = ((i + 1) * (width + 1)) - 1;
+        let used = (i + 1).wrapping_mul(width.wrapping_add(1)).wrapping_sub(1);
         if wsx <= used {
             continue;
         }
@@ -622,7 +639,7 @@ fn layout_set_grid(t: &mut LayoutTree, panes: &PaneCells, grid: &Grid, env: &Lay
         }
     }
 
-    let used = (rows * height) + rows - 1;
+    let used = rows.wrapping_mul(height).wrapping_add(rows).wrapping_sub(1);
     if wsy > used
         && let Some(last) = last_child(t, root)
     {
