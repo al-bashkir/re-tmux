@@ -18,12 +18,13 @@ use crate::*;
 
 static CMD_FIND_SESSION_TABLE: [[&str; 2]; 0] = [];
 
-static CMD_FIND_WINDOW_TABLE: [[&str; 2]; 5] = [
+static CMD_FIND_WINDOW_TABLE: [[&str; 2]; 6] = [
     ["{start}", "^"],
     ["{last}", "!"],
     ["{end}", "$"],
     ["{next}", "+"],
     ["{previous}", "-"],
+    ["{current}", "@"],
 ];
 
 static CMD_FIND_PANE_TABLE: [[&str; 2]; 15] = [
@@ -395,7 +396,8 @@ impl cmd_find_state {
         let __func__ = "cmd_find_get_window";
         log_debug!("{}: {}", __func__, String::from_utf8_lossy(window));
 
-        if window.starts_with(b"@") {
+        // A bare @ is the current window token, which is handled later.
+        if window.starts_with(b"@") && window.len() > 1 {
             self.w = cmd_find_parse_id(window, b'@')
                 .map(WindowId)
                 .filter(|&w| window_exists(w));
@@ -438,6 +440,12 @@ impl cmd_find_state {
         let curw = session_curw(s);
         self.wl = curw;
         self.w = curw.and_then(winlink_window);
+
+        // A bare @ is the current window. This comes before the window ID check.
+        if !exact && window == b"@" {
+            self.idx = curw.and_then(winlink_idx).unwrap_or(-1);
+            return true;
+        }
 
         if window.starts_with(b"@") {
             self.w = cmd_find_parse_id(window, b'@')
