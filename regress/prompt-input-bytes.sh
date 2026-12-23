@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: 3.8 sends no space for the cell at the cursor.
 
 # The format #{prompt_input} gives the bytes of the input of the prompt: a byte
 # that is not valid UTF-8 is not changed to the replacement character. Capture

@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the cell of the cursor is part of the prompt's width.
 
 # tmux 4a06a1f296: the label and the input of a prompt are placed together, so
 # a message-style with align=centre or align=right moves the whole prompt (and

@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the rows of the feature table differ.
 
 # choose-client -i (and the i key in the mode) shows a summary of the terminal
 # of the client instead of the preview of its window (tmux bf187170b1). The
