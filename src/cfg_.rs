@@ -325,8 +325,10 @@ pub fn cfg_show_causes_id(s: Option<SessionId>) {
     if !pane_exists_any(wp) {
         return;
     }
-    if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE {
-        window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None);
+    if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE
+        && window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None) == -1
+    {
+        return;
     }
     for cause in cfg_take_causes() {
         window_copy_add_args(wp, false, format_args!("{}", cfg_drawn_text(&cause)));

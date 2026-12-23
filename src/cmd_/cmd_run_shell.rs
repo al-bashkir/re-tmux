@@ -145,8 +145,10 @@ fn cmd_run_shell_print(data: &RunShell, msg: &[u8]) {
         return;
     }
 
-    if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE {
-        window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None);
+    if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE
+        && window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None) == -1
+    {
+        return;
     }
     window_copy_add_bytes(wp, msg);
 }

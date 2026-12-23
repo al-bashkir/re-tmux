@@ -2874,9 +2874,9 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
 }
 
 /// Put a pane in a mode, or make a mode of the pane the first one. The result is 0 if the pane is
-/// in the mode now, and 1 if it was in the mode already (the first one), or the mode cannot start,
-/// or the pane is gone. A mode that does not stack (`WINDOW_MODE_NO_STACK`) first leaves the mode
-/// that shows. `item`, `fs` and `args` are for the `init` function of the mode, which reads them
+/// in the mode now, 1 if it was in the mode already (the first one), or the mode cannot start, or
+/// the pane is gone, and -1 if leaving the mode that shows killed the pane. A mode that does not
+/// stack (`WINDOW_MODE_NO_STACK`) first leaves the mode that shows. `item`, `fs` and `args` are for the `init` function of the mode, which reads them
 /// and keeps none of them; `-k` in `args` kills the pane when the mode ends.
 pub fn window_pane_set_mode_id(
     id: PaneId,
@@ -2903,9 +2903,12 @@ pub fn window_pane_set_mode_id(
             return 1;
         }
         if head_mode.flags & WINDOW_MODE_NO_STACK != 0 {
-            // C kills the pane here (display-panes -k) and goes on to use it.
-            window_mode_set_kill(head, false);
+            // The reset kills the pane of a mode with -k (display-panes -k).
+            let kill = with_state(|st| st.modes.with_any(head, |wme| wme.kill)) == Some(true);
             window_pane_reset_mode_id(id);
+            if kill {
+                return -1;
+            }
         }
     }
     let p = window_pane_mode_first_id(id)

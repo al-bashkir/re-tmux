@@ -4574,8 +4574,10 @@ pub fn server_client_print(c: Option<ClientId>, parse: bool, data: &[u8]) {
     let Some(pane) = client_window(id).and_then(window_active_id) else {
         return;
     };
-    if window_pane_mode_id(pane) != WINDOW_PANE_VIEW_MODE {
-        window_pane_set_mode_id(pane, None, &WINDOW_VIEW_MODE, None, None, None);
+    if window_pane_mode_id(pane) != WINDOW_PANE_VIEW_MODE
+        && window_pane_set_mode_id(pane, None, &WINDOW_VIEW_MODE, None, None, None) == -1
+    {
+        return;
     }
     if parse {
         // The bytes go to the input parser as they are: a byte that is not valid UTF-8 shows as
