@@ -1050,7 +1050,7 @@ pub fn options_match_name(
 
 /// The value of the user option `name` (it starts with @) in `oo` or a parent, None if it is not
 /// set.
-pub fn options_get_user(oo: &options, name: &str) -> Option<Vec<u8>> {
+pub fn options_get_user(oo: &options, name: impl ByteName) -> Option<Vec<u8>> {
     oo.find_with(name, |o| o.value.bytes().map(<[u8]>::to_vec))
         .flatten()
 }
