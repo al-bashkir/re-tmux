@@ -166,6 +166,20 @@ fn sixel_parameters_end(buf: &[u8], cp: usize) -> usize {
     last
 }
 
+/// The number that starts at `start`, and the index where it ends; None with no digit there or
+/// for a number that does not fit in a `u32`.
+fn sixel_parse_number(buf: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut i = start;
+    let mut value: u32 = 0;
+    while sixel_byte(buf, i).is_ascii_digit() {
+        value = value
+            .checked_mul(10)?
+            .checked_add(u32::from(sixel_byte(buf, i) - b'0'))?;
+        i += 1;
+    }
+    (i != start).then_some((value, i))
+}
+
 /// Parse the raster attributes that start at `cp`. Returns the end of them, or None for an
 /// image to refuse.
 fn sixel_parse_attributes(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usize> {
@@ -184,8 +198,7 @@ fn sixel_parse_attributes(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option
         return None;
     }
 
-    let (x, end) = sixel_strtoul(buf, end + 1);
-    let x = x as u32;
+    let (x, end) = sixel_parse_number(buf, end + 1)?;
     if end == last || sixel_byte(buf, end) != b';' {
         // log_debug("%s: missing ;", __func__);
         return None;
@@ -194,8 +207,7 @@ fn sixel_parse_attributes(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option
         // log_debug("%s: image is too wide", __func__);
         return None;
     }
-    let (y, end) = sixel_strtoul(buf, end + 1);
-    let y = y as u32;
+    let (y, end) = sixel_parse_number(buf, end + 1)?;
     if end != last {
         // log_debug("%s: extra ;", __func__);
         return None;
@@ -220,8 +232,7 @@ fn sixel_parse_attributes(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option
 fn sixel_parse_colour(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usize> {
     let last = sixel_parameters_end(buf, cp);
 
-    let (c, end) = sixel_strtoul(buf, cp);
-    let c = c as u32;
+    let (c, end) = sixel_parse_number(buf, cp)?;
     if c > SIXEL_COLOUR_REGISTERS {
         log_debug!("sixel_parse_colour: too many colours");
         return None;
@@ -234,26 +245,22 @@ fn sixel_parse_colour(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usi
         return Some(last);
     }
 
-    let (type_, end) = sixel_strtoul(buf, end + 1);
-    let type_ = type_ as u32;
+    let (type_, end) = sixel_parse_number(buf, end + 1)?;
     if end == last || sixel_byte(buf, end) != b';' {
         log_debug!("sixel_parse_colour: missing ;");
         return None;
     }
-    let (c1, end) = sixel_strtoul(buf, end + 1);
-    let c1 = c1 as u32;
+    let (c1, end) = sixel_parse_number(buf, end + 1)?;
     if end == last || sixel_byte(buf, end) != b';' {
         log_debug!("sixel_parse_colour: missing ;");
         return None;
     }
-    let (c2, end) = sixel_strtoul(buf, end + 1);
-    let c2 = c2 as u32;
+    let (c2, end) = sixel_parse_number(buf, end + 1)?;
     if end == last || sixel_byte(buf, end) != b';' {
         log_debug!("sixel_parse_colour: missing ;");
         return None;
     }
-    let (c3, end) = sixel_strtoul(buf, end + 1);
-    let c3 = c3 as u32;
+    let (c3, end) = sixel_parse_number(buf, end + 1)?;
     if end != last {
         log_debug!("sixel_parse_colour: missing ;");
         return None;
@@ -304,6 +311,12 @@ fn sixel_parse_repeat(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usi
         return None;
     };
 
+    // Also a repeat that sets no pixel stops at the width limit.
+    if si.dx > SIXEL_WIDTH_LIMIT || n > SIXEL_WIDTH_LIMIT - si.dx {
+        log_debug!("sixel_parse_repeat: width limit reached");
+        return None;
+    }
+
     // As C: `u_char` arithmetic wraps for a byte below '?', and sixel_parse_write reads only
     // the six low bits.
     let ch = buf[last].wrapping_sub(0x3f);
@@ -342,22 +355,23 @@ pub fn sixel_parse(buf: &[u8], p2: u32, xpixel: u32, ypixel: u32) -> Option<Box<
             b'#' => cp = sixel_parse_colour(&mut si, buf, cp)?,
             b'!' => cp = sixel_parse_repeat(&mut si, buf, cp)?,
             b'-' => {
+                // dy is at most the limit here, so the sum does not overflow.
+                if si.dy + 6 > SIXEL_HEIGHT_LIMIT {
+                    return None;
+                }
                 si.dx = 0;
-                si.dy = si.dy.wrapping_add(6);
+                si.dy += 6;
             }
             b'$' => si.dx = 0,
-            _ => {
-                if ch >= 0x20 {
-                    if !(0x3f..=0x7e).contains(&ch) {
-                        return None;
-                    }
-                    if sixel_parse_write(&mut si, (ch - 0x3f) as u32) {
-                        // log_debug("%s: width limit reached", __func__);
-                        return None;
-                    }
-                    si.dx = si.dx.wrapping_add(1);
+            // Any other byte outside the range of the data is ignored.
+            0x3f..=0x7e => {
+                if sixel_parse_write(&mut si, u32::from(ch - 0x3f)) {
+                    // log_debug("%s: size limit reached", __func__);
+                    return None;
                 }
+                si.dx = si.dx.wrapping_add(1);
             }
+            _ => (),
         }
     }
 
@@ -686,7 +700,7 @@ mod tests {
         );
         // A register that is used and not defined makes no entry; the entries before
         // a defined register are 0.
-        assert_eq!(parsed(b"q#~"), one_column(1, &[], None));
+        assert_eq!(parsed(b"q#0~"), one_column(1, &[], None));
         assert_eq!(
             parsed(b"q#1;2;1;2;3#1~"),
             one_column(2, &[0, colour(2, 1, 2, 3)], None)
@@ -758,18 +772,21 @@ mod tests {
             b"q#;~",
             b"q#0;2;1;2;3;4~",
             b"q#0;2;100;0;0;~",
-            // A space or a sign is not a digit: the number would stop at the end of
-            // the digits that the parser has found.
-            b"q#0 ;2;100;0;0~",
+            // A space or a sign is not a digit.
             b"q# 0;2;100;0;0~",
             b"q#0;2; 100;0;0~",
             b"q#0;+2;100;0;0~",
             b"q#0;2;+100;0;0~",
             b"q#+0;2;100;0;0~",
-            b"q#0;2;100;0;0 ~",
         ] {
             assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
         }
+        // A space ends the parameters, and the data ignores it and what follows the number.
+        assert_eq!(parsed(b"q#0 ;2;100;0;0~"), one_column(1, &[], None));
+        assert_eq!(
+            parsed(b"q#0;2;100;0;0 ~"),
+            one_column(1, &[colour(2, 100, 0, 0)], None)
+        );
     }
 
     #[test]
@@ -825,10 +842,14 @@ mod tests {
             b"q\" 1;1;4;3~~~~",
             b"q\"1;1; 4;3~~~~",
             b"q\"+1;1;4;3~~~~",
-            b"q\"1;1;4;3 ~~~~",
         ] {
             assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
         }
+        // A space after the four numbers is data that is ignored.
+        assert_eq!(
+            parsed(b"q\"1;1;4;3 ~~~~").map(|p| p.raster),
+            Some(Some((4, 3)))
+        );
     }
 
     #[test]
@@ -1123,24 +1144,103 @@ mod tests {
     }
 
     #[test]
-    fn strtoul_cuts_the_value_to_the_width_of_a_u_int_like_c() {
-        // The parser takes `as u32` of the unsigned long.
-        let cut = |src: &[u8]| sixel_strtoul(src, 0).0 as u32;
-        assert_eq!(cut(b"4294967296"), 0);
-        assert_eq!(cut(b"4294967297"), 1);
-        assert_eq!(cut(b"-1"), u32::MAX);
-        assert_eq!(cut(b"99999999999999999999"), u32::MAX);
-        assert_eq!(cut(b"-99999999999999999999"), u32::MAX);
+    fn a_number_must_start_with_a_digit_and_fit_in_a_u_int() {
+        for src in [
+            // No number.
+            &b"q#~"[..],
+            b"q#"[..].as_ref(),
+            b"q#;~",
+            b"q#-1~",
+            b"q#0;~",
+            b"q#0;2;;0;0~",
+            b"q#0;2;0;0;~",
+            b"q\"1;1;;6~",
+            b"q\"1;1;4;~",
+            // 4294967296 does not fit: it is not cut to 0.
+            b"q#4294967296;2;1;2;3~",
+            b"q#0;4294967298;1;2;3~",
+            b"q#0;2;4294967296;2;3~",
+            b"q#0;2;1;2;99999999999999999999~",
+            b"q\"1;1;4294967297;6~",
+            b"q\"1;1;4;4294967297~",
+        ] {
+            assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
+        }
+        // Leading zeros are digits.
+        assert_eq!(
+            parsed(b"q#000000000000000000000000000001~"),
+            one_column(2, &[], None)
+        );
+        // The first two raster numbers are not used, so their value has no limit.
+        assert_eq!(parsed(b"q\"4294967296;;4;3~").map(|p| p.size), Some((4, 6)));
     }
 
     #[test]
-    fn a_register_number_is_cut_to_a_u_int_as_in_c() {
-        // 4294967296 is 0 as a u_int, so this defines register 0; -1 is 4294967295.
-        assert_eq!(
-            parsed(b"q#4294967296;2;1;2;3~"),
-            one_column(1, &[colour(2, 1, 2, 3)], None)
-        );
-        assert_eq!(parsed(b"q#-1;2;1;2;3~"), None);
+    fn repeats_and_bands_stop_at_the_limits() {
+        let image = |body: &[u8]| {
+            let mut src = b"q@".to_vec();
+            src.extend_from_slice(body);
+            parsed(&src).map(|p| p.size)
+        };
+        // The position is 1 after the "@": also a repeat that sets no pixel stops at 10000.
+        assert_eq!(image(b"!9999?"), Some((1, 1)));
+        assert_eq!(image(b"!10000?"), None);
+        // The position is past the width before the repeat.
+        assert_eq!(image(b"!9999??!1?"), None);
+        // Painted at x = 9999, not at x = 10000.
+        assert_eq!(image(b"!9998?@"), Some((10000, 1)));
+        assert_eq!(image(b"!9999?@"), None);
+        // The last band starts at y = 9996: a 1667th "-" is refused, painted or not.
+        let last = b"-".repeat(1666);
+        assert_eq!(image(&last), Some((1, 1)));
+        assert_eq!(image(&[&last[..], b"-"].concat()), None);
+        // Painted at y = 9999, not at y = 10000.
+        assert_eq!(image(&[&last[..], b"G"].concat()), Some((1, 10000)));
+        assert_eq!(image(&[&last[..], b"O"].concat()), None);
+    }
+
+    #[test]
+    fn no_input_stops_the_parser() {
+        const PIECES: [&[u8]; 20] = [
+            b"\"",
+            b"#",
+            b"!",
+            b"-",
+            b"$",
+            b";",
+            b"0",
+            b"1",
+            b"6",
+            b"9999",
+            b"10000",
+            b"4294967295",
+            b"4294967296",
+            b"?",
+            b"~",
+            b" ",
+            b"\0",
+            b"\x1b",
+            b"\xff",
+            b"1;1;",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let mut src = b"q".to_vec();
+            for _ in 0..next() % 24 {
+                src.extend_from_slice(PIECES[(next() % PIECES.len() as u64) as usize]);
+            }
+            // Cut anywhere.
+            src.truncate((next() % (src.len() as u64 + 1)) as usize);
+            if let Some(si) = sixel_parse(&src, 0, 1, 1) {
+                assert!(si.x <= SIXEL_WIDTH_LIMIT && si.y() <= SIXEL_HEIGHT_LIMIT);
+            }
+        }
     }
 
     #[test]
@@ -1156,17 +1256,12 @@ mod tests {
         // A pixel that is not set still moves the position, and "$" returns to the start.
         assert_eq!(image(b"???~"), Some((4, 6)));
         assert_eq!(image(b"~~~$@"), Some((3, 6)));
-        // A byte below the space is ignored; the others outside "?" to "~" refuse the image.
-        assert_eq!(image(b"~\x01\x1f~"), Some((2, 6)));
-        assert_eq!(image(b"~ ~"), None);
-        assert_eq!(image(b"~\x7f"), None);
-        assert_eq!(image(b"~\xff"), None);
+        // A byte outside "?" to "~" is ignored.
+        assert_eq!(image(b"~\x01\x1f \x7f\x80\xff\0>~"), Some((2, 6)));
         // Each "-" is 6 rows; 10000 rows is the limit (1666 of them need 10002).
         let rows = |n: usize| image(&[b"-".repeat(n), b"~".to_vec()].concat());
         assert_eq!(rows(1665), Some((1, 9996)));
         assert_eq!(rows(1666), None);
-        // A NUL is below the space: it is ignored.
-        assert_eq!(image(b"~\0~"), Some((2, 6)));
     }
 
     #[test]
