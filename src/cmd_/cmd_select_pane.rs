@@ -179,12 +179,6 @@ fn cmd_select_pane_marked_pane(self_: &cmd, s: SessionId, wl: WinlinkId, wp: Pan
     for pane in [lwp, mwp].into_iter().flatten() {
         cmd_select_pane_redraw_marked(pane);
     }
-    if layout_pane_is_floating(wp)
-        && let Some(w) = pane_window_id(wp)
-    {
-        window_redraw_active_switch_id(w, wp);
-        window_set_active_pane_id(w, wp, true);
-    }
     cmd_retval::CMD_RETURN_NORMAL
 }
 
