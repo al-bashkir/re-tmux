@@ -46,6 +46,8 @@ enum CmdqGuard {
     None,
     Pending,
     Open,
+    /// Open, and an error was reported: a command that waited ends with `%error`.
+    Error,
 }
 
 // Command queue item type.
@@ -567,8 +569,10 @@ pub fn cmdq_insert_hook_id(
 /// Let a waiting item go on: the queue takes it at its next run. An item that is gone is left
 /// alone.
 pub fn cmdq_continue_id(id: CmdqItemId) {
-    if with_item(id, |item| item.guard != CmdqGuard::None) == Some(true) {
-        cmdq_close_guard(id, c"end");
+    match with_item(id, |item| item.guard) {
+        None | Some(CmdqGuard::None) => (),
+        Some(CmdqGuard::Error) => cmdq_close_guard(id, c"error"),
+        Some(CmdqGuard::Pending | CmdqGuard::Open) => cmdq_close_guard(id, c"end"),
     }
     let Some(queue) = with_item(id, |item| item.queue) else {
         return;
@@ -1259,6 +1263,11 @@ pub fn cmdq_error_id_(item: CmdqItemId, args: std::fmt::Arguments) {
 /// client, so its item has that client.
 pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
     cmdq_open_guard(item);
+    with_item_mut(item, |item| {
+        if item.guard == CmdqGuard::Open {
+            item.guard = CmdqGuard::Error;
+        }
+    });
 
     // The file and the line of the command. C reads a null command (an item of a callback) here
     // as if it were a command.
