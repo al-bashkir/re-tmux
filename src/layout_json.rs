@@ -26,6 +26,9 @@
 //    "h": cell height
 //    "x": horizontal position
 //    "y": vertical position
+//    "s": the tiled geometry that the cell saved, with the generations of its parent after and
+//         before it was floated
+//    "g": generation of a split, written when a child saved its geometry
 //
 // A node cell (with child cells) also has:
 //    "c": array of child cells (at least two)
@@ -62,6 +65,17 @@ impl LayoutJsonLeaf {
     }
 }
 
+/// The tiled geometry that a floated cell saved ("s"): see `layout_saved`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutJsonSaved {
+    pub sx: u32,
+    pub sy: u32,
+    pub xoff: i32,
+    pub yoff: i32,
+    pub generation: u32,
+    pub previous: u32,
+}
+
 /// One cell of a JSON layout.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LayoutJsonCell {
@@ -70,6 +84,9 @@ pub struct LayoutJsonCell {
     pub sy: u32,
     pub xoff: i32,
     pub yoff: i32,
+    pub saved: Option<LayoutJsonSaved>,
+    /// The generation of the split of a node ("g").
+    pub generation: Option<u32>,
     /// For a pane cell only.
     pub leaf: Option<LayoutJsonLeaf>,
     /// For a node cell only.
@@ -141,15 +158,48 @@ fn parse_cell(node: &JsonNode) -> Result<LayoutJsonCell, String> {
     } else {
         (None, parse_children(node)?)
     };
+    let mut generation = None;
+    if json_find(node, "g").is_some() {
+        let num = json_find_number(node, "g")?;
+        generation = Some(u32::try_from(num).map_err(|_| "invalid split generation".to_string())?);
+    }
+    let saved = parse_saved(node)?;
     Ok(LayoutJsonCell {
         type_,
         sx,
         sy,
         xoff,
         yoff,
+        saved,
+        generation,
         leaf,
         children,
     })
+}
+
+/// Read the saved tiled geometry of a cell, if it has one.
+fn parse_saved(node: &JsonNode) -> Result<Option<LayoutJsonSaved>, String> {
+    if json_find(node, "s").is_none() {
+        return Ok(None);
+    }
+    let object = json_find_object(node, "s")?;
+    let number = |key, min: i64, max: i64| -> Result<i64, String> {
+        let num = json_find_number(object, key)?;
+        if !(min..=max).contains(&num) {
+            return Err("invalid saved tiled geometry".to_string());
+        }
+        Ok(num)
+    };
+    let (smin, smax) = (i64::from(PANE_MINIMUM), i64::from(PANE_MAXIMUM));
+    let edge = i64::from(WINDOW_MAXIMUM);
+    Ok(Some(LayoutJsonSaved {
+        sx: number("w", smin, smax)? as u32,
+        sy: number("h", smin, smax)? as u32,
+        xoff: number("x", -edge, edge)? as i32,
+        yoff: number("y", -edge, edge)? as i32,
+        generation: number("g", 0, i64::from(u32::MAX))? as u32,
+        previous: number("p", 0, i64::from(u32::MAX))? as u32,
+    }))
 }
 
 /// Read what a pane cell says about its pane.
@@ -235,6 +285,15 @@ fn dump_cell(cell: &LayoutJsonCell, out: &mut String) -> Option<()> {
         "{{\"t\":\"{type_char}\",\"w\":{},\"h\":{},\"x\":{},\"y\":{}",
         cell.sx, cell.sy, cell.xoff, cell.yoff
     ));
+    if let Some(s) = cell.saved {
+        out.push_str(&format!(
+            ",\"s\":{{\"w\":{},\"h\":{},\"x\":{},\"y\":{},\"g\":{},\"p\":{}}}",
+            s.sx, s.sy, s.xoff, s.yoff, s.generation, s.previous
+        ));
+    }
+    if let Some(generation) = cell.generation {
+        out.push_str(&format!(",\"g\":{generation}"));
+    }
 
     if cell.type_ == layout_type::LAYOUT_WINDOWPANE {
         dump_leaf(cell.leaf.as_ref()?, out)?;
@@ -308,6 +367,8 @@ mod tests {
             sy,
             xoff,
             yoff,
+            saved: None,
+            generation: None,
             leaf: Some(leaf),
             children: Vec::new(),
         }
@@ -320,6 +381,8 @@ mod tests {
             sy,
             xoff: 0,
             yoff: 0,
+            saved: None,
+            generation: None,
             leaf: None,
             children,
         }

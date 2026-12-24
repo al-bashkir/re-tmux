@@ -187,6 +187,10 @@ struct Shape {
     flags: i32,
     g: layout_geometry,
     wp: Option<PaneId>,
+    /// The saved tiled geometry, if the cell has a parent and saved one.
+    saved: Option<LayoutJsonSaved>,
+    /// The generation of a node with a child that saved its geometry.
+    generation: Option<u32>,
     children: Vec<Shape>,
 }
 
@@ -197,12 +201,26 @@ fn layout_shape(t: &LayoutTree, id: LayoutCellId) -> Option<Shape> {
     for item in &lc.cells {
         children.push(layout_shape(t, item.id)?);
     }
+    let child_saved = lc
+        .cells
+        .iter()
+        .any(|item| t.get(item.id).is_some_and(|c| c.saved.g.sx != u32::MAX));
+    let saved = (lc.saved.g.sx != u32::MAX && lc.parent.is_some()).then_some(LayoutJsonSaved {
+        sx: lc.saved.g.sx,
+        sy: lc.saved.g.sy,
+        xoff: lc.saved.g.xoff,
+        yoff: lc.saved.g.yoff,
+        generation: lc.saved.generation,
+        previous: lc.saved.previous,
+    });
     Some(Shape {
         cell: id,
         type_: lc.type_,
         flags: lc.flags,
         g: lc.g,
         wp: lc.wp,
+        saved,
+        generation: child_saved.then_some(lc.generation),
         children,
     })
 }
@@ -216,10 +234,21 @@ fn layout_json_cell(w: WindowId, root: LayoutCellId) -> Option<LayoutJsonCell> {
 fn layout_json_shape(w: WindowId, shape: &Shape) -> Option<LayoutJsonCell> {
     let mut cell = LayoutJsonCell {
         type_: shape.type_,
-        sx: shape.g.sx,
-        sy: shape.g.sy,
+        // A cell with no size is written with the smallest one, so that the string can be read.
+        sx: if shape.g.sx == 0 {
+            PANE_MINIMUM
+        } else {
+            shape.g.sx
+        },
+        sy: if shape.g.sy == 0 {
+            PANE_MINIMUM
+        } else {
+            shape.g.sy
+        },
         xoff: shape.g.xoff,
         yoff: shape.g.yoff,
+        saved: shape.saved,
+        generation: shape.generation,
         leaf: None,
         children: Vec::new(),
     };
@@ -523,6 +552,7 @@ pub fn layout_apply(w: WindowId, mut pctx: LayoutParseCtx) {
                     t.remove_from(parent, lcchild);
                 }
                 t.set_parent(lcchild, None);
+                t.forget_saved(lcchild);
             }
         });
     }
@@ -725,7 +755,9 @@ fn layout_construct_cell(
     *layout = &layout[used..];
 
     let lc = t.create(lcparent);
-    t.set_size(lc, g.sx, g.sy, g.xoff, g.yoff);
+    if let Some(c) = t.get_mut(lc) {
+        c.g = g;
+    }
     Some(lc)
 }
 
@@ -803,8 +835,26 @@ fn layout_construct_json(
 
     if let Some(c) = t.get_mut(lc) {
         c.type_ = cell.type_;
+        c.g = layout_geometry {
+            sx: cell.sx,
+            sy: cell.sy,
+            xoff: cell.xoff,
+            yoff: cell.yoff,
+        };
+        c.generation = cell.generation.unwrap_or(0);
+        if let Some(s) = cell.saved {
+            c.saved = layout_saved {
+                g: layout_geometry {
+                    sx: s.sx,
+                    sy: s.sy,
+                    xoff: s.xoff,
+                    yoff: s.yoff,
+                },
+                generation: s.generation,
+                previous: s.previous,
+            };
+        }
     }
-    t.set_size(lc, cell.sx, cell.sy, cell.xoff, cell.yoff);
     if let Some(leaf) = cell.leaf {
         if leaf.zindex.is_some()
             && let Some(c) = t.get_mut(lc)

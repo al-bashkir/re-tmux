@@ -394,13 +394,13 @@ impl LayoutTree {
 
     /// Set the size of a cell in one direction.
     fn set_size_of(&mut self, id: LayoutCellId, type_: layout_type, size: u32) {
-        let Some(lc) = self.get_mut(id) else {
+        let Some(g) = self.get(id).map(|lc| lc.g) else {
             return;
         };
         if type_ == layout_type::LAYOUT_LEFTRIGHT {
-            lc.g.sx = size;
+            self.set_size(id, size, g.sy, g.xoff, g.yoff);
         } else {
-            lc.g.sy = size;
+            self.set_size(id, g.sx, size, g.xoff, g.yoff);
         }
     }
 
@@ -515,7 +515,14 @@ impl LayoutTree {
         for type_ in [layout_type::LAYOUT_LEFTRIGHT, layout_type::LAYOUT_TOPBOTTOM] {
             let min = self.tree_minimum(root, Some(root), type_, env);
             if self.size_of(root, type_) < min {
-                self.set_size_of(root, type_, min);
+                // The root grows with no count of a change.
+                if let Some(lc) = self.get_mut(root) {
+                    if type_ == layout_type::LAYOUT_LEFTRIGHT {
+                        lc.g.sx = min;
+                    } else {
+                        lc.g.sy = min;
+                    }
+                }
                 fitted = true;
             }
         }
@@ -584,13 +591,25 @@ impl LayoutTree {
         } else {
             lc.g.sy = (lc.g.sy as i32 + change) as u32;
         }
+        let (lc_type, parent, n) = (lc.type_, lc.parent, lc.cells.len());
+
+        // Track size changes along the split. Each cell is looked up once: this runs for each
+        // cell and each line or column of a resize.
+        if change != 0 {
+            if lc_type == type_ {
+                lc.generation = lc.generation.wrapping_add(1);
+            }
+            if let Some(p) = parent.and_then(|p| self.get_mut(p))
+                && p.type_ == type_
+            {
+                p.generation = p.generation.wrapping_add(1);
+            }
+        }
 
         // If this is a leaf cell, that is all that is necessary
-        let lc_type = lc.type_;
         if lc_type == layout_type::LAYOUT_WINDOWPANE {
             return;
         }
-        let n = lc.cells.len();
 
         // Child cell runs in a different direction
         if lc_type != type_ {

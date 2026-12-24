@@ -2027,6 +2027,16 @@ struct layout_geometry {
     yoff: i32,
 }
 
+/// The tiled geometry that a cell had before it was floated, and the generations of its parent
+/// after and before the removal.
+#[derive(Copy, Clone)]
+struct layout_saved {
+    /// `u32::MAX` in `sx`: nothing is saved.
+    g: layout_geometry,
+    generation: u32,
+    previous: u32,
+}
+
 /// Layout cell. A `LayoutTree` owns it (see `layout_tree.rs`).
 struct layout_cell {
     id: LayoutCellId,
@@ -2040,6 +2050,9 @@ struct layout_cell {
     g: layout_geometry,
     /// Size and position the cell had as a floating cell (`u32::MAX` / `i32::MAX`: none).
     fg: layout_geometry,
+    saved: layout_saved,
+    /// Counts the size changes of the split of a node (C `u_int`: it wraps).
+    generation: u32,
 
     wp: Option<PaneId>,
     /// The cells of a node, in order.

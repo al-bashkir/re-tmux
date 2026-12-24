@@ -674,6 +674,29 @@ check_layout_fail '{"V":2}'
 check_layout_fail '{"V":1,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"i":0,"I":"'"$q0"'"}}'
 check_layout_fail '{"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"i":0,"I":"'"$q0"'"},"V":1}'
 
+# Bad saved geometry ("s") and split generation ("g") of a cell.
+p='"t":"p","w":80,"h":24,"x":0,"y":0,"i":0'
+saved_fail()
+{
+	got=$($TMUX select-layout -t L:two '{"V":2,"L":{'"$p,$1"'}}' 2>&1)
+	case "$got" in
+	"$2: "*) ;;
+	*) fail "layout with $1: got '$got'" ;;
+	esac
+}
+saved_fail '"g":-1' 'invalid split generation'
+saved_fail '"g":4294967296' 'invalid split generation'
+saved_fail '"g":"1"' 'key "g" expected a number'
+saved_fail '"s":1' 'key "s" expected an object'
+saved_fail '"s":{}' 'key "w" not found'
+saved_fail '"s":{"w":0}' 'invalid saved tiled geometry'
+saved_fail '"s":{"w":1,"h":10001}' 'invalid saved tiled geometry'
+saved_fail '"s":{"w":1,"h":1,"x":10001}' 'invalid saved tiled geometry'
+saved_fail '"s":{"w":1,"h":1,"x":0,"y":-10001}' 'invalid saved tiled geometry'
+saved_fail '"s":{"w":1,"h":1,"x":0,"y":0,"g":-1}' 'invalid saved tiled geometry'
+saved_fail '"s":{"w":1,"h":1,"x":0,"y":0,"g":0,"p":4294967296}' \
+    'invalid saved tiled geometry'
+
 # None of that touched the layout.
 must_equal 'Layout after failures' "$(raw_layout L:two)" "$unchanged"
 
