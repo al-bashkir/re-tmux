@@ -13,6 +13,9 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
+use std::ops::ControlFlow;
+
 use crate::*;
 
 /// Default grid cell data.
@@ -240,13 +243,20 @@ impl grid_line {
         gee
     }
 
-    /// Free up unused cells and extended cells.
+    /// Free up unused cells and extended cells of a history line. A wrapped line keeps its size
+    /// for copy mode; another line loses the cells at its end that were cleared with the default
+    /// background.
     fn compact(&mut self) {
-        // A reflow leaves cells past the size of the line.
-        if self.cells.len() > self.cellsize as usize {
-            let mut cells = std::mem::take(&mut self.cells).into_vec();
-            cells.truncate(self.cellsize as usize);
-            self.cells = cells.into_boxed_slice();
+        let mut sx = usize::from(self.cellsize);
+        if !self.flags.contains(grid_line_flag::WRAPPED) {
+            let used = usize::from(self.cellused);
+            while sx > used && self.cells[sx - 1] == GRID_CLEARED_ENTRY {
+                sx -= 1;
+            }
+        }
+        if self.cells.len() != sx {
+            self.cells = self.cells[..sx].into();
+            self.cellsize = sx as u16;
         }
         if self.extdsize == 0 {
             return;
@@ -555,12 +565,69 @@ impl grid_line {
     }
 }
 
-/// Free the unused room for extended cells of the lines `py` to `py + ny` (lines that go into the
-/// history).
-pub fn grid_compact_lines(gd: &mut grid, py: u32, ny: u32) {
-    for gl in gd.linedata.iter_mut().skip(py as usize).take(ny as usize) {
-        gl.compact();
+/// How long in milliseconds one pass of the compaction goes on.
+const GRID_COMPACT_TIME: u64 = 5;
+
+thread_local! {
+    /// True if a grid can have history lines that wait to be compacted.
+    static COMPACT_WAITS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Check if any grids need to be compacted. This can be true for a grid that is gone: the next
+/// pass finds nothing and ends that.
+pub fn grid_needs_compact() -> bool {
+    COMPACT_WAITS.get()
+}
+
+/// One pass of the compaction over the grids that `server_compact_grids` walks. The clock is read
+/// each 100 lines.
+pub struct CompactPass {
+    start: u64,
+    lines: u32,
+    expired: bool,
+}
+
+impl CompactPass {
+    pub fn new() -> Self {
+        Self {
+            start: get_timer(),
+            lines: 0,
+            expired: false,
+        }
     }
+
+    /// Compact the history lines of `gd` that wait, until the time of the pass is over.
+    pub fn compact(&mut self, gd: &mut grid) -> ControlFlow<()> {
+        // Lines are added to the history at the end, so the lines that wait are always the newest.
+        gd.compact_lines = gd.compact_lines.min(gd.hsize);
+        while gd.compact_lines != 0 && !self.expired {
+            gd.linedata[(gd.hsize - gd.compact_lines) as usize].compact();
+            gd.compact_lines -= 1;
+
+            self.lines += 1;
+            self.expired = self.lines.is_multiple_of(100)
+                && get_timer().saturating_sub(self.start) >= GRID_COMPACT_TIME;
+        }
+        if self.expired {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// End a pass that got all the grids: if its time was not over, no line waits now.
+    pub fn finish(self) {
+        COMPACT_WAITS.set(self.expired);
+    }
+}
+
+/// Leave the newest `ny` lines of the history to be compacted when the server is idle.
+pub fn grid_compact_history(gd: &mut grid, ny: u32) {
+    if ny == 0 {
+        return;
+    }
+    gd.compact_lines = gd.compact_lines.saturating_add(ny).min(gd.hsize);
+    COMPACT_WAITS.set(true);
 }
 
 /// Get line data. This panics if there is no such line. The caller must use the line at once: a
@@ -684,6 +751,7 @@ fn grid_new(sx: u32, sy: u32, hlimit: u32) -> grid {
         scroll_collected: 0,
         scroll_generation: 0,
         resize_generation: 0,
+        compact_lines: 0,
         linedata,
         #[cfg(feature = "images")]
         images: None,
@@ -798,10 +866,10 @@ pub fn grid_scroll_history(gd: &mut grid, bg: c_uint) {
 
     gd.hscrolled += 1;
     let hsize = gd.hsize as usize;
-    gd.linedata[hsize].compact();
     grid_line_set_time(&mut gd.linedata[hsize]);
     gd.hsize += 1;
     gd.scroll_added = gd.scroll_added.wrapping_add(1);
+    grid_compact_history(gd, 1);
 }
 
 /// Clear the history.
@@ -827,7 +895,6 @@ pub fn grid_scroll_history_region(gd: &mut grid, upper: c_uint, lower: c_uint, b
     for yy in (hsize + 1..=upper as usize).rev() {
         gd.linedata.swap(yy - 1, yy);
     }
-    gd.linedata[hsize].compact();
     grid_line_set_time(&mut gd.linedata[hsize]);
     grid_empty_line(gd, lower + 1, bg);
 
@@ -835,6 +902,7 @@ pub fn grid_scroll_history_region(gd: &mut grid, upper: c_uint, lower: c_uint, b
     gd.hscrolled += 1;
     gd.hsize += 1;
     gd.scroll_added = gd.scroll_added.wrapping_add(1);
+    grid_compact_history(gd, 1);
 }
 
 /// The count of the `nx` cells from `px` that a line can hold: its size is a `u16`.
@@ -2032,7 +2100,9 @@ pub fn grid_reflow(gd: &mut grid, sx: u32) {
         gd.hscrolled = gd.hsize;
     }
     gd.linedata = std::mem::take(&mut target.linedata);
-    grid_compact_lines(gd, 0, gd.hsize);
+    // Every line of the history is new, so all of them wait.
+    gd.compact_lines = 0;
+    grid_compact_history(gd, gd.hsize);
     gd.scroll_generation = gd.scroll_generation.wrapping_add(1);
 }
 
@@ -2569,8 +2639,150 @@ mod tests {
         grid_destroy(gd);
     }
 
-    /// A line that scrolls into the history keeps only the extended entries that its cells use,
-    /// the cells read the same after it, and a copy of the line has the same cells and entries.
+    /// Run passes until no line of the grid waits, as the idle server does. Gives the passes.
+    fn compact_all(gd: &mut grid) -> u32 {
+        let mut passes = 0;
+        while grid_needs_compact() {
+            let mut pass = CompactPass::new();
+            let _ = pass.compact(gd);
+            pass.finish();
+            passes += 1;
+        }
+        assert_eq!(gd.compact_lines, 0);
+        passes
+    }
+
+    /// The size, the used cells and the allocated cells of a line.
+    fn sizes(gd: &grid, py: usize) -> (u16, u16, usize) {
+        let gl = &gd.linedata[py];
+        (gl.cellsize, gl.cellused, gl.cells.len())
+    }
+
+    /// A history line loses the cells at its end that were cleared with the default background,
+    /// when the server is idle and not before. A wrapped line, and cells with a colour, stay.
+    #[test]
+    fn an_idle_pass_cuts_the_cleared_end_of_history_lines() {
+        let mut gd = grid_create(40, 5, 100);
+        let gc = GRID_DEFAULT_CELL;
+        for py in 0..3 {
+            grid_set_cells(&mut gd, 0, py, &gc, b"abcdefghijkl", false);
+        }
+        grid_get_line(&mut gd, 1).flags |= grid_line_flag::WRAPPED;
+        // Coloured cells from 20 to 29 with default ones after them, and an empty line with cells.
+        grid_clear(&mut gd, 20, 2, 10, 1, 1);
+        grid_clear(&mut gd, 30, 2, 9, 1, 8);
+        grid_get_line(&mut gd, 3).grow_cells(10, GRID_CLEARED_ENTRY);
+        grid_get_line(&mut gd, 3).cellsize = 10;
+        assert_eq!(sizes(&gd, 0), (20, 12, 20));
+        assert_eq!(sizes(&gd, 2), (40, 12, 40));
+
+        for _ in 0..5 {
+            grid_scroll_history(&mut gd, 8);
+        }
+        assert_eq!(gd.compact_lines, 5);
+        assert_eq!(sizes(&gd, 0), (20, 12, 20));
+
+        assert_eq!(compact_all(&mut gd), 1);
+        assert_eq!(sizes(&gd, 0), (12, 12, 12));
+        assert_eq!(sizes(&gd, 1), (20, 12, 20));
+        assert_eq!(sizes(&gd, 2), (30, 12, 30));
+        assert_eq!(grid_get_cell(&gd, 29, 2).bg, 1);
+        assert_eq!(sizes(&gd, 3), (0, 0, 0));
+        assert_eq!(sizes(&gd, 4), (0, 0, 0));
+    }
+
+    /// The cut is before the unused extended entries go, and the cells that stay read the same.
+    #[test]
+    fn a_cut_line_keeps_its_extended_cells() {
+        let mut gd = grid_create(40, 1, 100);
+        let rgb = grid_cell {
+            fg: COLOUR_FLAG_RGB | 0x010203,
+            ..GRID_DEFAULT_CELL
+        };
+        grid_set_cells(&mut gd, 0, 0, &rgb, b"abcdef", false);
+        // The cells a and b go: two entries are not used any more.
+        grid_move_cells(&mut gd, 0, 2, 0, 4, 8);
+        grid_get_line(&mut gd, 0).cellused = 4;
+        assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 6);
+        grid_clear(&mut gd, 4, 0, 36, 1, 8);
+        grid_scroll_history(&mut gd, 8);
+        compact_all(&mut gd);
+        let gl = grid_get_line(&mut gd, 0);
+        assert_eq!((gl.extdsize(), gl.extdalloc()), (4, 4));
+        let text: Vec<u8> = (0..4)
+            .map(|px| grid_get_cell(&gd, px, 0).data.data[0])
+            .collect();
+        assert_eq!(text, b"cdef");
+        assert_eq!(grid_get_cell(&gd, 3, 0).fg, rgb.fg);
+    }
+
+    /// The count of the lines that wait stays right when lines leave the history while they
+    /// wait, and a pass goes on where the last one stopped.
+    #[test]
+    fn lines_that_wait_can_leave_the_history() {
+        let mut gd = grid_create(8, 1, 10);
+        let scroll = |gd: &mut grid, n: u32| {
+            for _ in 0..n {
+                let hsize = gd.hsize;
+                grid_set_cells(gd, 0, hsize, &GRID_DEFAULT_CELL, b"abc", false);
+                grid_scroll_history(gd, 8);
+            }
+        };
+        let cut = |gd: &grid| {
+            (0..gd.hsize as usize)
+                .filter(|&py| sizes(gd, py).0 == 3)
+                .count()
+        };
+        scroll(&mut gd, 12);
+        grid_collect_history(&mut gd, true);
+        assert_eq!((gd.hsize, gd.compact_lines), (10, 12));
+        scroll(&mut gd, 1);
+        assert_eq!((gd.hsize, gd.compact_lines), (11, 11));
+        assert_eq!(cut(&gd), 0);
+        compact_all(&mut gd);
+        assert_eq!(cut(&gd), 11);
+
+        // Only the new lines wait.
+        scroll(&mut gd, 2);
+        assert_eq!((cut(&gd), gd.compact_lines), (11, 2));
+        grid_clear_history(&mut gd);
+        compact_all(&mut gd);
+        assert!(!grid_needs_compact());
+
+        // A pass that has no time left stops after 100 lines.
+        gd.hlimit = 1000;
+        scroll(&mut gd, 250);
+        let mut pass = CompactPass::new();
+        pass.start = pass.start.saturating_sub(GRID_COMPACT_TIME);
+        assert!(pass.compact(&mut gd).is_break());
+        assert!(pass.compact(&mut gd).is_break());
+        pass.finish();
+        assert!(grid_needs_compact());
+        assert_eq!((cut(&gd), gd.compact_lines), (100, 150));
+        assert_eq!(sizes(&gd, 99).0, 3);
+        assert_ne!(sizes(&gd, 100).0, 3);
+        compact_all(&mut gd);
+        assert_eq!(cut(&gd), 250);
+    }
+
+    /// A reflow makes every line of the history wait.
+    #[test]
+    fn a_reflow_leaves_its_history_to_the_idle_pass() {
+        let mut gd = grid_create(8, 1, 100);
+        grid_set_cells(&mut gd, 0, 0, &GRID_DEFAULT_CELL, b"abcdefgh", false);
+        for _ in 0..3 {
+            grid_scroll_history(&mut gd, 8);
+        }
+        compact_all(&mut gd);
+        grid_reflow(&mut gd, 4);
+        assert_eq!((gd.hsize, gd.compact_lines), (4, 4));
+        assert_eq!(sizes(&gd, 0), (4, 4, 8));
+        compact_all(&mut gd);
+        assert_eq!(sizes(&gd, 0), (4, 4, 4));
+    }
+
+    /// A line in the history keeps only the extended entries that its cells use after an idle
+    /// pass, the cells read the same after it, and a copy of the line has the same cells and entries.
     #[test]
     fn compact_and_duplicate_keep_the_extended_cells() {
         let mut gd = grid_create(10, 2, 100);
@@ -2584,6 +2796,8 @@ mod tests {
 
         grid_scroll_history(&mut gd, 8);
         assert_eq!(gd.hsize, 1);
+        assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 3);
+        compact_all(&mut gd);
         assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 2);
         for (px, bg) in [(2, 8), (3, rgb as i32), (4, rgb as i32), (5, 8)] {
             gc = grid_get_cell(&gd, px, 0);

@@ -986,7 +986,8 @@ command, a word that you take out of `@bar`, and a directory that you leave
 stop their commands within about a minute. A command that never ends stops
 in the same way.
 
-The hourly clean up of the server also does this. So the commands stop when
+The hourly clean up of the server also does this, when the server had no input
+and no output for a second. So the commands stop when
 `@bar` is unset, when `status` is off, or when no client is attached. The
 test of the clean up uses the variable `RETMUX_TEST_BAR_TIDY` (see
 [tests](tests.md)).

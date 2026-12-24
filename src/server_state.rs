@@ -762,8 +762,12 @@ pub struct ServerRuntime {
     pub client_flags: Cell<client_flag>,
     /// True once the server was told to exit by a signal.
     pub exit: Cell<bool>,
-    /// The timer of the hourly tidy (set once, by `server_start`).
-    pub tidy: OnceCell<Timer>,
+    /// The timer of the work that waits until the server is idle (set once, by `server_start`).
+    pub idle: OnceCell<Timer>,
+    /// True after input or output, until the end of the pass of the loop.
+    pub busy: Cell<bool>,
+    /// The time of the last hourly work, in seconds.
+    pub last_hour: Cell<crate::time_t>,
     /// The event that runs the loop once more after a change of pane visibility (set once, by
     /// `server_start`).
     pub visibility: OnceCell<Timer>,
@@ -782,7 +786,9 @@ impl ServerRuntime {
             socket: RefCell::new(None),
             client_flags: Cell::new(client_flag::empty()),
             exit: Cell::new(false),
-            tidy: OnceCell::new(),
+            idle: OnceCell::new(),
+            busy: Cell::new(false),
+            last_hour: Cell::new(0),
             visibility: OnceCell::new(),
             accept: RefCell::new(None),
             last_attached: Cell::new(-1),

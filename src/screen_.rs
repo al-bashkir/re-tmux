@@ -536,9 +536,9 @@ fn screen_resize_y(s: &mut screen, sy: u32, eat_empty: bool, cy: &mut u32) {
         // lines from the top.
         let mut available = scy;
         if gd.flags & GRID_HISTORY != 0 {
-            grid_compact_lines(gd, gd.hsize, needed);
             gd.hscrolled += needed;
             gd.hsize += needed;
+            grid_compact_history(gd, needed);
         } else if needed > 0 && available > 0 {
             if available > needed {
                 available = needed;

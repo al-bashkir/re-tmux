@@ -917,7 +917,7 @@ struct grid_extd_entry {
 /// A cell in a line. The 4 bytes are the attribute, the foreground colour, the background colour
 /// and the byte of the character; for an extended cell they are the offset of its entry in the
 /// extended data of the line, as a `u32` in the byte order of the machine (as the union of C).
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 #[repr(C)]
 struct grid_cell_entry {
     bytes: [u8; 4],
@@ -1010,6 +1010,10 @@ struct grid {
     /// Counts the changes of the size of the screen (`screen_resize_cursor`): a resize can move
     /// history lines to the screen, where they are edited.
     resize_generation: u32,
+
+    /// The newest lines of the history that wait to be compacted (`CompactPass`). It can be more
+    /// than `hsize` after lines left the history.
+    compact_lines: u32,
 
     /// The lines: the history, then the screen. The length is always `hsize + sy`.
     linedata: VecDeque<grid_line>,

@@ -2151,6 +2151,14 @@ fn window_copy_mode_get_screen(id: ModeId, f: &mut dyn FnMut(&mut screen)) {
     window_copy_with_data(id, |data| f(&mut data.backing));
 }
 
+/// The grid with the lines of a copy mode or view mode (none for another mode).
+pub fn window_copy_backing_grid(wme: &mut window_mode_entry) -> Option<&mut grid> {
+    match &mut wme.mode_data {
+        ModeData::Copy(data) => Some(data.backing.grid_mut()),
+        _ => None,
+    }
+}
+
 /// Run `f` on the screen that the pane shows while the mode is the first one (the screen of the
 /// mode, not its backing screen). `f` calls no server code.
 fn window_copy_mode_with_screen(id: ModeId, f: &mut dyn FnMut(&mut screen)) {
@@ -9524,6 +9532,38 @@ mod tests {
             (s.size_x(), gd.sy, sx)
         });
         assert_eq!(seen, Some((10, 2, 10)));
+    }
+
+    #[test]
+    fn an_idle_pass_reaches_the_grids_of_panes_and_of_copy_modes() {
+        let id = ModeId(4);
+        insert_copy_mode(id, 20, 5);
+        let mut wp = window_pane::new(0, None, None, 20, 5);
+        wp.base.grid = Some(grid_create(20, 5, 0));
+        with_state(|st| st.panes.insert(PaneId(0), Box::new(wp), 1));
+
+        let scroll = |gd: &mut grid| {
+            grid_set_cells(gd, 0, 0, &GRID_DEFAULT_CELL, b"abcdefgh", false);
+            grid_scroll_history(gd, 8);
+        };
+        let sizes = || {
+            let mode = window_copy_with_data(id, |data| data.backing.grid().linedata[0].cellsize);
+            let pane = with_state(|st| {
+                let size = |wp: &window_pane| wp.base.grid().linedata[0].cellsize;
+                st.panes.with_any(PaneId(0), size)
+            });
+            (pane, mode)
+        };
+        window_copy_with_data(id, |data| scroll(data.backing.grid_mut()));
+        with_state(|st| {
+            st.panes
+                .with_mut_any(PaneId(0), |wp| scroll(wp.base.grid_mut()))
+        });
+        assert_eq!(sizes(), (Some(10), Some(10)));
+        assert!(grid_needs_compact());
+        server_compact_grids();
+        assert_eq!(sizes(), (Some(8), Some(8)));
+        assert!(!grid_needs_compact());
     }
 
     #[test]

@@ -1376,6 +1376,7 @@ pub fn input_parse_buffer(id: PaneId, buf: &[u8]) {
         return;
     };
     if !buf.is_empty() {
+        server_set_busy();
         input_parse_pane_buffer(&mut boxed, buf);
     }
     input_put(owner, boxed);

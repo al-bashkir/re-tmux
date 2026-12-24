@@ -404,6 +404,7 @@ pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_
         server_client_lost_id(id);
         return;
     }
+    server_set_busy();
     while tty_keys_next(id) != 0 {}
 }
 
