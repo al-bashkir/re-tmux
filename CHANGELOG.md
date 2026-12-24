@@ -2,7 +2,9 @@
 
 ## main
 
+- Fix read-only clients that could close a pane: when a read-only client ends a mode, the pane stays. This is a security fix: update retmux and start its server again
 - Fix read-only clients that could run commands: `#()` in a format of a read-only client runs nothing, and a `NAME=value` line of a read-only control client sets no variable
+- Fix three cases that stopped the server: a search in copy mode with emacs keys whose match ends at the right edge of the screen, a SIXEL image in a floating pane that starts outside the window, and `split-window -f` of a floating pane that is almost as wide as the window
 - Fix output of a pane that could stop or block the server: the return from the alternate screen after a resize, a repeat sequence after a resize, and thousands of colour queries at once
 - Fix C1 control characters in the text of a pane, a title or a link: they do not go to your terminal, where they could write over another pane
 - Fix the `git` word of the bar: a repository can no longer run a command by allowing a protocol in its config or with a filter name that is not valid UTF-8
