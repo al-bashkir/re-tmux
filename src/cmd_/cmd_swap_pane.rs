@@ -202,6 +202,8 @@ fn cmd_swap_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             }
         }
         if src_w != dst_w {
+            window_forget_modal_last_id(src_w, src_wp);
+            window_forget_modal_last_id(dst_w, dst_wp);
             window_pane_stack_remove_id(src_w, src_wp);
             window_pane_stack_remove_id(dst_w, dst_wp);
             window_pane_palette_from_options_id(src_wp);

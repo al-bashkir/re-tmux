@@ -2096,6 +2096,17 @@ pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<P
     }
 }
 
+/// The modal pane of a window does not give the focus back to a pane that left the window.
+pub fn window_forget_modal_last_id(w: WindowId, wp: PaneId) {
+    with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            if w.modal_last == Some(wp) {
+                w.modal_last = None;
+            }
+        })
+    });
+}
+
 /// Forget the links of a window to a pane that goes: the mark, the modal and the zoom history and
 /// the stack of last panes.
 fn window_forget_pane_id(w: WindowId, wp: PaneId) {
