@@ -45,14 +45,23 @@ pub static CMD_CLOCK_MODE_ENTRY: cmd_entry = cmd_entry {
 };
 
 fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let Some(wp) = cmdq_get_target_id(item).wp else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    // A read-only client gives no mode the kill flag, and a mode that it ends leaves the pane.
+    let read_only = cmd_send_keys::cmd_issuer_read_only(item);
+    if read_only && self_.args.has(b'k') {
+        cmdq_error_id!(item, "client is read-only");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    window_pane_keep_through(wp, read_only, || cmd_copy_mode_run(self_, item, wp))
+}
+
+fn cmd_copy_mode_run(self_: &cmd, item: CmdqItemId, wp: PaneId) -> cmd_retval {
     let args = &self_.args;
     let event = cmdq_get_event_id(item);
     let source = cmdq_get_source_id(item);
-    let target = cmdq_get_target_id(item);
     let c = cmdq_get_client_id(item);
-    let Some(wp) = target.wp else {
-        return cmd_retval::CMD_RETURN_ERROR;
-    };
     let m = event
         .as_ref()
         .map_or_else(mouse_event::default, |event| event.m);
