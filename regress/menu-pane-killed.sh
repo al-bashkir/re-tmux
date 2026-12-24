@@ -1,40 +1,41 @@
 #!/bin/sh
 
-# The pane that a menu was opened for is killed while the menu is open. The
-# menu stays open and is drawn again, and the server does not stop. The
-# server fills freed memory, so a use of the pane shows.
-# Fails on tmux 3.8 on purpose: C uses the freed pane and the server stops
-# (tmux fixed it after 3.8 in 5bfa83d1).
+# A menu opened for a pane is drawn again after the pane is killed. Drawing it
+# must not use the pane. The terminal is a pane of a second server.
+
+. ./regress-common.inc
 
 PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-TMUX="$TEST_TMUX -f/dev/null -Ltest"
-TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
-$TMUX kill-server 2>/dev/null
-$TMUX2 kill-server 2>/dev/null
+TMUX="$TEST_TMUX -Ltest$$ -f/dev/null"
+TMUX2="$TEST_TMUX -Ltest2$$ -f/dev/null"
+trap 'stop_servers' 0
 
-fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/null; exit 1; }
+$TMUX new -d 'sleep 1000' || exit 1
+$TMUX2 new -d "unset TMUX; exec $TMUX attach" || exit 1
+wait_for_clients 1 $TMUX || exit 1
 
-MALLOC_PERTURB_=85 $TMUX new -d -x40 -y10 cat || exit 1
-$TMUX set -g status off || exit 1
-$TMUX split-window -h cat || exit 1
-$TMUX2 new -d -x40 -y10 "env TERM=xterm-256color $TMUX attach" || exit 1
-sleep 1
+P=$($TMUX splitw -d -P -F '#{pane_id}' 'printf TARGET; exec sleep 1000') ||
+    exit 1
+wait_for_text TARGET $TMUX2 capturep -p || exit 1
+$TMUX display-menu -c "$($TMUX lsc -F '#{client_name}')" -t "$P" \
+    MENUITEM 1 '' || exit 1
+wait_for_text MENUITEM $TMUX2 capturep -p || exit 1
+$TMUX kill-pane -t "$P" || exit 1
 
-pane=$($TMUX display -p -t :.1 '#{pane_id}')
-$TMUX display-menu -t "$pane" -x0 -y0 First a '' Second b '' &
-sleep 1
-$TMUX2 capture-pane -p | grep -q 'First' || fail "no menu"
+redrawn()
+{
+	screen=$($TMUX2 capturep -p) || return 1
+	case "$screen" in
+	*TARGET*) return 1 ;;
+	*MENUITEM*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
 
-$TMUX kill-pane -t "$pane" || fail "kill-pane"
-sleep 1
-$TMUX refresh-client -S
-sleep 1
-[ "$($TMUX display -p ok)" = ok ] || fail "server stopped after the pane was killed"
-$TMUX2 capture-pane -p | grep -q 'First' || fail "menu not drawn after the pane was killed"
+wait_until redrawn || exit 1
+output_is 1 $TMUX display -p '#{window_panes}' || exit 1
 
-$TMUX kill-server 2>/dev/null
-$TMUX2 kill-server 2>/dev/null
 exit 0

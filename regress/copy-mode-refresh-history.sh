@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fails on tmux 3.8 on purpose: tmux 3.8 keeps the old history after a resize.
+# Fails on tmux 3.8 on purpose: it keeps the old history after a resize.
 
 . ./regress-common.inc
 
@@ -51,6 +51,16 @@ $TMUX send -X refresh-now
 check '- XXXX
 - wxyz' capture-pane -pMF -S - -E -1
 
+# Resize the copy without refreshing it.
+pane 8 5
+input 'A\r\nB\r\nC\r\nD\r\nOLD'
+$TMUX copy-mode \; clock-mode \; resize-window -y3
+input '\rNEW'
+$TMUX copy-mode \; send -X bottom-line
+check 'OLD:2' display-message -p '#{copy_cursor_line}:#{copy_cursor_y}'
+$TMUX send -X refresh-now
+check 'NEW:2' display-message -p '#{copy_cursor_line}:#{copy_cursor_y}'
+
 pane 4 5
 $TMUX copy-mode
 input 'abcdefgh\r\nB\r\nC\r\nD'
@@ -69,15 +79,5 @@ W AAAA' capture-pane -pMF -S - -E -1
 $TMUX send -X refresh-now
 check '- AAAA
 W 1234' capture-pane -pMF -S - -E -1
-
-# Resize the copy without refreshing it.
-pane 8 5
-input 'A\r\nB\r\nC\r\nD\r\nOLD'
-$TMUX copy-mode \; clock-mode \; resize-window -y3
-input '\rNEW'
-$TMUX copy-mode \; send -X bottom-line
-check 'OLD:2' display-message -p '#{copy_cursor_line}:#{copy_cursor_y}'
-$TMUX send -X refresh-now
-check 'NEW:2' display-message -p '#{copy_cursor_line}:#{copy_cursor_y}'
 
 exit 0
