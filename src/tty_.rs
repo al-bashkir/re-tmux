@@ -2873,7 +2873,10 @@ pub fn tty_cursor_pane_unless_wrap(tty: &mut tty, ctx: &tty_ctx, cx: u32, cy: u3
 // Move cursor inside pane.
 
 pub fn tty_cursor_pane(tty: &mut tty, ctx: &tty_ctx, cx: u32, cy: u32) {
-    tty_cursor(tty, ctx.xoff + cx - ctx.wox, ctx.yoff + cy - ctx.woy);
+    // The sums wrap, as the u_int of C: a pane can start left of or above the window.
+    let x = ctx.xoff.wrapping_add(cx).wrapping_sub(ctx.wox);
+    let y = ctx.yoff.wrapping_add(cy).wrapping_sub(ctx.woy);
+    tty_cursor(tty, x, y);
 }
 
 // Move cursor to absolute position.
