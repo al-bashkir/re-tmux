@@ -19,7 +19,7 @@ use crate::event_::{Event, Timer};
 use crate::events::EventSinks;
 use crate::hooks::HookMonitors;
 use crate::hyperlinks_::HyperlinkStore;
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 use crate::image_::ImageStore;
 use crate::input::RequestStore;
 use crate::job_::job;
@@ -907,7 +907,7 @@ pub struct ServerState {
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
     hyperlinks: RefCell<HyperlinkStore>,
     /// The sixel images of all screens. Use `with_images` and `with_images_mut`.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     images: RefCell<ImageStore>,
     /// The number of the next terminal description (see `next_term_seq`). It is 64-bit, so it does
     /// not wrap in practice.
@@ -966,7 +966,7 @@ impl ServerState {
             next_peer: Cell::new(0),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
-            #[cfg(feature = "sixel")]
+            #[cfg(feature = "images")]
             images: RefCell::new(ImageStore::new()),
             next_term: Cell::new(0),
             requests: RefCell::new(RequestStore::new()),
@@ -1047,13 +1047,13 @@ pub fn with_hyperlinks_mut<R>(f: impl FnOnce(&mut HyperlinkStore) -> R) -> R {
 /// Run `f` on the sixel images. Inside `f`, call no other server code and no other `with_images`
 /// or `with_images_mut`: copy out what you need first. Every build panics on a `with_images_mut`
 /// inside any scope of the store and on a `with_images` inside a `with_images_mut`.
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 pub fn with_images<R>(f: impl FnOnce(&ImageStore) -> R) -> R {
     with_state(|st| f(&st.images.borrow()))
 }
 
 /// Run `f` on the sixel images, with a mutable reference. The same rules as `with_images`.
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 pub fn with_images_mut<R>(f: impl FnOnce(&mut ImageStore) -> R) -> R {
     with_state(|st| f(&mut st.images.borrow_mut()))
 }

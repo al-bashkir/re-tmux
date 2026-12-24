@@ -2013,11 +2013,11 @@ fn input_csi_execute(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
                 } else {
                     ""
                 };
-                #[cfg(feature = "sixel")]
+                #[cfg(feature = "images")]
                 {
                     input_reply!(ictx, "\x1b[?1;2;4{clip}c");
                 }
-                #[cfg(not(feature = "sixel"))]
+                #[cfg(not(feature = "images"))]
                 {
                     input_reply!(ictx, "\x1b[?1;2{clip}c");
                 }
@@ -2405,10 +2405,10 @@ fn input_csi_dispatch_sm_private(ictx: &input_ctx, sctx: &mut screen_write_ctx<'
 }
 
 /// Handle CSI graphics SM.
-#[cfg_attr(not(feature = "sixel"), expect(unused_variables))]
-#[cfg_attr(not(feature = "sixel"), expect(clippy::needless_pass_by_ref_mut))]
+#[cfg_attr(not(feature = "images"), expect(unused_variables))]
+#[cfg_attr(not(feature = "images"), expect(clippy::needless_pass_by_ref_mut))]
 fn input_csi_dispatch_sm_graphics(ictx: &mut input_ctx) {
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     {
         use crate::image_sixel::SIXEL_COLOUR_REGISTERS;
 
@@ -2850,7 +2850,7 @@ fn input_dcs_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: 
         return input_handle_decrqss(ictx, sctx, data);
     }
 
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     {
         use crate::image_sixel::sixel_parse;
 

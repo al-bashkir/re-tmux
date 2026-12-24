@@ -118,7 +118,7 @@ in a build without systemd. On other systems these features do nothing. To
 build without them (as `--disable-systemd`):
 
 ```sh
-cargo build --release --no-default-features --features sixel
+cargo build --release --no-default-features --features images
 ```
 
 ## Authors

@@ -2786,7 +2786,7 @@ pub fn format_cb_retmux_version(_ft: &format_tree) -> format_table_type {
 
 /// Callback for `sixel_support`.
 pub fn format_cb_sixel_support(_ft: &format_tree) -> format_table_type {
-    if cfg!(feature = "sixel") { "1" } else { "0" }.into()
+    if cfg!(feature = "images") { "1" } else { "0" }.into()
 }
 
 /// Callback for `active_window_index`.

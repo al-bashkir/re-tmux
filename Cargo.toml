@@ -13,16 +13,17 @@ description  = "A Rust port of tmux"
 
 # Note: most of these features are not supported yet
 # they just exist to make matching upstream's
-# configuration options easier. However, sixel support is implemented
+# configuration options easier. However, image support is implemented
 [features]
-default     = ["sixel", "systemd", "cgroups", "keyring"] # the last three act only on Linux
+default     = ["images", "systemd", "cgroups", "keyring"] # the last three act only on Linux
 cgroups     = ["systemd"] # as tmux 3.8: cgroups needs systemd
 hyperlinks  = []
+images      = []
 iutf8       = []
 keyring     = []
 ncurses     = []
 nokerninfo  = []
-sixel       = []
+sixel       = ["images"] # the old name, as --enable-sixel of tmux
 sys_signame = []
 systemd     = []
 utempter    = []

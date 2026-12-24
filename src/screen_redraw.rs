@@ -2224,7 +2224,7 @@ fn redraw_draw_damage_rectangle(
 
 /// Draw the images of the panes that a damaged rectangle of the window touches: the text that was
 /// drawn there covers them.
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 fn redraw_damage_images(cid: ClientId, w: WindowId, damage: &[redraw_damage]) {
     for wp in window_pane_ids_of(w, PaneList::Panes) {
         let Some((x, y, sx, sy)) = with_state(|st| {
@@ -2289,7 +2289,7 @@ pub fn redraw_client_damage(cid: ClientId) {
                 redraw_draw_damage_rectangle(&mut dctx, r, generation);
             }
         }
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         redraw_damage_images(cid, w, &damage);
     }
 }
@@ -2425,7 +2425,7 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
     dctx.reset();
 
     // Images are part of the content of a pane, and only of a pane that is shown.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     if flags & REDRAW_PANE != 0 {
         let draw_images = |id: PaneId| {
             if window_pane_is_visible_id(id) {

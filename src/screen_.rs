@@ -116,9 +116,9 @@ pub fn screen_new(sx: u32, sy: u32, hlimit: u32) -> screen {
         tabs: None,
         sel: None,
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         images: None,
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         saved_images: None,
 
         write_list: None,
@@ -162,9 +162,9 @@ impl Default for screen {
             saved_flags: 0,
             tabs: None,
             sel: None,
-            #[cfg(feature = "sixel")]
+            #[cfg(feature = "images")]
             images: None,
-            #[cfg(feature = "sixel")]
+            #[cfg(feature = "images")]
             saved_images: None,
             write_list: None,
             hyperlinks: None,
@@ -205,7 +205,7 @@ pub fn screen_reinit(s: &mut screen) {
     s.titles = None;
     screen_set_progress_bar(s, progress_bar_state::PROGRESS_BAR_HIDDEN, 0);
 
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     crate::image_::image_free_all(&mut s.images);
 
     screen_reset_hyperlinks(s);
@@ -243,7 +243,7 @@ pub fn screen_free(s: &mut screen) {
 
     // Images saved when entering the alternate screen stay in the store: move them back so
     // they are freed here.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     {
         crate::image_::image_concat(&mut s.images, &mut s.saved_images);
         crate::image_::image_free_all(&mut s.images);
@@ -478,7 +478,7 @@ pub fn screen_resize_cursor(
         screen_resize_y(s, sy, eat_empty, &mut cy);
     }
 
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     crate::image_::image_free_all(&mut s.images);
 
     if reflow {
@@ -860,7 +860,7 @@ pub fn screen_alternate_on(s: &mut screen, gc: &grid_cell, cursor: bool) -> bool
     }
     s.saved_cell = *gc;
 
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     crate::image_::image_concat(&mut s.saved_images, &mut s.images);
 
     grid_view_clear(s.grid_mut(), 0, 0, sx, sy, 8);
@@ -928,7 +928,7 @@ pub fn screen_alternate_off(s: &mut screen, gc: Option<&mut grid_cell>, cursor: 
         grid_destroy(saved);
     }
 
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     {
         crate::image_::image_free_all(&mut s.images);
         crate::image_::image_concat(&mut s.images, &mut s.saved_images);

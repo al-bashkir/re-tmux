@@ -278,13 +278,13 @@ use crate::{
     window_visible::*,
 };
 
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 mod image_;
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 mod image_sixel;
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 use image_::{ImageId, ImageList};
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 use image_sixel::sixel_image;
 
 #[cfg(feature = "utempter")]
@@ -1226,10 +1226,10 @@ struct screen {
 
     /// The images on the screen, the oldest first (none until there is one). The store has the
     /// images; an ID that the store does not know any more is dropped when a list is walked.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     images: ImageList,
     /// The images saved by the alternate screen.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     saved_images: ImageList,
 
     /// The lines that a screen write context collects (none until the first context; one line
@@ -2458,7 +2458,7 @@ enum TtyTarget {
     /// redraw the pane, redraws of the lines are collected, and the flush draws them.
     PanePending(PaneId),
     /// A pane, for the image commands: they have no redraw.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     PaneImage(PaneId),
 }
 
@@ -2489,7 +2489,7 @@ enum tty_ctx_data {
     None,
     /// A count: characters, lines, columns.
     N(u32),
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     Image(ImageId),
 }
 

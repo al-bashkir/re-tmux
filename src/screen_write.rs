@@ -547,7 +547,7 @@ fn screen_write_can_batch(id: PaneId) -> bool {
     let can = with_state(|st| {
         st.panes.with_any(id, |wp| {
             // Images are drawn at once: a later redraw of the collected lines would cover them.
-            #[cfg(feature = "sixel")]
+            #[cfg(feature = "images")]
             if wp.base.images.as_deref().is_some_and(|l| !l.is_empty()) {
                 return false;
             }
@@ -663,7 +663,7 @@ pub fn screen_write_collect_redraw_lines(id: PaneId, py: u32, ny: u32) {
 pub fn screen_write_damage_lines(id: PaneId, py: u32, ny: u32) {
     // A pane with images is drawn in full: its images are sent with the redraw of the pane, and
     // not also by the writes that follow.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     if with_state(|st| {
         st.panes.with_mut_any(id, |p| {
             let has = |l: &crate::image_::ImageList| l.as_deref().is_some_and(|l| !l.is_empty());
@@ -1784,7 +1784,7 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         {
             let s = self.screen_mut();
             let cy = s.cy;
@@ -1829,7 +1829,7 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         {
             let s = self.screen_mut();
             let cy = s.cy;
@@ -1874,7 +1874,7 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         {
             let s = self.screen_mut();
             let cy = s.cy;
@@ -1908,7 +1908,7 @@ impl screen_write_ctx<'_> {
             ny = 1;
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         {
             let s = self.screen_mut();
             let (cy, sy) = (s.cy, s.grid().sy);
@@ -1954,7 +1954,7 @@ impl screen_write_ctx<'_> {
             ny = 1;
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         {
             let (_, sy) = self.size();
             let s = self.screen_mut();
@@ -2005,7 +2005,7 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         {
             let s = self.screen_mut();
             if crate::image_::image_check_line(&mut s.images, cy, 1) {
@@ -2061,7 +2061,7 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         {
             let s = self.screen_mut();
             if crate::image_::image_check_line(&mut s.images, cy, 1) {
@@ -2086,7 +2086,7 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         {
             let s = self.screen_mut();
             if crate::image_::image_check_line(&mut s.images, cy, 1) {
@@ -2114,7 +2114,7 @@ impl screen_write_ctx<'_> {
         let mut gc = GRID_DEFAULT_CELL;
         utf8_set(&mut gc.data, b'E');
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         if crate::image_::image_free_all(&mut self.screen_mut().images) {
             self.pane_redraw();
         }
@@ -2147,7 +2147,7 @@ impl screen_write_ctx<'_> {
         let (cy, rupper, rlower) = (s.cy, s.rupper, s.rlower);
 
         if cy == rupper {
-            #[cfg(feature = "sixel")]
+            #[cfg(feature = "images")]
             if crate::image_::image_free_all(&mut self.screen_mut().images) {
                 self.pane_redraw();
             }
@@ -2202,7 +2202,7 @@ impl screen_write_ctx<'_> {
 
         let (_, sy) = self.size();
         if cy == rlower {
-            #[cfg(feature = "sixel")]
+            #[cfg(feature = "images")]
             {
                 let images = &mut self.screen_mut().images;
                 let redraw = if rlower == sy - 1 {
@@ -2236,7 +2236,7 @@ impl screen_write_ctx<'_> {
             self.collect_flush(1, "screen_write_scrollup");
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         if crate::image_::image_scroll_up(&mut self.screen_mut().images, lines) {
             self.pane_redraw();
         }
@@ -2262,7 +2262,7 @@ impl screen_write_ctx<'_> {
             lines = rlower - rupper + 1;
         }
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         if crate::image_::image_free_all(&mut self.screen_mut().images) {
             self.pane_redraw();
         }
@@ -2283,7 +2283,7 @@ impl screen_write_ctx<'_> {
         let (sx, sy) = self.size();
         let (cx, cy) = self.cursor();
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         if crate::image_::image_check_line(&mut self.screen_mut().images, cy, sy - cy) {
             self.pane_redraw();
         }
@@ -2337,7 +2337,7 @@ impl screen_write_ctx<'_> {
         let (sx, _) = self.size();
         let (cx, cy) = self.cursor();
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         if crate::image_::image_check_line(&mut self.screen_mut().images, 0, cy + 1) {
             self.pane_redraw();
         }
@@ -2383,7 +2383,7 @@ impl screen_write_ctx<'_> {
         let mut ttyctx = tty_ctx::default();
         let (sx, sy) = self.size();
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         if crate::image_::image_free_all(&mut self.screen_mut().images) {
             self.pane_redraw();
         }
@@ -3340,7 +3340,7 @@ impl screen_write_ctx<'_> {
         let Some(id) = self.pane else {
             return false;
         };
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         if self
             .screen()
             .images
@@ -3787,7 +3787,7 @@ impl screen_write_ctx<'_> {
         // screen with images are written in full.
         let mut check = self.has_pane() && self.flags & SCREEN_WRITE_INPUT != 0 && !ci.wrapped;
 
-        #[cfg(feature = "sixel")]
+        #[cfg(feature = "images")]
         {
             check &= self.screen().images.as_deref().is_none_or(Vec::is_empty);
             if crate::image_::image_check_area(&mut self.screen_mut().images, cx, cy, ci.used, 1) {
@@ -4372,7 +4372,7 @@ impl screen_write_ctx<'_> {
     }
 
     /// Write a SIXEL image.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     pub(crate) fn sixelimage(&mut self, mut si: Box<sixel_image>, bg: u32) {
         use crate::image_::{image_scroll_up, image_store};
         use crate::image_sixel::{sixel_scale, sixel_size_in_cells};

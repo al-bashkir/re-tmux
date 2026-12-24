@@ -147,7 +147,7 @@ pub fn tty_resize(c: &mut client) {
         }
 
         // Only images need the size of a cell in pixels.
-        if cfg!(feature = "sixel")
+        if cfg!(feature = "images")
             && (xpixel == 0 || ypixel == 0)
             && tty.flags.intersects(tty_flags::TTY_STARTED)
             && !tty.flags.intersects(TTY_WINSIZE_FLAGS)
@@ -2069,7 +2069,7 @@ pub fn tty_check_codeset<'a>(
 /// Update context for client (the image commands of a pane). The pane is read in the table of
 /// panes and the session of the client in the table of sessions: the client that is given is
 /// borrowed by the caller, so no client is looked up.
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 fn tty_image_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
     let Some((window, has_layout, yoff)) = with_state(|st| {
         st.panes
@@ -2111,7 +2111,7 @@ fn tty_image_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
 
 /// The image `n` of the screen that a pane shows, with the region of the screen and the place of
 /// the pane: none if there is no such image or no pane. The pane is read in a scope of its own.
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 fn pane_image(pid: PaneId, n: usize) -> Option<(ImageId, u32, u32, i32, u32, u32)> {
     with_state(|st| {
         st.panes.with_any(pid, |wp| {
@@ -2131,7 +2131,7 @@ fn pane_image(pid: PaneId, n: usize) -> Option<(ImageId, u32, u32, i32, u32, u32
 }
 
 /// Draw the images of a pane to a client (the images are part of the content of the pane).
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 pub fn tty_draw_images(cid: ClientId, pid: PaneId) {
     use crate::server_state::with_images;
 
@@ -2238,7 +2238,7 @@ impl TtyTarget {
             TtyTarget::None => {}
             TtyTarget::Pane(id) => screen_write_damage_lines(id, py, ny),
             TtyTarget::PanePending(id) => screen_write_collect_redraw_lines(id, py, ny),
-            #[cfg(feature = "sixel")]
+            #[cfg(feature = "images")]
             TtyTarget::PaneImage(_) => {}
         }
     }
@@ -2250,7 +2250,7 @@ impl TtyTarget {
         match self {
             TtyTarget::None => 0,
             TtyTarget::Pane(id) | TtyTarget::PanePending(id) => screen_write_set_client(id, ctx, c),
-            #[cfg(feature = "sixel")]
+            #[cfg(feature = "images")]
             TtyTarget::PaneImage(id) => tty_image_set_client(id, ctx, c),
         }
     }
@@ -2292,7 +2292,7 @@ pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
 }
 
 /// Only write to the incoming tty instead of every client.
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 pub fn tty_write_one(cmdfn: tty_cmd_fn, c: &mut client, ctx: &mut tty_ctx, src: &tty_src<'_>) {
     let state = ctx.target.set_client(ctx, c);
     if state == 1 {
@@ -2724,7 +2724,7 @@ pub fn tty_cmd_rawstring(c: &mut client, _ctx: &tty_ctx, src: &tty_src<'_>) {
     tty_invalidate(tty);
 }
 
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
 pub fn tty_cmd_sixelimage(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     use crate::image_sixel::{sixel_print, sixel_scale, sixel_size_in_cells};
     use crate::server_state::with_images;
@@ -4581,7 +4581,7 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     #[test]
     fn the_images_of_a_pane_or_a_client_that_is_gone_are_not_drawn() {
         let a = ready_client(1);
@@ -4596,7 +4596,7 @@ mod tests {
         drop(with_state(|st| st.panes.remove(pane)));
     }
 
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     #[test]
     fn an_image_command_is_not_set_for_a_pane_that_is_gone_or_has_no_layout() {
         let a = ready_client(1);
@@ -4618,7 +4618,7 @@ mod tests {
     }
 
     /// `tty_write_one` for the client `cid`, with the command that notes its client.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     fn tty_write_one_for_test(ctx: &mut tty_ctx, cid: ClientId) {
         with_state(|st| {
             st.clients
@@ -4627,7 +4627,7 @@ mod tests {
     }
 
     /// A command that notes its client and reads no other client.
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     fn note_cmd_alone(c: &mut client, _ctx: &tty_ctx, _src: &tty_src<'_>) {
         WROTE.with_borrow_mut(|wrote| wrote.push(c.id));
     }

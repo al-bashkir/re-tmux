@@ -89,7 +89,7 @@ pub unsafe fn strrchr(cs: *const u8, c: c_int) -> *mut u8 {
 /// # Safety
 ///
 /// `s` must point to a NUL-terminated string, and `endp` must be valid for a write of one pointer.
-#[cfg(all(test, feature = "sixel"))]
+#[cfg(all(test, feature = "images"))]
 pub unsafe fn strtoul(s: *const u8, endp: *mut *mut u8, base: i32) -> u64 {
     // SAFETY: the caller guarantees that `s` is a NUL-terminated string and `endp` is writable.
     unsafe { ::libc::strtoul(s.cast(), endp.cast(), base) }
@@ -132,7 +132,7 @@ pub(crate) fn sscanf_uu_oracle(s: &[u8], format: &std::ffi::CStr) -> Option<(u32
 
 /// strtoul in base 10 of `src` followed by a NUL: the value and the index where the number
 /// ends. For tests that compare a parser with glibc.
-#[cfg(all(test, feature = "sixel"))]
+#[cfg(all(test, feature = "images"))]
 pub(crate) fn strtoul_decimal(src: &[u8]) -> (u64, usize) {
     let mut c = src.to_vec();
     c.push(0);
