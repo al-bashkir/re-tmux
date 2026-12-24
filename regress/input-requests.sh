@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fails on tmux 3.8 on purpose: replies are queued in request order, and an Escape before a reply is a key.
+# Fails on tmux 3.8 on purpose: replies are queued in request order, an Escape before a reply is a key, and there is image_support.
 
 # Verify palette and clipboard payload delivery with both OSC terminators,
 # fragmented replies and a separate Escape before the reply. Invalid payloads
@@ -218,7 +218,7 @@ try:
                     wait_pane(b"Z", context)
 
         image_support = run("display-message", "-p",
-            "#{||:#{image_support},#{sixel_support}}").stdout.strip()
+            "#{image_support}").stdout.strip()
         da1 = b"\033[?1;2;4;52c" if image_support == b"1" else b"\033[?1;2;52c"
 
         # Queued local replies must stay behind an active request and flush
