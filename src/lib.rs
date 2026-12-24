@@ -279,6 +279,8 @@ use crate::{
 };
 
 #[cfg(feature = "images")]
+mod image_decode;
+#[cfg(feature = "images")]
 mod image_draw;
 #[cfg(feature = "images")]
 mod image_fallback;
