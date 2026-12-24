@@ -699,7 +699,7 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cwd: args.flag_values(b'd').last().map(args_value::as_string),
         flags: spawn_flags::SPAWN_FLOATING
             | spawn_flags::SPAWN_MODAL
-            | spawn_flags::SPAWN_FLOATOVERZOOM,
+            | spawn_flags::SPAWN_ALWAYSONTOP,
     };
     let new_wp = match spawn_pane_spec(&spec) {
         Ok(new_wp) => new_wp,

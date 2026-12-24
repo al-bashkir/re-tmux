@@ -565,14 +565,6 @@ fn spawn_pane_graph(g: &Spawn<'_>) -> Result<PaneId, String> {
         {
             layout_set_cell_floating(cw, lc, true);
         }
-        if g.flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) {
-            with_state(|st| {
-                st.panes.with_mut_any(new_wp, |p| {
-                    p.flags |= window_pane_flags::PANE_FLOATOVERZOOM;
-                })
-            });
-        }
-
         // If the window is currently zoomed, window_set_active_pane calls window_unzoom,
         // which copies back the saved_layout_cell. A respawned pane keeps its own.
         let zoomed = with_state(|st| {
@@ -1118,7 +1110,7 @@ pub fn spawn_editor(
         cwd: Some(c"/tmp/"),
         flags: spawn_flags::SPAWN_FLOATING
             | spawn_flags::SPAWN_MODAL
-            | spawn_flags::SPAWN_FLOATOVERZOOM,
+            | spawn_flags::SPAWN_ALWAYSONTOP,
     };
     let result = spawn_pane_spec(&spec);
     window_pop_zoom_id(w);

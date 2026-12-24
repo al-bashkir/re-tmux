@@ -1613,7 +1613,7 @@ bitflags::bitflags! {
         const PANE_ACTIVITY = 0x40000;
         const PANE_CLOSEONCLICK = 0x80000;
         const PANE_CAPTUREALLKEYS = 0x100000;
-        const PANE_FLOATOVERZOOM = 0x200000;
+        const PANE_ALWAYSONTOP = 0x200000;
         const PANE_CLOSEONCANCEL = 0x400000;
         /// The pane has a utmp record.
         const PANE_UTMP = 0x800000;
@@ -3320,7 +3320,7 @@ bitflags::bitflags! {
         const SPAWN_HORIZONTAL = 0x200;
         const SPAWN_SPLIT = 0x400;
         const SPAWN_MODAL = 0x800;
-        const SPAWN_FLOATOVERZOOM = 0x1000;
+        const SPAWN_ALWAYSONTOP = 0x1000;
     }
 }
 

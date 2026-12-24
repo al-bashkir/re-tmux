@@ -1277,6 +1277,119 @@ fn window_pane_get_palette(wp: Option<&window_pane>, c: i32) -> i32 {
     }
 }
 
+/// The class of a pane in the Z order: a class is in front of the classes after it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ZindexClass {
+    Modal,
+    AlwaysOnTop,
+    Normal,
+}
+
+/// The Z order class of a pane of a window.
+pub fn window_pane_zindex_class_id(w: WindowId, wp: PaneId) -> ZindexClass {
+    if window_modal_id(w) == Some(wp) {
+        ZindexClass::Modal
+    } else if pane_flags_of(wp).intersects(window_pane_flags::PANE_ALWAYSONTOP) {
+        ZindexClass::AlwaysOnTop
+    } else {
+        ZindexClass::Normal
+    }
+}
+
+/// Is the pane floating, also when it is hidden (it has no cell and its floating cell is saved)?
+pub fn window_pane_is_floating_with_hidden_id(wp: PaneId) -> bool {
+    let flags_of = |(w, lc): (WindowId, LayoutCellId)| layout_cell_flags(w, lc);
+    layout_pane_cell(wp)
+        .and_then(flags_of)
+        .or_else(|| layout_pane_saved_cell(wp).and_then(flags_of))
+        .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
+}
+
+fn window_pane_has_cell_id(wp: PaneId) -> bool {
+    with_state(|st| st.panes.with_any(wp, |p| p.layout_cell.is_some())) == Some(true)
+}
+
+/// The floating pane of the same class next to `wp` in the Z order, in front of it (`front`) or
+/// behind it. Hidden panes are skipped.
+pub fn window_pane_zindex_adjacent_id(w: WindowId, wp: PaneId, front: bool) -> Option<PaneId> {
+    let step = |from| pane_list_neighbour(w, PaneList::ZIndex, from, !front).map(|i| i.id);
+    let mut other = step(wp)?;
+    while !window_pane_has_cell_id(other) {
+        other = step(other)?;
+    }
+    (pane_is_floating_id(other)
+        && window_pane_zindex_class_id(w, other) == window_pane_zindex_class_id(w, wp))
+    .then_some(other)
+}
+
+/// Put a pane before the first pane of the Z order, the modal pane excepted, for which `stop` is
+/// true.
+fn window_pane_z_move(w: WindowId, wp: PaneId, stop: impl Fn(PaneId) -> bool) {
+    pane_list_remove(w, PaneList::ZIndex, wp);
+    let modal = window_modal_id(w);
+    let before = window_pane_ids_of(w, PaneList::ZIndex)
+        .into_iter()
+        .find(|&other| modal != Some(other) && stop(other));
+    let pos = before.map_or(PaneListPos::Tail, PaneListPos::Before);
+    pane_list_insert(w, PaneList::ZIndex, pos, wp);
+}
+
+pub fn window_pane_is_always_on_top_id(wp: PaneId) -> bool {
+    pane_flags_of(wp).intersects(window_pane_flags::PANE_ALWAYSONTOP)
+}
+
+/// Move a floating or hidden pane to the front of its class.
+pub fn window_raise_pane_id(w: WindowId, wp: PaneId) {
+    if window_pane_has_cell_id(wp) && !pane_is_floating_id(wp) {
+        return;
+    }
+    let previous = || pane_list_neighbour(w, PaneList::ZIndex, wp, false).map(|i| i.id);
+    let old = previous();
+    let on_top = window_pane_is_always_on_top_id(wp);
+    window_pane_z_move(w, wp, |other| {
+        on_top
+            || !window_pane_is_always_on_top_id(other)
+            || !window_pane_is_floating_with_hidden_id(other)
+    });
+    if previous() == old {
+        return;
+    }
+    if let Some(place) = window_pane_place_id(wp) {
+        window_redraw_floating_pane(wp, place);
+    }
+    redraw_invalidate_scene_id(w);
+}
+
+/// Move a pane to the back of its class.
+pub fn window_lower_pane_id(w: WindowId, wp: PaneId) {
+    if window_modal_id(w) == Some(wp) {
+        return;
+    }
+    let on_top = window_pane_is_always_on_top_id(wp);
+    window_pane_z_move(w, wp, |other| {
+        !window_pane_is_floating_with_hidden_id(other)
+            || (on_top && !window_pane_is_always_on_top_id(other))
+    });
+    window_pane_set_flags_id(wp, window_pane_flags::PANE_REDRAW);
+    redraw_invalidate_scene_id(w);
+}
+
+/// Restore the Z order after panes change their places: always-on-top floating panes are in front,
+/// and the modal pane is first.
+pub fn window_fix_pane_zindex_id(w: WindowId) {
+    let (mut order, rest): (Vec<PaneId>, Vec<PaneId>) = window_pane_ids_of(w, PaneList::ZIndex)
+        .into_iter()
+        .partition(|&wp| window_pane_is_always_on_top_id(wp) && pane_is_floating_id(wp));
+    order.extend(rest);
+    if let Some(modal) = window_modal_id(w) {
+        order.retain(|&wp| wp != modal);
+        order.insert(0, modal);
+    }
+    for wp in order {
+        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, wp);
+    }
+}
+
 /// Bring a floating pane to the front if `raise`, and redraw the panes from `wp` to the active
 /// pane if their active and inactive styles differ.
 pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId, raise: bool) {
@@ -1290,11 +1403,7 @@ pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId, raise: bool) {
         && pane_is_floating_id(wp)
         && pane_list_first(w, PaneList::ZIndex).map(|i| i.id) != Some(wp)
     {
-        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp);
-        redraw_invalidate_scene_id(w);
-        if let Some(place) = window_pane_place_id(wp) {
-            window_redraw_floating_pane(wp, place);
-        }
+        window_raise_pane_id(w, wp);
     }
     if active == Some(wp) {
         return;
@@ -1499,7 +1608,7 @@ pub fn window_zoom_id(wp: PaneId) -> i32 {
     let active = window_active_id(w);
     if active != Some(wp)
         && active.is_none_or(|a| {
-            !pane_flags_of(a).intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+            !pane_flags_of(a).intersects(window_pane_flags::PANE_ALWAYSONTOP)
                 || !pane_is_floating_id(a)
         })
     {
@@ -1543,16 +1652,18 @@ pub fn window_zoom_id(wp: PaneId) -> i32 {
         let Some(lg) = saved else {
             continue;
         };
-        if wp1 == wp || !flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+        if wp1 == wp || !flags.intersects(window_pane_flags::PANE_ALWAYSONTOP) {
             continue;
         }
         if let Some(lc) = layout_floating_pane(w, Some(wp), lg) {
             layout_assign_pane(lc, wp1, false);
         }
     }
-    // A floating zoom target is now tiled, so put it behind the floats.
+    // A floating zoom target is now tiled, so put it behind the floats; a modal pane stays first.
     let saved_cell = with_state(|st| st.panes.with_any(wp, |p| p.saved_layout_cell)).flatten();
-    if pane_cell_flags_id(wp, saved_cell).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0) {
+    if window_modal_id(w) != Some(wp)
+        && pane_cell_flags_id(wp, saved_cell).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
+    {
         pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, wp);
     }
     with_state(|st| {
@@ -1595,7 +1706,7 @@ pub fn window_unzoom_id(w: WindowId, notify: bool) -> i32 {
         if flags.intersects(window_pane_flags::PANE_ZOOMED) {
             zoomed = Some(wp);
         }
-        if !flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+        if !flags.intersects(window_pane_flags::PANE_ALWAYSONTOP) {
             continue;
         }
         if flags.intersects(window_pane_flags::PANE_ZOOMED) {
@@ -1645,16 +1756,10 @@ pub fn window_unzoom_id(w: WindowId, notify: bool) -> i32 {
     if let Some(zoomed) = zoomed
         && pane_is_floating_id(zoomed)
     {
-        pane_list_remove(w, PaneList::ZIndex, zoomed);
         if Some(zoomed) == window_active_id(w) {
-            pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, zoomed);
+            window_raise_pane_id(w, zoomed);
         } else {
-            let first_tiled = window_z_pane_ids(w).find(|&wp| !pane_is_floating_id(wp));
-            let pos = match first_tiled {
-                None => PaneListPos::Tail,
-                Some(wp) => PaneListPos::Before(wp),
-            };
-            pane_list_insert(w, PaneList::ZIndex, pos, zoomed);
+            window_lower_pane_id(w, zoomed);
         }
     }
     layout_fix_panes(w, None);
@@ -1699,7 +1804,7 @@ pub fn window_active_pane_is_over_zoom_id(w: WindowId) -> bool {
     };
     let over = with_state(|st| {
         st.panes.with_any(active, |p| {
-            p.flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+            p.flags.intersects(window_pane_flags::PANE_ALWAYSONTOP)
         })
     });
     over == Some(true) && layout_pane_is_floating(active)
@@ -1752,7 +1857,7 @@ pub fn window_pop_zoom_id(w: WindowId) -> bool {
         });
         let active = window_active_id(w);
         if let Some(a) = active
-            && (!pane_flags_of(a).intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+            && (!pane_flags_of(a).intersects(window_pane_flags::PANE_ALWAYSONTOP)
                 || !pane_is_floating_id(a))
         {
             wp = Some(a);
@@ -1779,7 +1884,7 @@ pub fn window_add_pane_id(
 ) -> Option<PaneId> {
     let func = "window_add_pane";
     let (sx, sy) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy)))?;
-    let (active, modal) = window_links(w)?;
+    let active = window_active_id(w);
     let other = other.or(active);
 
     let wp = window_pane_create_id(w, sx, sy, hlimit)?;
@@ -1808,12 +1913,17 @@ pub fn window_add_pane_id(
         };
         pane_list_insert(w, list, pos, wp);
     }
-    let pos = match modal {
-        _ if !flags.intersects(spawn_flags::SPAWN_FLOATING) => PaneListPos::Tail,
-        Some(m) => PaneListPos::After(m),
-        None => PaneListPos::Head,
-    };
-    pane_list_insert(w, PaneList::ZIndex, pos, wp);
+    if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
+        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, wp);
+    } else {
+        if flags.intersects(spawn_flags::SPAWN_ALWAYSONTOP) {
+            window_pane_set_flags_id(wp, window_pane_flags::PANE_ALWAYSONTOP);
+        }
+        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp);
+        if !flags.intersects(spawn_flags::SPAWN_MODAL) {
+            window_raise_pane_id(w, wp);
+        }
+    }
 
     redraw_invalidate_scene_id(w);
     Some(wp)
@@ -2092,14 +2202,15 @@ pub fn window_pane_zindex_id(wp: PaneId) -> (u32, bool) {
     let Some(w) = pane_window_id(wp) else {
         return (0, false);
     };
+    let modal = window_modal_id(w);
     with_pane_list(w, PaneList::ZIndex, |v| {
         let mut i = 0;
         for item in v {
-            let floating = pane_is_floating_id(item.id);
+            let raised = modal == Some(item.id) || pane_is_floating_id(item.id);
             if item.id == wp {
-                return (i + u32::from(!floating), true);
+                return (i + u32::from(!raised), true);
             }
-            i += u32::from(floating);
+            i += u32::from(raised);
         }
         (i, false)
     })
@@ -2224,7 +2335,7 @@ pub fn window_pane_printable_flags_id(wp: PaneId) -> String {
     if pane_is_floating_id(wp) {
         flags.push('F');
     }
-    if pane_flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+    if pane_flags.intersects(window_pane_flags::PANE_ALWAYSONTOP) {
         flags.push('A');
     }
     if modal == Some(wp) {

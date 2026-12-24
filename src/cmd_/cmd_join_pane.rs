@@ -55,44 +55,9 @@ pub static CMD_MOVE_PANE_ENTRY: cmd_entry = cmd_entry {
     exec: CmdExec::Safe(cmd_join_pane_exec),
 };
 
-/// Is the pane floating, also when it is hidden (it has no cell and its floating cell is saved)?
-fn cmd_join_pane_is_floating_with_hidden(wp: PaneId) -> bool {
-    let flags_of = |(w, lc): (WindowId, LayoutCellId)| layout_cell_flags(w, lc);
-    layout_pane_cell(wp)
-        .and_then(flags_of)
-        .or_else(|| layout_pane_saved_cell(wp).and_then(flags_of))
-        .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
-}
-
 /// Does the pane have a cell (it is not hidden)?
 fn cmd_join_pane_has_cell(wp: PaneId) -> bool {
     with_state(|st| st.panes.with_any(wp, |p| p.layout_cell.is_some())) == Some(true)
-}
-
-/// The first pane in the Z order that is not floating (a hidden floating pane is floating).
-fn cmd_join_pane_first_tiled(w: WindowId) -> Option<PaneId> {
-    window_pane_ids_of(w, PaneList::ZIndex)
-        .into_iter()
-        .find(|&owp| !cmd_join_pane_is_floating_with_hidden(owp))
-}
-
-/// The pane before (`forward` is false) or after `wp` in the Z order that is not hidden (it has a
-/// cell).
-fn cmd_join_pane_visible(w: WindowId, wp: PaneId, forward: bool) -> Option<PaneId> {
-    let mut owp = pane_list_neighbour(w, PaneList::ZIndex, wp, forward).map(|i| i.id);
-    while let Some(o) = owp {
-        if cmd_join_pane_has_cell(o) {
-            break;
-        }
-        owp = pane_list_neighbour(w, PaneList::ZIndex, o, forward).map(|i| i.id);
-    }
-    owp
-}
-
-/// Put `wp`, which is not in the Z order, before `owp`, or last if there is none.
-fn cmd_join_pane_z_before(w: WindowId, wp: PaneId, owp: Option<PaneId>) {
-    let pos = owp.map_or(PaneListPos::Tail, PaneListPos::Before);
-    pane_list_insert(w, PaneList::ZIndex, pos, wp);
 }
 
 /// The pane in front of `wp` in the Z order: it changes when `wp` moves.
@@ -139,45 +104,26 @@ fn cmd_join_pane_place(item: CmdqItemId, w: WindowId, wp: PaneId, position: &[u8
         b"bottom-right-centre" | b"bottom-right-center" => {
             (xoff, yoff) = ((3 * wx) / 4 - px / 2, (3 * wy) / 4 - py / 2);
         }
-        b"front" => {
-            pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp);
-        }
-        b"back" => {
-            pane_list_remove(w, PaneList::ZIndex, wp);
-            cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w));
-        }
+        b"front" => window_raise_pane_id(w, wp),
+        b"back" => window_lower_pane_id(w, wp),
         b"forward" => {
-            if let Some(owp) = cmd_join_pane_visible(w, wp, false) {
-                pane_list_remove(w, PaneList::ZIndex, wp);
+            if let Some(owp) = window_pane_zindex_adjacent_id(w, wp, true) {
                 pane_list_insert(w, PaneList::ZIndex, PaneListPos::Before(owp), wp);
             }
         }
         b"backward" => {
-            if let Some(owp) = cmd_join_pane_visible(w, wp, true)
-                && layout_pane_is_floating(owp)
-            {
-                pane_list_remove(w, PaneList::ZIndex, wp);
+            if let Some(owp) = window_pane_zindex_adjacent_id(w, wp, false) {
                 pane_list_insert(w, PaneList::ZIndex, PaneListPos::After(owp), wp);
             }
         }
-        b"forward-loop" => {
-            let owp = cmd_join_pane_visible(w, wp, false);
-            pane_list_remove(w, PaneList::ZIndex, wp);
-            match owp {
-                None => cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w)),
-                Some(owp) => pane_list_insert(w, PaneList::ZIndex, PaneListPos::Before(owp), wp),
-            }
-        }
-        b"backward-loop" => {
-            let owp = cmd_join_pane_visible(w, wp, true);
-            pane_list_remove(w, PaneList::ZIndex, wp);
-            match owp {
-                Some(owp) if layout_pane_is_floating(owp) => {
-                    pane_list_insert(w, PaneList::ZIndex, PaneListPos::After(owp), wp);
-                }
-                _ => pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp),
-            }
-        }
+        b"forward-loop" => match window_pane_zindex_adjacent_id(w, wp, true) {
+            Some(owp) => pane_list_insert(w, PaneList::ZIndex, PaneListPos::Before(owp), wp),
+            None => window_lower_pane_id(w, wp),
+        },
+        b"backward-loop" => match window_pane_zindex_adjacent_id(w, wp, false) {
+            Some(owp) => pane_list_insert(w, PaneList::ZIndex, PaneListPos::After(owp), wp),
+            None => window_raise_pane_id(w, wp),
+        },
         _ => {
             cmdq_error_bytes_id(item, &[b"unknown position: ", position].concat());
             return cmd_retval::CMD_RETURN_ERROR;
@@ -363,24 +309,32 @@ fn cmd_join_pane_zindex(item: CmdqItemId, args: &args, w: WindowId, wp: PaneId) 
     let previous = cmd_join_pane_z_previous(w, wp);
     pane_list_remove(w, PaneList::ZIndex, wp);
 
-    // The first pane that is tiled, or the one at the index (the hidden panes are not counted):
-    // the pane goes before it.
+    // The pane goes before the first pane that is tiled, of a class behind its own, or of its
+    // class at the index. The modal pane counts; hidden panes do not.
+    let class = window_pane_zindex_class_id(w, wp);
+    let modal = window_modal_id(w);
     let mut n = 0u32;
     let mut before = None;
     for owp in window_pane_ids_of(w, PaneList::ZIndex) {
-        if !cmd_join_pane_is_floating_with_hidden(owp) {
+        if modal == Some(owp) {
+            n += 1;
+            continue;
+        }
+        let other = window_pane_zindex_class_id(w, owp);
+        if !window_pane_is_floating_with_hidden_id(owp) || other > class {
             before = Some(owp);
             break;
         }
         if cmd_join_pane_has_cell(owp) {
-            if n >= z {
+            if other == class && n >= z {
                 before = Some(owp);
                 break;
             }
             n += 1;
         }
     }
-    cmd_join_pane_z_before(w, wp, before);
+    let pos = before.map_or(PaneListPos::Tail, PaneListPos::Before);
+    pane_list_insert(w, PaneList::ZIndex, pos, wp);
     if previous == cmd_join_pane_z_previous(w, wp) {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
@@ -476,7 +430,7 @@ fn cmd_join_pane_float(
     );
 
     if src_wp == dst_wp {
-        if cmd_join_pane_is_floating_with_hidden(src_wp) {
+        if window_pane_is_floating_with_hidden_id(src_wp) {
             cmdq_error_id!(item, "pane is already floating");
         } else {
             cmdq_error_id!(item, "same source and target pane");
@@ -518,18 +472,18 @@ fn cmd_join_pane_float(
     with_state(|st| {
         st.panes.with_mut_any(src_wp, |p| {
             p.flags
-                .set(window_pane_flags::PANE_FLOATOVERZOOM, args.has(b'A'));
+                .set(window_pane_flags::PANE_ALWAYSONTOP, args.has(b'A'));
         })
     });
 
     pane_list_insert(dst_w, PaneList::Panes, PaneListPos::Tail, src_wp);
-    let zpos = window_modal_id(dst_w).map_or(PaneListPos::Head, PaneListPos::After);
-    pane_list_insert(dst_w, PaneList::ZIndex, zpos, src_wp);
+    pane_list_insert(dst_w, PaneList::ZIndex, PaneListPos::Tail, src_wp);
 
     let Some(lc) = layout_floating_pane(dst_w, Some(dst_wp), lg) else {
         return cmd_retval::CMD_RETURN_ERROR;
     };
     layout_assign_pane(lc, src_wp, false);
+    window_raise_pane_id(dst_w, src_wp);
     window_pane_palette_from_options_id(src_wp);
     redraw_invalidate_scene_id(dst_w);
 

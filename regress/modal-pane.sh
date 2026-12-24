@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: a pane of new-pane -A does not stay in front of the other floating panes there.
+#
 # Tests for modal floating panes.
 
 PATH=/bin:/usr/bin
@@ -505,8 +507,8 @@ over=$($TMUX new-pane -AdPF '#{pane_id}' -t "$base" \
 	fail "float-over-zoom pane creation failed"
 check_ok select-window -t modal:floating-zoom-target
 check_ok select-pane -t "$target"
-must_equal "$(fmt "$target" '#{pane_z}')" 0
-must_equal "$(fmt "$over" '#{pane_z}')" 1
+must_equal "$(fmt "$target" '#{pane_z}')" 1
+must_equal "$(fmt "$over" '#{pane_z}')" 0
 
 check_ok resize-pane -Z -t "$target"
 must_equal "$(fmt "$target" \
@@ -519,13 +521,27 @@ check_ok resize-pane -Z -t "$target"
 must_equal "$(fmt "$over" '#{pane_active}:#{pane_z}')" 1:0
 must_equal "$(fmt "$target" '#{pane_floating_flag}:#{pane_z}')" 1:1
 
-# If the target remains active, it returns to the front on unzoom.
+# A pane with -A stays in front of the target, even when the target is active
+# and is zoomed and unzoomed again.
 check_ok select-pane -t "$target"
 check_ok resize-pane -Z -t "$target"
 must_equal "$(fmt "$over" '#{pane_floating_flag}:#{pane_z}')" 1:0
 check_ok resize-pane -Z -t "$target"
-must_equal "$(fmt "$target" '#{pane_active}:#{pane_z}')" 1:0
+must_equal "$(fmt "$target" '#{pane_active}:#{pane_z}')" 1:1
+must_equal "$(fmt "$over" '#{pane_z}')" 0
+
+# A zoomed modal pane covers both always-on-top panes and occupies position 0.
+other=$($TMUX new-pane -AdPF '#{pane_id}' -t "$base" 'cat') ||
+	fail "second always-on-top pane creation failed"
+modal=$($TMUX new-pane -OPF '#{pane_id}' -t "$base" 'cat') ||
+	fail "modal pane creation failed"
+check_ok resize-pane -Z -t "$modal"
+must_equal "$(fmt "$modal" '#{pane_z}:#{pane_visible}')" 0:1
+must_equal "$(fmt "$other" '#{pane_z}:#{pane_visible}')" 1:0
+must_equal "$(fmt "$over" '#{pane_z}:#{pane_visible}')" 2:0
+check_ok move-pane -t "$over" -z 1
 must_equal "$(fmt "$over" '#{pane_z}')" 1
+must_equal "$(fmt "$other" '#{pane_z}')" 2
 
 cleanup
 exit 0

@@ -182,12 +182,12 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         flags |= SPAWN_ZOOM;
     }
     if args.has(b'O') {
-        flags |= spawn_flags::SPAWN_MODAL | spawn_flags::SPAWN_FLOATOVERZOOM;
+        flags |= spawn_flags::SPAWN_MODAL | spawn_flags::SPAWN_ALWAYSONTOP;
     }
     if is_floating && args.has(b'A') {
-        flags |= spawn_flags::SPAWN_FLOATOVERZOOM;
+        flags |= spawn_flags::SPAWN_ALWAYSONTOP;
     }
-    if window_is_zoomed_id(w) && flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) {
+    if window_is_zoomed_id(w) && flags.intersects(spawn_flags::SPAWN_ALWAYSONTOP) {
         restore_zoom = true;
     }
 

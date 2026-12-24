@@ -1079,7 +1079,7 @@ pub fn layout_get_floating_cell(
 
     layout_push_zoom(
         wid,
-        flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM),
+        flags.intersects(spawn_flags::SPAWN_ALWAYSONTOP),
         flags.intersects(SPAWN_ZOOM),
     );
     layout_floating_pane(wid, Some(wpid), fg).ok_or_else(|| "no space for a new pane".to_string())

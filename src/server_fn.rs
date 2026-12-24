@@ -479,7 +479,7 @@ pub fn server_kill_pane_id(wp: PaneId) {
         server_kill_window_id(w, true);
         recalculate_sizes();
     } else {
-        server_push_zoom(w, flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM));
+        server_push_zoom(w, flags.intersects(window_pane_flags::PANE_ALWAYSONTOP));
         server_client_remove_pane_id(wp);
         layout_close_pane(wp);
         window_remove_pane_id(w, wp);
@@ -741,7 +741,7 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
         return;
     };
     let flags = with_state(|st| st.panes.with_any(wp, |p| p.flags)).unwrap_or(flags);
-    server_push_zoom(w, flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM));
+    server_push_zoom(w, flags.intersects(window_pane_flags::PANE_ALWAYSONTOP));
     server_client_remove_pane_id(wp);
     layout_close_pane(wp);
     window_remove_pane_id(w, wp);

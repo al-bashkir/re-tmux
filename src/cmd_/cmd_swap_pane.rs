@@ -178,6 +178,14 @@ fn cmd_swap_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cmd_swap_pane_set_offsets(dst_wp, xoff, yoff);
         window_pane_resize_id(dst_wp, sx, sy);
 
+        // Keep always-on-top panes in front of the other floating panes.
+        if window_pane_is_always_on_top_id(src_wp) != window_pane_is_always_on_top_id(dst_wp) {
+            window_fix_pane_zindex_id(src_w);
+            if src_w != dst_w {
+                window_fix_pane_zindex_id(dst_w);
+            }
+        }
+
         if !args.has(b'd') {
             if src_w != dst_w {
                 window_set_active_pane_id(src_w, dst_wp, true);

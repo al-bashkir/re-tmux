@@ -134,6 +134,34 @@ pub fn layout_dump(w: WindowId, visible: bool, flags: i32) -> Option<String> {
 /// The z-index of a floating pane cell in the layout that is dumped: the number of floating cells
 /// in front of it in the same layout (the saved one when the window is zoomed).
 fn layout_cell_zindex(w: WindowId, wp: PaneId, lc: LayoutCellId) -> u32 {
+    // In the saved layout, the zoomed pane that floats there is not in its place of the Z order:
+    // it is behind the floating panes that will be in front of it after an unzoom.
+    let zoomed = (layout_pane_saved_cell(wp).map(|c| c.1) == Some(lc))
+        .then(|| window_zoomed_pane_id(w))
+        .flatten()
+        .filter(|&wz| {
+            layout_pane_saved_cell(wz)
+                .and_then(|(w, lc)| layout_cell_flags(w, lc))
+                .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
+        })
+        .map(|wz| (wz, window_pane_zindex_class_id(w, wz)));
+    // Will a floating pane be in front of the zoomed pane?
+    let active = window_active_id(w);
+    let above_zoom = |other: PaneId, (wz, zoom_class): (PaneId, ZindexClass)| {
+        let class = window_pane_zindex_class_id(w, other);
+        if class != zoom_class {
+            class < zoom_class
+        } else {
+            active != Some(wz)
+        }
+    };
+    let above: Vec<PaneId> = zoomed.map_or_else(Vec::new, |z| {
+        window_pane_ids_of(w, PaneList::ZIndex)
+            .into_iter()
+            .filter(|&p| above_zoom(p, z))
+            .collect()
+    });
+
     with_state(|st| {
         st.windows.with_any(w, |win| {
             let floating = |cell: Option<LayoutCellId>| {
@@ -154,25 +182,21 @@ fn layout_cell_zindex(w: WindowId, wp: PaneId, lc: LayoutCellId) -> u32 {
             let saved = cell_of(wp, true) == Some(lc);
             let mut i = 0;
 
-            if saved
-                && let Some(active) = win.active_id
-                && st.panes.with_any(active, |p| {
-                    p.flags.intersects(window_pane_flags::PANE_ZOOMED)
-                }) == Some(true)
-                && floating(cell_of(active, true))
-            {
-                if wp == active {
-                    return 0;
-                }
-                i += 1;
-            }
+            let wz = zoomed.map(|z| z.0);
             for item in &win.z_index {
+                if Some(item.id) == wz {
+                    continue;
+                }
                 if item.id == wp {
                     break;
                 }
-                if floating(cell_of(item.id, saved)) {
+                if floating(cell_of(item.id, saved)) && (Some(wp) != wz || above.contains(&item.id))
+                {
                     i += 1;
                 }
+            }
+            if wz.is_some() && Some(wp) != wz && !above.contains(&wp) {
+                i += 1;
             }
             i
         })
@@ -964,6 +988,7 @@ fn layout_parse_apply_ctx(w: WindowId, pctx: &mut LayoutParseCtx) {
             pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp);
         }
     }
+    window_fix_pane_zindex_id(w);
 
     // Set the active pane.
     if let Some(cctx) = pctx.cctxs.iter().find(|cctx| cctx.leaf.active)
