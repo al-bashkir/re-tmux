@@ -2,6 +2,8 @@
 
 ## main
 
+## 0.5.2 - 2026-12-24
+
 - Fix read-only clients that could close a pane: when a read-only client ends a mode, the pane stays. This is a security fix: update retmux and start its server again
 - Fix read-only clients that could run commands: `#()` in a format of a read-only client runs nothing, and a `NAME=value` line of a read-only control client sets no variable
 - Fix three cases that stopped the server: a search in copy mode with emacs keys whose match ends at the right edge of the screen, a SIXEL image in a floating pane that starts outside the window, and `split-window -f` of a floating pane that is almost as wide as the window
