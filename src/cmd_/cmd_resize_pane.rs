@@ -233,7 +233,7 @@ fn cmd_resize_pane_mouse_update(item: CmdqItemId, w: WindowId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
-    window_redraw_active_switch_id(w, wp);
+    window_redraw_active_switch_id(w, wp, true);
     window_set_active_pane_id(w, wp, true);
 
     cmd_resize_pane_set_drag(c, MouseDragUpdate::ResizeFloating);

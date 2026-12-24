@@ -1277,14 +1277,24 @@ fn window_pane_get_palette(wp: Option<&window_pane>, c: i32) -> i32 {
     }
 }
 
-/// Redraw the panes from `wp` to the active pane if their active and inactive styles differ, and
-/// bring a floating pane to the front.
-pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
+/// Bring a floating pane to the front if `raise`, and redraw the panes from `wp` to the active
+/// pane if their active and inactive styles differ.
+pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId, raise: bool) {
     let Some((active, modal)) = window_links(w) else {
         return;
     };
     if modal.is_some() && modal != Some(wp) {
         return;
+    }
+    if raise
+        && pane_is_floating_id(wp)
+        && pane_list_first(w, PaneList::ZIndex).map(|i| i.id) != Some(wp)
+    {
+        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp);
+        redraw_invalidate_scene_id(w);
+        if let Some(place) = window_pane_place_id(wp) {
+            window_redraw_floating_pane(wp, place);
+        }
     }
     if active == Some(wp) {
         return;
@@ -1312,16 +1322,6 @@ pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
         let active = window_links(w).and_then(|l| l.0);
         if active == Some(cur) {
             break;
-        }
-
-        // If the pane is floating, move to the front.
-        if pane_is_floating_id(cur) {
-            pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, cur);
-            with_state(|st| {
-                st.panes
-                    .with_mut_any(cur, |p| p.flags |= window_pane_flags::PANE_REDRAW)
-            });
-            redraw_invalidate_scene_id(w);
         }
 
         match active {

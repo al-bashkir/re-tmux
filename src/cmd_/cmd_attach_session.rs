@@ -115,7 +115,7 @@ pub fn cmd_attach_session(
         if let Some(wp) = wp
             && let Some(w) = pane_window_id(wp)
         {
-            window_redraw_active_switch_id(w, wp);
+            window_redraw_active_switch_id(w, wp, true);
             window_set_active_pane_id(w, wp, true);
         }
         session_set_current_id(s, Some(wl));

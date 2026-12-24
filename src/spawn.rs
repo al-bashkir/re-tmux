@@ -602,7 +602,7 @@ fn spawn_pane_graph(g: &Spawn<'_>) -> Result<PaneId, String> {
                 .with_mut_any(w, |win| win.modal_last = win.active_id)
         });
         window_link_modal_id(w, Some(new_wp));
-        window_redraw_active_switch_id(w, new_wp);
+        window_redraw_active_switch_id(w, new_wp, true);
         window_set_active_pane_id(w, new_wp, notify);
     } else {
         let (active, modal) =

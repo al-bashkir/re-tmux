@@ -1891,7 +1891,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
             && Some(wp) != window_active_id(w)
             && session_number_option(s, "focus-follows-mouse").unwrap_or(0) != 0
         {
-            window_redraw_active_switch_id(w, wp);
+            window_redraw_active_switch_id(w, wp, false);
             window_set_active_pane_id(w, wp, true);
             server_redraw_window_borders_id(w);
             server_status_window_id(w);

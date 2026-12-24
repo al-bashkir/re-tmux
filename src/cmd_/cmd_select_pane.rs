@@ -193,7 +193,7 @@ fn cmd_select_pane_activate(item: CmdqItemId, wl: WinlinkId, w: WindowId, wp: Pa
     if !visible && window_push_zoom_id(w, false, zflag) {
         server_redraw_window_id(w);
     }
-    window_redraw_active_switch_id(w, wp);
+    window_redraw_active_switch_id(w, wp, true);
     if window_set_active_pane_id(w, wp, true) {
         cmdq_set_current_id(
             item,
@@ -248,7 +248,7 @@ fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             if !visible && window_push_zoom_id(w, false, zflag) {
                 server_redraw_window_id(w);
             }
-            window_redraw_active_switch_id(w, lastwp);
+            window_redraw_active_switch_id(w, lastwp, true);
             if window_set_active_pane_id(w, lastwp, true) {
                 cmdq_set_current_id(
                     item,
@@ -336,6 +336,7 @@ fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if window_active_id(w) == Some(wp) {
+        window_redraw_active_switch_id(w, wp, true);
         return cmd_retval::CMD_RETURN_NORMAL;
     }
     cmd_select_pane_activate(item, wl, w, wp, zflag);

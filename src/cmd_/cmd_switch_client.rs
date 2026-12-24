@@ -149,7 +149,7 @@ fn cmd_switch_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             if !visible && window_push_zoom_id(w, false, args.has(b'Z')) {
                 server_redraw_window_id(w);
             }
-            window_redraw_active_switch_id(w, wp);
+            window_redraw_active_switch_id(w, wp, true);
             window_set_active_pane_id(w, wp, true);
             if !visible && window_pop_zoom_id(w) {
                 server_redraw_window_id(w);
