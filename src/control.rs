@@ -759,7 +759,7 @@ pub fn control_wait_exit(fd: std::os::fd::BorrowedFd<'_>) {
             continue; // drain buffered lines first
         }
 
-        if let Err(error) = sys::wait_readable(fd) {
+        if let Err(error) = sys::wait_readable(fd, -1) {
             if error.0 == EINTR {
                 continue;
             }

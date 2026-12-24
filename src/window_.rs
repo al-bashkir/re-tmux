@@ -666,11 +666,14 @@ pub fn window_pane_destroy_ready_id(id: PaneId) -> bool {
             {
                 return false;
             }
-            // Not while the pty still has output to read, piped or not.
-            if wp
-                .pty()
-                .is_some_and(|fd| crate::sys::fionread(fd).is_ok_and(|n| n > 0))
-            {
+            // Not while the pty still has output to read, piped or not. FIONREAD of Linux does not
+            // count all of it: poll makes it do so.
+            if wp.pty().is_some_and(|fd| {
+                if cfg!(target_os = "linux") {
+                    let _ = crate::sys::wait_readable(fd, 0);
+                }
+                crate::sys::fionread(fd).is_ok_and(|n| n > 0)
+            }) {
                 return false;
             }
 
@@ -6381,6 +6384,28 @@ mod tests {
     /// The flags of a pane in the table.
     fn pane_flags(id: PaneId) -> window_pane_flags {
         with_state(|st| st.panes.with_any(id, |p| p.flags)).expect("the pane is in the table")
+    }
+
+    /// The kernel can still hold output that `FIONREAD` does not count: the pane must wait for it.
+    #[test]
+    fn a_pane_with_output_that_was_just_written_is_not_ready_to_be_destroyed() {
+        use std::io::{Read as _, Write as _};
+        let (master, slave) = crate::sys::openpty();
+        let mut reader = std::fs::File::from(master.try_clone().unwrap());
+        let mut writer = std::fs::File::from(slave);
+        let id = PaneId(0);
+        let mut wp = Box::new(window_pane::new(id.0, None, None, 0, 0));
+        wp.fd = Some(master);
+        wp.flags |= window_pane_flags::PANE_EXITED;
+        with_state(|s| s.panes.insert(id, wp, 1));
+
+        assert!(window_pane_destroy_ready_id(id));
+        for i in 0..2000 {
+            writer.write_all(b"x").unwrap();
+            assert!(!window_pane_destroy_ready_id(id), "write {i}");
+            reader.read_exact(&mut [0]).unwrap();
+        }
+        assert!(window_pane_destroy_ready_id(id));
     }
 
     #[test]

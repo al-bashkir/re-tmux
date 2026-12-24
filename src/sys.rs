@@ -70,16 +70,17 @@ pub(crate) fn tcgetpgrp(fd: BorrowedFd<'_>) -> Result<libc::pid_t, Errno> {
     Ok(pgrp)
 }
 
-/// Wait with no time limit until a file descriptor can be read, or has an error or a hang-up
-/// (`poll` with `POLLIN`). The error is the one of `poll` (`EINTR` if a signal came).
-pub(crate) fn wait_readable(fd: BorrowedFd<'_>) -> Result<(), Errno> {
+/// Wait until a file descriptor can be read, or has an error or a hang-up (`poll` with `POLLIN`),
+/// at most `timeout` milliseconds (-1: no time limit). The error is the one of `poll` (`EINTR` if a
+/// signal came).
+pub(crate) fn wait_readable(fd: BorrowedFd<'_>, timeout: libc::c_int) -> Result<(), Errno> {
     let mut pfd = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: `pfd` is one valid `pollfd`, and the count is 1.
-    if unsafe { libc::poll(&raw mut pfd, 1, -1) } == -1 {
+    if unsafe { libc::poll(&raw mut pfd, 1, timeout) } == -1 {
         return Err(Errno::last());
     }
     Ok(())
