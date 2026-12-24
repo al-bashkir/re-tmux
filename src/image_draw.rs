@@ -173,12 +173,15 @@ pub fn image_draw_line(tty: &mut tty, s: &screen, px: u32, py: u32, nx: u32, atx
     if py >= gd.sy {
         return;
     }
+    // Read once for the line: it can have very many images.
+    let mut limits = None;
     for rect in image_grid_line_rects(gd, gd.hsize + py, px, nx, atx, aty) {
         image_touch(&rect.image);
         let cell = (tty.xpixel, tty.ypixel);
         match &mut tty.image_backend {
             Some(ImageBackend::Kitty(state)) => {
-                state.draw_rect(&rect, cell, &Limits::from_options());
+                let limits = limits.get_or_insert_with(Limits::from_options);
+                state.draw_rect(&rect, cell, limits);
             }
             _ => sixel_draw_rect(tty, rect),
         }

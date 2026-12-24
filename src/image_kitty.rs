@@ -1217,7 +1217,12 @@ impl KittyOutput {
         // Scale the output pixels.
         let (w, h) = (ug.w as usize, ug.h as usize);
         let mut pixels = Vec::with_capacity(w * h * 4);
+        let source = im.pixels();
         for y in 0..ug.h {
+            // The row of a shared source.
+            let row =
+                (u64::from(y) + u64::from(ug.y)) * u64::from(ug.src_h) / u64::from(ug.dst_h).max(1);
+            let row = row as usize * im.stride;
             for x in 0..ug.w {
                 let pixel = if ug.src_w == 0 {
                     image_get_pixel(
@@ -1229,13 +1234,10 @@ impl KittyOutput {
                     )
                 } else {
                     // A shared source is sampled with integers only.
-                    let sy = (u64::from(y) + u64::from(ug.y)) * u64::from(ug.src_h)
-                        / u64::from(ug.dst_h).max(1);
                     let sx = (u64::from(x) + u64::from(ug.x)) * u64::from(ug.src_w)
                         / u64::from(ug.dst_w).max(1);
-                    let at = sy as usize * im.stride + sx as usize * 4;
-                    im.pixels()
-                        .get(at..)
+                    source
+                        .get(row + sx as usize * 4..)
                         .and_then(|p| p.first_chunk())
                         .copied()
                         .unwrap_or_default()
