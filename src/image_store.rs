@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
 use crate::image_grid::{GridImages, image_grid_remove_all};
+use crate::image_kitty::{KittyRef, KittyState};
 use crate::image_sixel::SixelCache;
 use crate::options_::options_global_number;
 use crate::server_state::{all_client_ids, with_image_store_mut};
@@ -143,6 +144,8 @@ pub struct ImageStore {
     images: BTreeMap<u32, Weak<Image>>,
     /// The placements of all grids, for `image_grid_remove_all`.
     grids: Vec<Weak<RefCell<GridImages>>>,
+    /// The Kitty states of all input parsers, for `kitty_remove_image`.
+    kitty: Vec<Weak<RefCell<KittyState>>>,
     /// The images converted to SIXEL (`image_sixel.rs`).
     sixel_cache: SixelCache,
 }
@@ -155,6 +158,7 @@ impl ImageStore {
             next_index: 0,
             images: BTreeMap::new(),
             grids: Vec::new(),
+            kitty: Vec::new(),
             sixel_cache: SixelCache::new(),
         }
     }
@@ -188,6 +192,15 @@ impl ImageStore {
 
     pub(crate) fn grids(&self) -> Vec<Rc<RefCell<GridImages>>> {
         self.grids.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    pub(crate) fn add_kitty(&mut self, state: &KittyRef) {
+        self.kitty.retain(|s| s.strong_count() != 0);
+        self.kitty.push(Rc::downgrade(state));
+    }
+
+    pub(crate) fn kitty_states(&self) -> Vec<KittyRef> {
+        self.kitty.iter().filter_map(Weak::upgrade).collect()
     }
 }
 
@@ -225,7 +238,6 @@ pub fn image_touch(im: &Image) {
 }
 
 /// Find an image by its ID.
-#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_find(id: u32) -> Option<ImageRef> {
     with_image_store_mut(|st| st.images.get(&id).and_then(Weak::upgrade))
 }
@@ -400,7 +412,6 @@ pub fn image_create(
 
 /// Create an image that shares the pixels of `parent`, from `offset` bytes after the start of the
 /// pixels of the parent.
-#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_create_with_parent(
     limits: &Limits,
     type_: ImageType,

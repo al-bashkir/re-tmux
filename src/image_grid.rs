@@ -207,7 +207,7 @@ fn image_store_prune(gd: &grid) {
 }
 
 /// Add a source rectangle at absolute grid coordinates.
-#[cfg_attr(not(test), expect(dead_code))] // Only the Kitty protocol removes or asks by ID.
+#[cfg_attr(not(test), expect(dead_code))] // C uses it only in its tests of the model.
 #[expect(clippy::too_many_arguments)]
 pub fn image_grid_add(
     gd: &mut grid,
@@ -301,7 +301,6 @@ pub fn image_grid_overwrite(gd: &grid, x: u32, y: u32, sx: u32, sy: u32) {
 }
 
 /// Does a placement have a span in the visible cells?
-#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 fn image_placement_visible(gd: &grid, placement: &Rc<Placement>) -> bool {
     (gd.hsize..gd.hsize + gd.sy).any(|row| {
         line_at(gd, row).is_some_and(|line| {
@@ -340,7 +339,6 @@ fn image_remove_if(store: &RefCell<GridImages>, test: impl Fn(&Rc<Placement>) ->
 }
 
 /// Does the grid have a placement of the image?
-#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_grid_has_image(gd: &grid, id: u32) -> bool {
     gd.images
         .as_ref()
@@ -348,7 +346,6 @@ pub fn image_grid_has_image(gd: &grid, id: u32) -> bool {
 }
 
 /// Remove all placements of an image from a grid.
-#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_grid_clear(gd: &grid, id: u32) -> u32 {
     gd.images
         .as_ref()
@@ -356,7 +353,6 @@ pub fn image_grid_clear(gd: &grid, id: u32) -> u32 {
 }
 
 /// Remove the placements of a type that have a visible span.
-#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_grid_clear_visible(gd: &grid, type_: ImageType) -> u32 {
     gd.images.as_ref().map_or(0, |store| {
         image_remove_if(store, |p| {
@@ -370,6 +366,27 @@ pub fn image_grid_remove_all(im: &ImageRef) {
     for store in with_image_store_mut(|st| st.grids()) {
         image_remove_if(&store, |p| Rc::ptr_eq(&p.image, im));
     }
+    crate::image_kitty::kitty_remove_image(im.id);
+}
+
+/// Draw the pane of the context again.
+pub fn image_redraw_pane(ctx: &screen_write_ctx) {
+    if let Some(id) = ctx.pane {
+        with_state(|st| {
+            st.panes
+                .with_mut_any(id, |wp| wp.flags |= window_pane_flags::PANE_REDRAW)
+        });
+    }
+}
+
+/// Remove the placements of an image from the screen of the context, also from the saved grid.
+pub fn image_clear(ctx: &screen_write_ctx, id: u32) {
+    let s = ctx.screen();
+    image_grid_clear(s.grid(), id);
+    if let Some(saved) = &s.saved_grid {
+        image_grid_clear(saved, id);
+    }
+    image_redraw_pane(ctx);
 }
 
 /// Free all spans on the line `py`.
@@ -975,8 +992,9 @@ pub fn image_damage_screen(ctx: &mut screen_write_ctx, x: u32, y: u32, sx: u32, 
     }
 }
 
-/// Place an image at the cursor, and move the cursor past it.
-pub fn image_write(ctx: &mut screen_write_ctx, im: &ImageRef, bg: u32) {
+/// Place an image at the cursor, and move the cursor past it. With `no_cursor` the cursor stays,
+/// nothing scrolls, and the image is cut at the last line.
+pub fn image_write(ctx: &mut screen_write_ctx, im: &ImageRef, bg: u32, no_cursor: bool) {
     ctx.flush();
     let s = ctx.screen();
     let (cx, mut cy) = (s.cx, s.cy);
@@ -998,7 +1016,9 @@ pub fn image_write(ctx: &mut screen_write_ctx, im: &ImageRef, bg: u32) {
 
     // Scroll for an image that moves the cursor past the end of the screen.
     let mut origin_y = 0;
-    if screen_sy.saturating_sub(cy) <= cursor_rows {
+    if no_cursor {
+        sy = sy.min(screen_sy.saturating_sub(cy));
+    } else if screen_sy.saturating_sub(cy) <= cursor_rows {
         let lines = cursor_rows - screen_sy.saturating_sub(cy) + 1;
         let region_height = rlower - rupper + 1;
 
@@ -1043,6 +1063,9 @@ pub fn image_write(ctx: &mut screen_write_ctx, im: &ImageRef, bg: u32) {
     // Schedule a redraw and move the cursor.
     image_store_prune(gd);
     image_redraw_area(ctx, cx, cy, sx, sy);
+    if no_cursor {
+        return;
+    }
     let cursor_x = if im.type_ == ImageType::Kitty {
         cx + sx
     } else {

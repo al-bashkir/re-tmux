@@ -190,6 +190,9 @@ pub fn screen_reinit(s: &mut screen) {
     screen_reset_tabs(s);
 
     let (hsize, sy) = (s.grid().hsize, s.grid().sy);
+    // A clear keeps the Kitty images; a reset does not.
+    #[cfg(feature = "images")]
+    grid_free_images(s.grid_mut(), hsize as usize..(hsize + sy) as usize);
     grid_clear_lines(s.grid_mut(), hsize, sy, 8);
 
     screen_clear_selection(s);
@@ -842,6 +845,9 @@ pub fn screen_alternate_on(s: &mut screen, gc: &grid_cell, cursor: bool) -> bool
     }
     s.saved_cell = *gc;
 
+    // The images are on the saved grid; a clear would keep the Kitty ones here too.
+    #[cfg(feature = "images")]
+    grid_free_images(s.grid_mut(), hsize as usize..(hsize + sy) as usize);
     grid_view_clear(s.grid_mut(), 0, 0, sx, sy, 8);
 
     s.saved_flags = s.grid().flags;

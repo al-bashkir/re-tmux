@@ -31,7 +31,6 @@ use crate::compat::b64::b64_pton;
 const PNG_MAX_SIDE: u32 = 1_000_000;
 
 /// Decode a base64 payload. The padding may be missing.
-#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_base64_decode(data: &[u8], limit: u64) -> Option<Vec<u8>> {
     let padding = (4 - data.len() % 4) % 4;
     if padding == 3 {
@@ -60,7 +59,6 @@ fn image_zlib_decode(data: &[u8], expected: u64, limit: u64) -> Option<Vec<u8>> 
 }
 
 /// Decode raw RGB (`format` 24) or RGBA (32) pixels, compressed with zlib if `z`.
-#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_raw_decode(
     data: &[u8],
     limit: u64,
@@ -101,7 +99,6 @@ pub fn image_raw_decode(
 
 /// Decode a PNG file, compressed with zlib to `expected` bytes if `z`. The result is that of the
 /// simplified read of libpng: (pixels, width, height).
-#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_png_decode(
     data: &[u8],
     limit: u64,

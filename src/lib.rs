@@ -287,6 +287,8 @@ mod image_fallback;
 #[cfg(feature = "images")]
 mod image_grid;
 #[cfg(feature = "images")]
+mod image_kitty;
+#[cfg(feature = "images")]
 mod image_sixel;
 #[cfg(feature = "images")]
 mod image_store;

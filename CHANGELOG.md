@@ -2,6 +2,7 @@
 
 ## main
 
+- Add Kitty graphics input: a program in a pane can show PNG, RGB and RGBA images, which a terminal with SIXEL draws and another terminal shows as text
 - Fix read-only clients that could run commands: `#()` in a format of a read-only client runs nothing, and a `NAME=value` line of a read-only control client sets no variable
 - Fix output of a pane that could stop or block the server: the return from the alternate screen after a resize, a repeat sequence after a resize, and thousands of colour queries at once
 - Fix C1 control characters in the text of a pane, a title or a link: they do not go to your terminal, where they could write over another pane

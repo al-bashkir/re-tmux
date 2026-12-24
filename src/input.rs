@@ -180,6 +180,10 @@ pub struct input_ctx {
 
     /// All input received since we were last in the ground state. Sent to control clients on connection.
     since_ground: Vec<u8>,
+
+    /// The Kitty images of the program: made at its first command, gone with the parser.
+    #[cfg(feature = "images")]
+    kitty: Option<crate::image_kitty::KittyRef>,
 }
 
 impl input_ctx {
@@ -1127,6 +1131,8 @@ pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
         requests: BTreeSet::new(),
         request_timer: Timer::new(),
         since_ground: Vec::new(),
+        #[cfg(feature = "images")]
+        kitty: None,
     });
 
     // Only a pane asks the terminal of a client for something (a request), so only a pane has a
@@ -2870,7 +2876,7 @@ fn input_dcs_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: 
                 let image = sixel_parse(data, p2, xpixel, ypixel, limits.size)
                     .and_then(|si| sixel_to_image(&si, &limits));
                 if let Some(image) = image {
-                    image_write(sctx, &image, ictx.cell.cell.bg as _);
+                    image_write(sctx, &image, ictx.cell.cell.bg as _, false);
                 }
             }
         }
@@ -3006,11 +3012,25 @@ fn input_exit_apc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
 
 /// APC terminator (ST) received, with the string that was collected: it is the title, except for
 /// a command of the Kitty graphics protocol.
-fn input_apc_bytes(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
+#[cfg_attr(not(feature = "images"), expect(clippy::needless_pass_by_ref_mut))]
+fn input_apc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
     log_debug!("input_exit_apc: \"{}\"", _b(title));
 
-    // The protocol has no input side yet: a command of a pane is dropped.
-    if cfg!(feature = "images") && ictx.pane().is_some() && title.len() > 1 && title[0] == b'G' {
+    #[cfg(feature = "images")]
+    if let Some(pane) = ictx.pane()
+        && let [b'G', command @ ..] = title
+        && !command.is_empty()
+    {
+        use crate::image_kitty::{kitty_parse_input, kitty_state_new};
+
+        let pixels = pane_window_id(pane)
+            .and_then(window_size_id)
+            .map_or((0, 0), |(_, _, xpixel, ypixel)| (xpixel, ypixel));
+        let state = ictx.kitty.get_or_insert_with(kitty_state_new);
+        let bg = ictx.cell.cell.bg as _;
+        if let Some(reply) = kitty_parse_input(state, sctx, pixels, bg, command) {
+            input_queue_reply(ictx, reply);
+        }
         return;
     }
     input_set_title(ictx, sctx, title);

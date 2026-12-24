@@ -660,7 +660,7 @@ fn grid_free_line(gd: &mut grid, py: c_uint) {
 
 /// Free the images of lines that are about to be dropped.
 #[cfg(feature = "images")]
-fn grid_free_images(gd: &mut grid, lines: std::ops::Range<usize>) {
+pub(crate) fn grid_free_images(gd: &mut grid, lines: std::ops::Range<usize>) {
     if gd.images.is_none() {
         return;
     }
