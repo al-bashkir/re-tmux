@@ -3,6 +3,8 @@
 ## main
 
 - Add Kitty graphics: a program in a pane can show PNG, RGB and RGBA images, which a terminal with Kitty graphics or SIXEL draws and another terminal shows as text
+- Add the flags `-s` and `-o` to `wait-for -E`: `-s` prints every event until the client exits, and `-o` is a format of what to print
+- Add `{best}` and `{exact}` in targets: `{best}vim` takes the current, else the last used, else the first window when more than one matches, and `{exact}` is the same as `=`
 
 ## 0.5.2 - 2026-12-24
 
