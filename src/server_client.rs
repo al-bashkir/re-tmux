@@ -3380,7 +3380,7 @@ pub fn server_client_reset_state(c: ClientId) {
                     }
 
                     // The cursor must not be under a floating pane. The ranges are in window
-                    // positions (differences.md).
+                    // positions; C looks for the position in the view.
                     let r = window_visible_ranges_id(wp, wcx as u32, wcy as u32, 1, None);
                     if !window_position_is_visible(Some(&r), wcx as u32) {
                         cursor = false;
