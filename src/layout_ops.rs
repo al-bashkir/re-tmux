@@ -1000,10 +1000,10 @@ pub fn split_floating_geometry(
         }
     }
 
-    if new.sx < PANE_MINIMUM
-        || new.sy < PANE_MINIMUM
-        || old.sx < PANE_MINIMUM
-        || old.sy < PANE_MINIMUM
+    // A size can be negative here (C compares it unsigned, so it passes as a very large one).
+    if [new.sx, new.sy, old.sx, old.sy]
+        .iter()
+        .any(|&size| (size as i32) < PANE_MINIMUM as i32)
     {
         return Err("no space for a new pane");
     }

@@ -5706,17 +5706,28 @@ impl window_copy_mode_data {
 
     /// Place the cursor after a search found a match (the cursor is on it): with emacs keys the
     /// search down puts it just after the mark; the search up puts it at the beginning of the
-    /// mark.
-    fn search_place_cursor(&mut self, gd: &grid, down: bool, emacs: bool, wrapflag: bool) {
+    /// mark. It gives true if the place after the mark is the line below the view: the cursor is
+    /// on the last row then, and the caller moves the view down by one line.
+    fn search_place_cursor(&mut self, gd: &grid, down: bool, emacs: bool, wrapflag: bool) -> bool {
         let mut fx = self.cx;
         let mut fy = gd.hsize - self.oy + self.cy;
+        let mut below = false;
 
         if down {
             // When in Emacs mode, position the cursor just after the mark.
             if emacs {
                 self.move_after_search_mark(gd, &mut fx, &mut fy, wrapflag);
+                // The wrap went from the last cell of the grid to the first one. If the view does
+                // not show that one, the cursor is after the last column.
+                if fy < gd.hsize - self.oy {
+                    (fx, fy) = (gd.sx, gd.hsize + gd.sy - 1);
+                }
                 self.cx = fx;
                 self.cy = fy + self.oy - gd.hsize;
+                below = self.cy == gd.sy;
+                if below {
+                    self.cy -= 1;
+                }
             }
         } else if let Some(start) = self.search_mark_at(gd, fx, fy) {
             // When searching backward, position the cursor at the beginning of the mark.
@@ -5733,6 +5744,7 @@ impl window_copy_mode_data {
                 window_copy_move_left(gd, &mut fx, &mut fy, false);
             }
         }
+        below
     }
 }
 
@@ -5828,9 +5840,12 @@ pub fn window_copy_search(id: ModeId, direction: i32, mut regex: i32) -> bool {
             window_copy_search_jump(id, what, fx, fy, endline, wrapflag);
         }
 
-        window_copy_with(id, |data, gd| {
-            data.search_place_cursor(gd, down, emacs, wrapflag);
+        let below = window_copy_with(id, |data, gd| {
+            data.search_place_cursor(gd, down, emacs, wrapflag)
         });
+        if below == Some(true) {
+            window_copy_scroll_up(id, 1);
+        }
     }
     window_copy_redraw_screen(id);
 
@@ -8369,16 +8384,16 @@ mod tests {
         d.cx = 3;
         assert_eq!(d.search_again_from(&gd, false), None);
         // Down with emacs keys: just after the mark. With vi keys: it stays.
-        d.search_place_cursor(&gd, true, false, false);
+        assert!(!d.search_place_cursor(&gd, true, false, false));
         assert_eq!((d.cx, d.cy), (3, 0));
-        d.search_place_cursor(&gd, true, true, false);
+        assert!(!d.search_place_cursor(&gd, true, true, false));
         assert_eq!((d.cx, d.cy), (5, 0));
         // Up: the start of the mark.
         d.cx = 4;
-        d.search_place_cursor(&gd, false, true, false);
+        assert!(!d.search_place_cursor(&gd, false, true, false));
         assert_eq!((d.cx, d.cy), (3, 0));
         d.cx = 1;
-        d.search_place_cursor(&gd, false, false, false);
+        assert!(!d.search_place_cursor(&gd, false, false, false));
         assert_eq!((d.cx, d.cy), (0, 0));
     }
 

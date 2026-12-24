@@ -175,6 +175,18 @@ pub fn cmd_send_keys_inject_string(
     after
 }
 
+/// True if the client is there and is read-only.
+fn cmd_client_read_only(c: Option<ClientId>) -> bool {
+    c.and_then(client_flags_and_session)
+        .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY))
+}
+
+/// True if the client that runs the command of an item is read-only. An item of the global queue
+/// has no client of its own (its client is only the best one), so it is not.
+pub(super) fn cmd_issuer_read_only(item: CmdqItemId) -> bool {
+    cmd_client_read_only(cmdq_get_client_id(item)) && cmdq_running_in(None) != Some(item)
+}
+
 fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     let target = cmdq_get_target_id(item);
@@ -193,13 +205,9 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     // A read-only client must not send keys: check the client that runs the command as well
     // as the target client (with -c or the best client they are not the same).
-    let readonly = |c: Option<ClientId>| {
-        c.and_then(client_flags_and_session)
-            .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY))
-    };
     let issuer = cmdq_get_client_id(item);
-    let issuer_readonly = readonly(issuer);
-    if (issuer_readonly || readonly(tc)) && !args.has(b'X') {
+    let issuer_readonly = cmd_client_read_only(issuer);
+    if (issuer_readonly || cmd_client_read_only(tc)) && !args.has(b'X') {
         cmdq_error_id!(item, "client is read-only");
         return cmd_retval::CMD_RETURN_ERROR;
     }
@@ -231,7 +239,9 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         // The mode refuses the copy commands for a read-only client: give it the issuer then.
         let c = if issuer_readonly { issuer } else { tc };
         // The mouse event is the local copy, which the mode reads for this call only.
-        window_mode_command_id(mode, c, target.s, target.wl, args, m.valid.then_some(&m));
+        window_pane_keep_through(wp, cmd_issuer_read_only(item), || {
+            window_mode_command_id(mode, c, target.s, target.wl, args, m.valid.then_some(&m));
+        });
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 

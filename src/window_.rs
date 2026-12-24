@@ -2712,6 +2712,27 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
     events_fire("pane-resized", ep);
 }
 
+/// Run `f`, a command on the modes of a pane. For a read-only client the modes have no kill flag
+/// while it runs, so a mode that it ends leaves the pane. A mode that stays gets its flag back.
+pub fn window_pane_keep_through<R>(id: PaneId, read_only: bool, f: impl FnOnce() -> R) -> R {
+    if !read_only {
+        return f();
+    }
+    let held: Vec<ModeId> = window_pane_mode_ids(id)
+        .into_iter()
+        .filter(|&mode| with_state(|st| st.modes.with_any(mode, |wme| wme.kill)) == Some(true))
+        .collect();
+    for &mode in &held {
+        window_mode_set_kill(mode, false);
+    }
+    let result = f();
+    // A mode that is gone, also with its pane, changes nothing.
+    for mode in held {
+        window_mode_set_kill(mode, true);
+    }
+    result
+}
+
 /// Put a pane in a mode, or make a mode of the pane the first one. The result is 0 if the pane is
 /// in the mode now, and 1 if it was in the mode already (the first one), or the mode cannot start,
 /// or the pane is gone. A mode that does not stack (`WINDOW_MODE_NO_STACK`) first leaves the mode
