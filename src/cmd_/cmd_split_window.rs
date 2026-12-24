@@ -140,7 +140,11 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             window_unzoom_id(w, true);
         }
         flags |= spawn_flags::SPAWN_SPLIT;
+        // A zoom that stays hides the floating cell of the pane in its saved cell.
         layout_pane_is_floating(wp)
+            || layout_pane_saved_cell(wp)
+                .and_then(|(w, lc)| layout_cell_flags(w, lc))
+                .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
     };
 
     if args.has(b'O') {

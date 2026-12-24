@@ -197,4 +197,14 @@ run swap-pane -d -s "$top" -t "$other"
 [ "$(run display -p -t "$top" '#{pane_z}')" = 0 ] ||
     fail 'always-on-top lost across windows'
 
+# split-window on a zoomed floating pane, from under a pane over the zoom,
+# makes a floating pane.
+run new-window
+F=$(run new-pane -dPF '#{pane_id}' '') || exit 1
+run resize-pane -Z -t "$F"
+run new-pane -A ''
+check "$F" '#{window_zoomed_flag}:#{pane_zoomed_flag}' '1:1'
+S=$(run split-window -dPF '#{pane_id}' -t "$F" '') || exit 1
+check "$S" '#{pane_floating_flag}' 1
+
 exit 0
