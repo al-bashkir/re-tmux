@@ -12,10 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
-// The SIXEL path does not place images in the grid yet.
-#![cfg_attr(not(test), expect(dead_code))]
 
-//! Image placements in a grid (C: image-grid.c, without the drawing).
+//! Image placements in a grid (C: image-grid.c, without the drawing on a terminal).
 //!
 //! A grid has the placements of images. A placement is a number of spans, each a run of cells of
 //! one image row on one grid line. A grid line has its spans in the drawing order. A line holds
@@ -27,8 +25,9 @@ use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
 use crate::image_store::{
-    Image, ImageRef, ImageStore, ImageType, image_get_pixel_area, image_touch,
+    Image, ImageRect, ImageRef, ImageStore, ImageType, image_get_pixel_area, image_touch,
 };
+use crate::screen_redraw::redraw_damage_window;
 use crate::server_state::with_image_store_mut;
 use crate::*;
 
@@ -208,6 +207,7 @@ fn image_store_prune(gd: &grid) {
 }
 
 /// Add a source rectangle at absolute grid coordinates.
+#[cfg_attr(not(test), expect(dead_code))] // Only the Kitty protocol removes or asks by ID.
 #[expect(clippy::too_many_arguments)]
 pub fn image_grid_add(
     gd: &mut grid,
@@ -301,6 +301,7 @@ pub fn image_grid_overwrite(gd: &grid, x: u32, y: u32, sx: u32, sy: u32) {
 }
 
 /// Does a placement have a span in the visible cells?
+#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 fn image_placement_visible(gd: &grid, placement: &Rc<Placement>) -> bool {
     (gd.hsize..gd.hsize + gd.sy).any(|row| {
         line_at(gd, row).is_some_and(|line| {
@@ -339,6 +340,7 @@ fn image_remove_if(store: &RefCell<GridImages>, test: impl Fn(&Rc<Placement>) ->
 }
 
 /// Does the grid have a placement of the image?
+#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_grid_has_image(gd: &grid, id: u32) -> bool {
     gd.images
         .as_ref()
@@ -346,6 +348,7 @@ pub fn image_grid_has_image(gd: &grid, id: u32) -> bool {
 }
 
 /// Remove all placements of an image from a grid.
+#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_grid_clear(gd: &grid, id: u32) -> u32 {
     gd.images
         .as_ref()
@@ -353,6 +356,7 @@ pub fn image_grid_clear(gd: &grid, id: u32) -> u32 {
 }
 
 /// Remove the placements of a type that have a visible span.
+#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_grid_clear_visible(gd: &grid, type_: ImageType) -> u32 {
     gd.images.as_ref().map_or(0, |store| {
         image_remove_if(store, |p| {
@@ -860,6 +864,179 @@ pub fn image_grid_get_at(gd: &grid, x: u32, y: u32) -> ImageAt {
     let im = Rc::clone(&span.placement.image);
     image_touch(&im);
     ImageAt::Image(im, span.source_x + x - span.x, span.source_y)
+}
+
+/// The parts of the images on line `y` of the grid that show in the columns `px` to `px + nx`, in
+/// the drawing order, for a draw at `atx`,`aty` of the terminal.
+pub fn image_grid_line_rects(
+    gd: &grid,
+    y: u32,
+    px: u32,
+    nx: u32,
+    atx: u32,
+    aty: u32,
+) -> Vec<ImageRect> {
+    let Some(line) = line_at(gd, y) else {
+        return Vec::new();
+    };
+    let end = px.saturating_add(nx);
+    line.borrow()
+        .spans
+        .iter()
+        .filter_map(|span| {
+            let start = span.x.max(px);
+            if start >= end || span.end() <= px {
+                return None;
+            }
+            Some(ImageRect {
+                image: Rc::clone(&span.placement.image),
+                sx: span.end().min(end) - start,
+                sy: 1,
+                src_x: span.source_x + start - span.x,
+                src_y: span.source_y,
+                dst_x: atx + start - px,
+                dst_y: aty,
+            })
+        })
+        .collect()
+}
+
+/// Record damage of the window of a pane for an area of its screen that has images.
+pub fn image_redraw_area(ctx: &screen_write_ctx, x: u32, y: u32, sx: u32, sy: u32) {
+    let Some(id) = ctx.pane else {
+        return;
+    };
+    let gd = ctx.screen().grid();
+    if !image_grid_area_has_images(gd, x, gd.hsize + y, sx, sy) {
+        return;
+    }
+    let Some((Some(w), xoff, yoff)) =
+        with_state(|st| st.panes.with_any(id, |p| (p.window_id, p.xoff, p.yoff)))
+    else {
+        return;
+    };
+    // C adds in u_int: a rectangle that starts left of or above the window records no damage.
+    redraw_damage_window(
+        w,
+        (xoff as u32).wrapping_add(x),
+        (yoff as u32).wrapping_add(y),
+        sx,
+        sy,
+    );
+}
+
+/// Record damage for all visible images of the screen.
+pub fn image_redraw_all(ctx: &screen_write_ctx) {
+    let gd = ctx.screen().grid();
+    if gd.images.is_none() {
+        return;
+    }
+    image_redraw_area(ctx, 0, 0, gd.sx, gd.sy);
+}
+
+/// Record damage for the images in the scroll region, before it scrolls.
+pub fn image_redraw_scroll(ctx: &screen_write_ctx) {
+    let s = ctx.screen();
+    let gd = s.grid();
+    if ctx.pane.is_none() || gd.images.is_none() {
+        return;
+    }
+    let (rupper, rlower, hsize) = (s.rupper, s.rlower, gd.hsize);
+    let (sx, sy) = (gd.sx, rlower - rupper + 1);
+    if !image_grid_area_has_images(gd, 0, hsize + rupper, sx, sy) {
+        return;
+    }
+    image_grid_mark_scroll(gd, hsize + rupper, hsize + rlower);
+    image_redraw_area(ctx, 0, rupper, sx, sy);
+}
+
+/// Redraw the images under changed cells, and for output of the program remove the SIXEL images
+/// that the cells overwrite.
+pub fn image_damage_screen(ctx: &mut screen_write_ctx, x: u32, y: u32, sx: u32, sy: u32) {
+    if ctx.screen().grid().images.is_none() {
+        return;
+    }
+    image_redraw_area(ctx, x, y, sx, sy);
+    if ctx.flags & SCREEN_WRITE_INPUT != 0 {
+        let gd = ctx.screen().grid();
+        image_grid_overwrite(gd, x, gd.hsize + y, sx, sy);
+    }
+}
+
+/// Place an image at the cursor, and move the cursor past it.
+pub fn image_write(ctx: &mut screen_write_ctx, im: &ImageRef, bg: u32) {
+    ctx.flush();
+    let s = ctx.screen();
+    let (cx, mut cy) = (s.cx, s.cy);
+    let (screen_sx, screen_sy) = (s.grid().sx, s.grid().sy);
+    let (rupper, rlower) = (s.rupper, s.rlower);
+
+    let ig = im.geom;
+    let sx = ig.sx.min(screen_sx.saturating_sub(cx));
+    let mut sy = ig.sy;
+    if sx == 0 {
+        return;
+    }
+
+    // Kitty moves to the last image row; SIXEL advances past it.
+    let mut cursor_rows = sy;
+    if im.type_ == ImageType::Kitty {
+        cursor_rows -= 1;
+    }
+
+    // Scroll for an image that moves the cursor past the end of the screen.
+    let mut origin_y = 0;
+    if screen_sy.saturating_sub(cy) <= cursor_rows {
+        let lines = cursor_rows - screen_sy.saturating_sub(cy) + 1;
+        let region_height = rlower - rupper + 1;
+
+        let mut remaining = lines;
+        while remaining > 0 {
+            let n = remaining.min(region_height);
+            ctx.scrollup(n, bg);
+            remaining -= n;
+        }
+
+        if lines > cy {
+            origin_y = lines - cy;
+            ctx.cursormove(-1, 0, 0);
+        } else {
+            ctx.cursormove(-1, (cy - lines) as i32, 0);
+        }
+        cy = ctx.screen().cy;
+        sy = sy.saturating_sub(origin_y);
+        cursor_rows = cursor_rows.saturating_sub(origin_y);
+    }
+
+    let gd = ctx.screen_mut().grid_mut();
+    let placement = image_placement_create(gd, im);
+    if sx < ig.sx {
+        placement.x.set(cx);
+        placement.recover_from.set(sx);
+    }
+
+    // Attach the rows that scrolled into the available history, then the visible rows.
+    let history = origin_y.min(gd.hsize);
+    for y in 0..history {
+        if let Some(line) = image_line_get(gd, gd.hsize - history + y) {
+            image_add_row(&line, &placement, cx, origin_y - history + y, sx);
+        }
+    }
+    for y in 0..sy {
+        if let Some(line) = image_line_get(gd, gd.hsize + cy + y) {
+            image_add_row(&line, &placement, cx, origin_y + y, sx);
+        }
+    }
+
+    // Schedule a redraw and move the cursor.
+    image_store_prune(gd);
+    image_redraw_area(ctx, cx, cy, sx, sy);
+    let cursor_x = if im.type_ == ImageType::Kitty {
+        cx + sx
+    } else {
+        0
+    };
+    ctx.cursormove(cursor_x as i32, (cy + cursor_rows) as i32, 0);
 }
 
 #[cfg(test)]

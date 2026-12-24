@@ -41,7 +41,8 @@ fail()
 	printf '\033\\'
 } >"$D/image"
 
-$TMUX new -d -x60 -y20 'sleep 100' \; set -g status off \; set -g window-size manual ||
+$TMUX new -d -x60 -y20 'sleep 100' \; set -g status off \; set -g window-size manual \; \
+	set -as terminal-features ',*:kittygraphics@' ||
 	exit 1
 $TMUX2 new -d -x60 -y20 "env TERM=xterm-256color $TMUX -T sixel attach" \; \
 	set -g status off || exit 1
@@ -63,6 +64,10 @@ show()
 	[ "$($TMUX display -p -t "$pane" '#{pane_left},#{pane_top}')" = "$1,$2" ] ||
 		fail "place of the pane at $1,$2"
 	: >"$D/go"
+	# The new image records no damage for a pane that starts outside the window: a full redraw
+	# draws it.
+	wait_for_output done sh -c "$TMUX capture-pane -p -t '$pane' | grep -o done" || exit 1
+	$TMUX refresh-client -t "$($TMUX list-clients -F '#{client_name}')" || fail "refresh-client"
 	wait_until has "q\"1;1;$3;$4" ||
 		fail "pane at $1,$2: no image of $3x$4: $(grep -ao 'q"[0-9;]*' "$D/out")"
 }
@@ -80,10 +85,10 @@ gone
 
 # Over the left edge: the right part of the image, at the first column.
 show -5 3 80 192
-# Only the green half is left.
-! has '#1!' && has '#2!80~' || fail "not the right half"
-# The cursor goes down 3 rows from the home position: it stays in column 0.
-grep -aq "$(printf '\033\\[3B\033P')" "$D/out" ||
+# Only the green half is left: register 1 is green, register 0 (red) draws nothing.
+! has '#0!' && has '#1;2;0;100;0#1!80~' || fail "not the right half"
+# The cursor goes to the row from column 0: it stays in column 0.
+grep -aq "$(printf '\033\\[4d\033P')" "$D/out" ||
 	fail "not at column 0: $(grep -ao '.\{0,40\}q"1;1;80' "$D/out" | cat -v)"
 gone
 show -2 3 128 192

@@ -36,6 +36,7 @@
 #![deny(unsafe_code)]
 
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use crate::options_::options_global_number;
 use crate::*;
@@ -544,17 +545,37 @@ fn screen_write_has_collected(s: &screen) -> bool {
 /// Can the output of the pane be batched? Not on an alternate screen that had synchronized
 /// output: that program says itself when to draw.
 fn screen_write_can_batch(id: PaneId) -> bool {
+    #[cfg(feature = "images")]
+    if screen_write_images_need_draw(id) {
+        return false;
+    }
     let can = with_state(|st| {
         st.panes.with_any(id, |wp| {
-            // Images are drawn at once: a later redraw of the collected lines would cover them.
-            #[cfg(feature = "images")]
-            if wp.base.images.as_deref().is_some_and(|l| !l.is_empty()) {
-                return false;
-            }
             wp.base.saved_grid.is_none() || !wp.flags.intersects(window_pane_flags::PANE_SYNCSEEN)
         })
     });
     can == Some(true)
+}
+
+/// Has the pane a grid with images, and images or damage to draw? Then its output is not batched:
+/// a later draw of the collected lines would cover the images.
+#[cfg(feature = "images")]
+fn screen_write_images_need_draw(id: PaneId) -> bool {
+    let images = with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            let gd = wp.base.grid();
+            gd.images.as_ref()?;
+            Some((wp.window_id, crate::image_grid::image_grid_has_images(gd)))
+        })
+    })
+    .flatten();
+    let Some((w, has_images)) = images else {
+        return false;
+    };
+    has_images
+        || w.is_some_and(|w| {
+            with_state(|st| st.windows.with_any(w, |win| !win.damage.is_empty())) == Some(true)
+        })
 }
 
 /// Draw what is batched now. A pane in sync mode keeps it until the update ends.
@@ -661,22 +682,6 @@ pub fn screen_write_collect_redraw_lines(id: PaneId, py: u32, ny: u32) {
 /// Record the lines `py` to `py + ny` of a pane as damage of its window (nothing happens if the
 /// pane is gone).
 pub fn screen_write_damage_lines(id: PaneId, py: u32, ny: u32) {
-    // A pane with images is drawn in full: its images are sent with the redraw of the pane, and
-    // not also by the writes that follow.
-    #[cfg(feature = "images")]
-    if with_state(|st| {
-        st.panes.with_mut_any(id, |p| {
-            let has = |l: &crate::image_::ImageList| l.as_deref().is_some_and(|l| !l.is_empty());
-            let images = has(&p.base.images) || has(&p.base.saved_images);
-            if images {
-                p.flags |= window_pane_flags::PANE_REDRAW;
-            }
-            images
-        })
-    }) == Some(true)
-    {
-        return;
-    }
     let Some((w, xoff, yoff, sx)) = with_state(|st| {
         st.panes
             .with_any(id, |p| (p.window_id, p.xoff, p.yoff, p.sx))
@@ -954,7 +959,7 @@ impl screen_write_ctx<'_> {
     }
 
     /// Flush before an operation that cannot be collected.
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         self.collect_end();
         self.collect_flush(0, "screen_write_flush");
         if let Some(id) = self.pane {
@@ -1784,24 +1789,15 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        #[cfg(feature = "images")]
-        {
-            let s = self.screen_mut();
-            let cy = s.cy;
-            if crate::image_::image_check_line(&mut s.images, cy, 1) {
-                self.pane_redraw();
-            }
-        }
-
         self.initctx(&mut ttyctx, 0, 1);
         ttyctx.bg = bg;
 
-        let s = self.screen_mut();
-        let (cx, cy) = (s.cx, s.cy);
-        let gd = s.grid_mut();
-        screen_write_clear_padding(gd, cx, cy);
-        screen_write_clear_padding(gd, sx - nx, cy);
-        grid_view_insert_cells(gd, cx, cy, nx, bg);
+        let (cx, cy) = self.cursor();
+        #[cfg(feature = "images")]
+        crate::image_grid::image_redraw_area(self, 0, cy, sx, 1);
+        self.clear_padding(cx, cy);
+        self.clear_padding(sx - nx, cy);
+        grid_view_insert_cells(self.screen_mut().grid_mut(), cx, cy, nx, bg);
 
         self.collect_flush(0, "screen_write_insertcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
@@ -1829,24 +1825,15 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        #[cfg(feature = "images")]
-        {
-            let s = self.screen_mut();
-            let cy = s.cy;
-            if crate::image_::image_check_line(&mut s.images, cy, 1) {
-                self.pane_redraw();
-            }
-        }
-
         self.initctx(&mut ttyctx, 0, 1);
         ttyctx.bg = bg;
 
-        let s = self.screen_mut();
-        let (cx, cy) = (s.cx, s.cy);
-        let gd = s.grid_mut();
-        screen_write_clear_padding(gd, cx, cy);
-        screen_write_clear_padding(gd, cx + nx, cy);
-        grid_view_delete_cells(gd, cx, cy, nx, bg);
+        let (cx, cy) = self.cursor();
+        #[cfg(feature = "images")]
+        crate::image_grid::image_redraw_area(self, 0, cy, sx, 1);
+        self.clear_padding(cx, cy);
+        self.clear_padding(cx + nx, cy);
+        grid_view_delete_cells(self.screen_mut().grid_mut(), cx, cy, nx, bg);
 
         self.collect_flush(0, "screen_write_deletecharacter");
         ttyctx.data = tty_ctx_data::N(nx);
@@ -1874,24 +1861,15 @@ impl screen_write_ctx<'_> {
             return;
         }
 
-        #[cfg(feature = "images")]
-        {
-            let s = self.screen_mut();
-            let cy = s.cy;
-            if crate::image_::image_check_line(&mut s.images, cy, 1) {
-                self.pane_redraw();
-            }
-        }
-
         self.initctx(&mut ttyctx, 0, 1);
         ttyctx.bg = bg;
 
-        let s = self.screen_mut();
-        let (cx, cy) = (s.cx, s.cy);
-        let gd = s.grid_mut();
-        screen_write_clear_padding(gd, cx, cy);
-        screen_write_clear_padding(gd, cx + nx, cy);
-        grid_view_clear(gd, cx, cy, nx, 1, bg);
+        let (cx, cy) = self.cursor();
+        #[cfg(feature = "images")]
+        crate::image_grid::image_redraw_area(self, cx, cy, nx, 1);
+        self.clear_padding(cx, cy);
+        self.clear_padding(cx + nx, cy);
+        grid_view_clear(self.screen_mut().grid_mut(), cx, cy, nx, 1, bg);
 
         self.collect_flush(0, "screen_write_clearcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
@@ -1906,15 +1884,6 @@ impl screen_write_ctx<'_> {
 
         if ny == 0 {
             ny = 1;
-        }
-
-        #[cfg(feature = "images")]
-        {
-            let s = self.screen_mut();
-            let (cy, sy) = (s.cy, s.grid().sy);
-            if crate::image_::image_check_line(&mut s.images, cy, sy - cy) {
-                self.pane_redraw();
-            }
         }
 
         let s = self.screen();
@@ -1932,6 +1901,12 @@ impl screen_write_ctx<'_> {
 
         self.initctx(&mut ttyctx, 1, 1);
         ttyctx.bg = bg;
+
+        #[cfg(feature = "images")]
+        {
+            let (sx, _) = self.size();
+            crate::image_grid::image_redraw_area(self, 0, cy, sx, rlower + 1 - cy);
+        }
 
         grid_view_insert_lines_region(self.screen_mut().grid_mut(), rlower, cy, ny, bg);
 
@@ -1954,16 +1929,6 @@ impl screen_write_ctx<'_> {
             ny = 1;
         }
 
-        #[cfg(feature = "images")]
-        {
-            let (_, sy) = self.size();
-            let s = self.screen_mut();
-            let cy = s.cy;
-            if crate::image_::image_check_line(&mut s.images, cy, sy - cy) {
-                self.pane_redraw();
-            }
-        }
-
         let s = self.screen();
         let (cy, rupper, rlower) = (s.cy, s.rupper, s.rlower);
         if cy < rupper || cy > rlower {
@@ -1979,6 +1944,12 @@ impl screen_write_ctx<'_> {
 
         self.initctx(&mut ttyctx, 1, 1);
         ttyctx.bg = bg;
+
+        #[cfg(feature = "images")]
+        {
+            let (sx, _) = self.size();
+            crate::image_grid::image_redraw_area(self, 0, cy, sx, rlower + 1 - cy);
+        }
 
         grid_view_delete_lines_region(self.screen_mut().grid_mut(), rlower, cy, ny, bg);
 
@@ -2002,16 +1973,16 @@ impl screen_write_ctx<'_> {
         let y = gd.hsize + cy;
         let gl = grid_get_line(gd, y);
         if gl.cellsize == 0 && COLOUR_DEFAULT(bg as i32) {
+            #[cfg(feature = "images")]
+            if !crate::image_grid::image_grid_line_has_images(gl) {
+                return;
+            }
+            #[cfg(not(feature = "images"))]
             return;
         }
 
         #[cfg(feature = "images")]
-        {
-            let s = self.screen_mut();
-            if crate::image_::image_check_line(&mut s.images, cy, 1) {
-                self.pane_redraw();
-            }
-        }
+        crate::image_grid::image_redraw_area(self, 0, cy, sx, 1);
 
         let s = self.screen_mut();
         let gd = s.grid_mut();
@@ -2058,20 +2029,19 @@ impl screen_write_ctx<'_> {
         // Nothing to clear, but the line does not wrap any more.
         if cx >= gl.cellsize as u32 && COLOUR_DEFAULT(bg as i32) {
             gl.flags &= !grid_line_flag::WRAPPED;
+            #[cfg(feature = "images")]
+            if !crate::image_grid::image_grid_area_has_images(s.grid(), cx, y, sx - cx, 1) {
+                return;
+            }
+            #[cfg(not(feature = "images"))]
             return;
         }
 
         #[cfg(feature = "images")]
-        {
-            let s = self.screen_mut();
-            if crate::image_::image_check_line(&mut s.images, cy, 1) {
-                self.pane_redraw();
-            }
-        }
+        crate::image_grid::image_redraw_area(self, cx, cy, sx - cx, 1);
 
-        let gd = self.screen_mut().grid_mut();
-        screen_write_clear_padding(gd, cx, cy);
-        grid_view_clear(gd, cx, cy, sx - cx, 1, bg);
+        self.clear_padding(cx, cy);
+        grid_view_clear(self.screen_mut().grid_mut(), cx, cy, sx - cx, 1, bg);
 
         self.collect_line_clear(cx, cy, sx - cx, bg);
     }
@@ -2087,19 +2057,13 @@ impl screen_write_ctx<'_> {
         }
 
         #[cfg(feature = "images")]
-        {
-            let s = self.screen_mut();
-            if crate::image_::image_check_line(&mut s.images, cy, 1) {
-                self.pane_redraw();
-            }
-        }
+        crate::image_grid::image_redraw_area(self, 0, cy, cx + 1, 1);
 
-        let gd = self.screen_mut().grid_mut();
         if cx > sx - 1 {
-            grid_view_clear(gd, 0, cy, sx, 1, bg);
+            grid_view_clear(self.screen_mut().grid_mut(), 0, cy, sx, 1, bg);
         } else {
-            screen_write_clear_padding(gd, cx + 1, cy);
-            grid_view_clear(gd, 0, cy, cx + 1, 1, bg);
+            self.clear_padding(cx + 1, cy);
+            grid_view_clear(self.screen_mut().grid_mut(), 0, cy, cx + 1, 1, bg);
         }
 
         self.collect_line_clear(0, cy, cx + 1, bg);
@@ -2114,12 +2078,10 @@ impl screen_write_ctx<'_> {
         let mut gc = GRID_DEFAULT_CELL;
         utf8_set(&mut gc.data, b'E');
 
-        #[cfg(feature = "images")]
-        if crate::image_::image_free_all(&mut self.screen_mut().images) {
-            self.pane_redraw();
-        }
-
         let (sx, sy) = self.size();
+        #[cfg(feature = "images")]
+        crate::image_grid::image_damage_screen(self, 0, 0, sx, sy);
+
         let gd = self.screen_mut().grid_mut();
         for yy in 0..sy {
             for xx in 0..sx {
@@ -2148,9 +2110,7 @@ impl screen_write_ctx<'_> {
 
         if cy == rupper {
             #[cfg(feature = "images")]
-            if crate::image_::image_free_all(&mut self.screen_mut().images) {
-                self.pane_redraw();
-            }
+            crate::image_grid::image_redraw_scroll(self);
 
             grid_view_scroll_region_down(self.screen_mut().grid_mut(), rupper, rlower, bg);
             self.collect_flush(0, "screen_write_reverseindex");
@@ -2203,17 +2163,7 @@ impl screen_write_ctx<'_> {
         let (_, sy) = self.size();
         if cy == rlower {
             #[cfg(feature = "images")]
-            {
-                let images = &mut self.screen_mut().images;
-                let redraw = if rlower == sy - 1 {
-                    crate::image_::image_scroll_up(images, 1)
-                } else {
-                    crate::image_::image_check_line(images, rupper, rlower - rupper)
-                };
-                if redraw {
-                    self.pane_redraw();
-                }
-            }
+            crate::image_grid::image_redraw_scroll(self);
             grid_view_scroll_region_up(self.screen_mut().grid_mut(), rupper, rlower, bg);
             self.collect_scroll(bg);
         } else if cy < sy - 1 {
@@ -2237,9 +2187,7 @@ impl screen_write_ctx<'_> {
         }
 
         #[cfg(feature = "images")]
-        if crate::image_::image_scroll_up(&mut self.screen_mut().images, lines) {
-            self.pane_redraw();
-        }
+        crate::image_grid::image_redraw_scroll(self);
 
         for _ in 0..lines {
             grid_view_scroll_region_up(self.screen_mut().grid_mut(), rupper, rlower, bg);
@@ -2263,9 +2211,7 @@ impl screen_write_ctx<'_> {
         }
 
         #[cfg(feature = "images")]
-        if crate::image_::image_free_all(&mut self.screen_mut().images) {
-            self.pane_redraw();
-        }
+        crate::image_grid::image_redraw_scroll(self);
 
         for _ in 0..lines {
             grid_view_scroll_region_down(self.screen_mut().grid_mut(), rupper, rlower, bg);
@@ -2283,13 +2229,16 @@ impl screen_write_ctx<'_> {
         let (sx, sy) = self.size();
         let (cx, cy) = self.cursor();
 
-        #[cfg(feature = "images")]
-        if crate::image_::image_check_line(&mut self.screen_mut().images, cy, sy - cy) {
-            self.pane_redraw();
-        }
-
         self.initctx(&mut ttyctx, 1, 1);
         ttyctx.bg = bg;
+
+        #[cfg(feature = "images")]
+        {
+            if cx < sx {
+                crate::image_grid::image_redraw_area(self, cx, cy, sx - cx, 1);
+            }
+            crate::image_grid::image_redraw_area(self, 0, cy + 1, sx, sy - (cy + 1));
+        }
 
         // Scroll into history if it is enabled and clearing entire screen.
         if cx == 0
@@ -2299,11 +2248,11 @@ impl screen_write_ctx<'_> {
         {
             grid_view_clear_history(self.screen_mut().grid_mut(), bg);
         } else {
-            let gd = self.screen_mut().grid_mut();
             if cx < sx {
-                screen_write_clear_padding(gd, cx, cy);
-                grid_view_clear(gd, cx, cy, sx - cx, 1, bg);
+                self.clear_padding(cx, cy);
+                grid_view_clear(self.screen_mut().grid_mut(), cx, cy, sx - cx, 1, bg);
             }
+            let gd = self.screen_mut().grid_mut();
             grid_view_clear(gd, 0, cy + 1, sx, sy - (cy + 1), bg);
         }
 
@@ -2337,23 +2286,23 @@ impl screen_write_ctx<'_> {
         let (sx, _) = self.size();
         let (cx, cy) = self.cursor();
 
-        #[cfg(feature = "images")]
-        if crate::image_::image_check_line(&mut self.screen_mut().images, 0, cy + 1) {
-            self.pane_redraw();
-        }
-
         self.initctx(&mut ttyctx, 1, 1);
         ttyctx.bg = bg;
 
-        let gd = self.screen_mut().grid_mut();
+        #[cfg(feature = "images")]
+        {
+            crate::image_grid::image_redraw_area(self, 0, 0, sx, cy);
+            crate::image_grid::image_redraw_area(self, 0, cy, cx + 1, 1);
+        }
+
         if cy > 0 {
-            grid_view_clear(gd, 0, 0, sx, cy, bg);
+            grid_view_clear(self.screen_mut().grid_mut(), 0, 0, sx, cy, bg);
         }
         if cx > sx - 1 {
-            grid_view_clear(gd, 0, cy, sx, 1, bg);
+            grid_view_clear(self.screen_mut().grid_mut(), 0, cy, sx, 1, bg);
         } else {
-            screen_write_clear_padding(gd, cx + 1, cy);
-            grid_view_clear(gd, 0, cy, cx + 1, 1, bg);
+            self.clear_padding(cx + 1, cy);
+            grid_view_clear(self.screen_mut().grid_mut(), 0, cy, cx + 1, 1, bg);
         }
 
         self.collect_clear(0, cy);
@@ -2383,18 +2332,24 @@ impl screen_write_ctx<'_> {
         let mut ttyctx = tty_ctx::default();
         let (sx, sy) = self.size();
 
-        #[cfg(feature = "images")]
-        if crate::image_::image_free_all(&mut self.screen_mut().images) {
-            self.pane_redraw();
-        }
-
         self.initctx(&mut ttyctx, 1, 1);
         ttyctx.bg = bg;
+
+        #[cfg(feature = "images")]
+        crate::image_grid::image_redraw_all(self);
 
         // Scroll into history if it is enabled.
         if (self.screen().grid().flags & GRID_HISTORY != 0) && self.scroll_on_clear() {
             grid_view_clear_history(self.screen_mut().grid_mut(), bg);
         } else {
+            // A clear of the screen removes all its images, also those that a write keeps.
+            #[cfg(feature = "images")]
+            {
+                let gd = self.screen_mut().grid_mut();
+                for y in 0..sy {
+                    crate::image_grid::image_grid_free_line(gd, gd.hsize + y);
+                }
+            }
             grid_view_clear(self.screen_mut().grid_mut(), 0, 0, sx, sy, bg);
         }
 
@@ -2972,6 +2927,10 @@ impl screen_write_ctx<'_> {
                 if xx + gc.data.width as u32 > px + nx {
                     break;
                 }
+                #[cfg(feature = "images")]
+                if self.flags & SCREEN_WRITE_INPUT != 0 {
+                    crate::image_grid::image_damage_screen(self, scx, scy, 1, 1);
+                }
                 grid_view_set_cell(self.screen_mut().grid_mut(), scx, scy, &gc);
                 self.fast_copy_cell(&mut ttyctx, &visible, scx, gc);
                 ttyctx.ocx += 1;
@@ -3341,12 +3300,7 @@ impl screen_write_ctx<'_> {
             return false;
         };
         #[cfg(feature = "images")]
-        if self
-            .screen()
-            .images
-            .as_deref()
-            .is_some_and(|l| !l.is_empty())
-        {
+        if self.screen().grid().images.is_some() {
             return false;
         }
         self.screen().sel.is_none()
@@ -3669,15 +3623,16 @@ fn screen_write_clear_cell(gd: &mut grid, px: u32, py: u32) {
 
 /// If the cell at `px` is padding, it belongs to a tab or wide character that starts to its left
 /// and is about to be cut in two. Replace it and its padding with blank cells: a tab keeps its
-/// attributes, a wide character only its background. Gives true if cells were replaced.
-fn screen_write_clear_padding(gd: &mut grid, px: u32, py: u32) -> bool {
+/// attributes, a wide character only its background. None if no cell was replaced, else the
+/// cells of a wide character that were cleared (no cell for a tab).
+fn screen_write_clear_padding(gd: &mut grid, px: u32, py: u32) -> Option<Range<u32>> {
     let sx = gd.sx;
     if px >= sx {
-        return false;
+        return None;
     }
     let mut gc = grid_view_get_cell(gd, px, py);
     if !gc.flags.intersects(grid_flag::PADDING) {
-        return false;
+        return None;
     }
 
     // Find the leading cell.
@@ -3696,6 +3651,7 @@ fn screen_write_clear_padding(gd: &mut grid, px: u32, py: u32) -> bool {
         utf8_set(&mut blank.data, b' ');
         blank
     });
+    let first = xx;
     loop {
         match &blank {
             Some(blank) => grid_view_set_cell(gd, xx, py, blank),
@@ -3707,7 +3663,7 @@ fn screen_write_clear_padding(gd: &mut grid, px: u32, py: u32) -> bool {
                 .flags
                 .intersects(grid_flag::PADDING)
         {
-            return true;
+            return Some(if blank.is_some() { 0..0 } else { first..xx });
         }
     }
 }
@@ -3789,10 +3745,8 @@ impl screen_write_ctx<'_> {
 
         #[cfg(feature = "images")]
         {
-            check &= self.screen().images.as_deref().is_none_or(Vec::is_empty);
-            if crate::image_::image_check_area(&mut self.screen_mut().images, cx, cy, ci.used, 1) {
-                self.pane_redraw();
-            }
+            check &= self.screen().grid().images.is_none();
+            crate::image_grid::image_damage_screen(self, cx, cy, ci.used, 1);
         }
 
         // The line is looked up once, and the reference lives until the cursor moves: nothing in
@@ -3810,7 +3764,9 @@ impl screen_write_ctx<'_> {
         // Break up the tabs and wide characters that either end of the cells cuts, and clear
         // the parts of a wide character that are outside the cells.
         let end = cx + ci.used;
-        for px in [cx, end] {
+        // The cells that lose a wide character, for the damage of the images under them.
+        let mut cleared = [0..0, 0..0];
+        for (n, px) in [cx, end].into_iter().enumerate() {
             if px >= gd.sx {
                 continue;
             }
@@ -3828,7 +3784,7 @@ impl screen_write_ctx<'_> {
             }
             let ex = bx + u32::from(gc.data.width);
             check = false;
-            screen_write_clear_padding(gd, px, cy);
+            cleared[n] = screen_write_clear_padding(gd, px, cy).unwrap_or(0..0);
             if !gc.flags.intersects(grid_flag::TAB) {
                 if bx < cx {
                     screen_write_insert_clears(cl, gd, cy, bx, cx - bx, clear);
@@ -3859,6 +3815,9 @@ impl screen_write_ctx<'_> {
             }
             cl.insert(ci);
             self.mark_lines(cy, cy + 1);
+        }
+        for cells in cleared {
+            self.damage_cells(cells, cy);
         }
         self.set_cursor(end as i32, -1);
     }
@@ -4024,12 +3983,20 @@ impl screen_write_ctx<'_> {
 
         // If in insert mode, make space for the new columns.
         if mode.intersects(mode_flag::MODE_INSERT) && ins_width != 0 {
-            let gd = self.screen_mut().grid_mut();
             let px = cx + width - ins_width;
-            redraw |= screen_write_clear_padding(gd, px, cy);
-            redraw |= screen_write_clear_padding(gd, sx - ins_width, cy);
-            grid_view_insert_cells(gd, px, cy, ins_width, 8);
+            redraw |= self.clear_padding(px, cy);
+            redraw |= self.clear_padding(sx - ins_width, cy);
+            grid_view_insert_cells(self.screen_mut().grid_mut(), px, cy, ins_width, 8);
             skip = false;
+        }
+
+        // A screen with images has each cell drawn again.
+        #[cfg(feature = "images")]
+        {
+            if self.screen().grid().images.is_some() {
+                skip = false;
+            }
+            crate::image_grid::image_damage_screen(self, cx, cy, width, 1);
         }
 
         // Clear tabs and wide characters cut by either end of the write. The line is read once:
@@ -4050,8 +4017,8 @@ impl screen_write_ctx<'_> {
             )
         };
         if extended {
-            let start = screen_write_clear_padding(gd, cx, cy);
-            let end = screen_write_clear_padding(gd, cx + width, cy);
+            let start = self.clear_padding(cx, cy);
+            let end = self.clear_padding(cx + width, cy);
             if start || end {
                 redraw = true;
                 skip = false;
@@ -4307,6 +4274,9 @@ impl screen_write_ctx<'_> {
             return true;
         }
 
+        #[cfg(feature = "images")]
+        crate::image_grid::image_damage_screen(self, cx - n, cy, n, 1);
+
         // Set the new cell.
         grid_view_set_cell(self.screen_mut().grid_mut(), cx - n, cy, &last);
 
@@ -4334,7 +4304,29 @@ impl screen_write_ctx<'_> {
     }
 }
 
-/// The selection, raw strings, images and the alternate screen.
+/// Writes over a part of a tab or wide character.
+impl screen_write_ctx<'_> {
+    /// `screen_write_clear_padding` for a line of the screen, with the damage of the images under
+    /// the cells that were cleared. True if cells were replaced.
+    fn clear_padding(&mut self, px: u32, py: u32) -> bool {
+        let Some(cleared) = screen_write_clear_padding(self.screen_mut().grid_mut(), px, py) else {
+            return false;
+        };
+        self.damage_cells(cleared, py);
+        true
+    }
+
+    #[cfg_attr(not(feature = "images"), expect(unused_variables))]
+    #[cfg_attr(not(feature = "images"), expect(clippy::needless_pass_by_ref_mut))]
+    fn damage_cells(&mut self, cells: Range<u32>, py: u32) {
+        #[cfg(feature = "images")]
+        for px in cells {
+            crate::image_grid::image_damage_screen(self, px, py, 1, 1);
+        }
+    }
+}
+
+/// The selection, raw strings and the alternate screen.
 impl screen_write_ctx<'_> {
     /// Set external clipboard: `clip` is the flags of the clipboards (a few bytes) and `data` is
     /// what to set.
@@ -4369,80 +4361,6 @@ impl screen_write_ctx<'_> {
         }
 
         self.tty_send_bytes(tty_cmd_rawstring, &mut ttyctx, None, data, None);
-    }
-
-    /// Write a SIXEL image.
-    #[cfg(feature = "images")]
-    pub(crate) fn sixelimage(&mut self, mut si: Box<sixel_image>, bg: u32) {
-        use crate::image_::{image_scroll_up, image_store};
-        use crate::image_sixel::{sixel_scale, sixel_size_in_cells};
-
-        let mut ttyctx = tty_ctx::default();
-
-        let sx: u32;
-        let mut sy: u32;
-        let (cx, cy) = self.cursor();
-        let (screen_sx, screen_sy) = self.size();
-
-        if screen_sy == 1 {
-            return;
-        }
-
-        let (mut x, mut y) = sixel_size_in_cells(&si);
-        if x > screen_sx || y > screen_sy - 1 {
-            if x > screen_sx - cx {
-                sx = screen_sx - cx;
-            } else {
-                sx = x;
-            }
-            if y > screen_sy - 1 {
-                sy = screen_sy - 1;
-            } else {
-                sy = y;
-            }
-            // Bail out if the image cannot be scaled.
-            let Some(new) = sixel_scale(&si, 0, 0, 0, y - sy, sx, sy, 1) else {
-                return;
-            };
-            #[expect(unused_assignments)]
-            {
-                (x, y) = sixel_size_in_cells(&new);
-            }
-            si = new;
-        }
-
-        sy = screen_sy - cy;
-        if sy <= y {
-            let lines = y - sy + 1;
-            if image_scroll_up(&mut self.screen_mut().images, lines) {
-                self.pane_redraw();
-            }
-            for _ in 0..lines {
-                grid_view_scroll_region_up(self.screen_mut().grid_mut(), 0, screen_sy - 1, bg);
-                self.collect_scroll(bg);
-            }
-            if lines > cy {
-                self.cursormove(-1, 0, 0);
-            } else {
-                self.cursormove(-1, cy as i32 - lines as i32, 0);
-            }
-        }
-        // The image is not collected: what is batched goes before it.
-        self.flush();
-
-        log_debug!("before screen_write_initctx");
-        self.initctx(&mut ttyctx, 0, 0);
-        log_debug!("before image_store");
-        let s = self.screen_mut();
-        let (icx, icy) = (s.cx, s.cy);
-        ttyctx.data = tty_ctx_data::Image(image_store(&mut s.images, icx, icy, si));
-
-        log_debug!("before tty_write");
-        self.tty_send(crate::tty_::tty_cmd_sixelimage, &mut ttyctx);
-        self.update_batch();
-
-        log_debug!("before screen_write_cursormove");
-        self.cursormove(0, (cy + y) as i32, 0);
     }
 
     /// Turn alternate screen on.

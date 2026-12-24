@@ -1,10 +1,10 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: it removes an image that the lines reach.
 # Insert line and delete line in a synchronized update while the pane shows a
 # sixel image. After the update, the text of the terminal is that of the pane,
-# and a full redraw draws the image again if the lines did not reach it, and
-# not if they did. tmux after 3.8 has another image path and gives other
-# images.
+# and a full redraw draws the image again, also if the lines moved a part of
+# it.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -24,6 +24,7 @@ fail() { echo "$1"; exit 1; }
 : >$D/stream
 $TMUX new -d -x40 -y10 "tail -f $D/stream" || exit 1
 $TMUX set -g status off || exit 1
+$TMUX set -as terminal-features ',*:kittygraphics@' || exit 1
 $TMUX set -g set-titles on || exit 1
 $TMUX set -g set-titles-string '#{pane_title}' || exit 1
 $TMUX2 new -d -x40 -y10 "env TERM=xterm-256color $TMUX -T sixel attach" || exit 1
@@ -84,7 +85,8 @@ check() {
 
 check "insert below" '\033[6;1H\033[L' 1
 check "delete below" '\033[6;1H\033[M' 1
-check "insert above" '\033[1;1H\033[L' 0
-check "delete in image" '\033[2;1H\033[M' 0
+check "insert above" '\033[1;1H\033[L' 1
+# The image is in two parts after the delete of a row in it.
+check "delete in image" '\033[2;1H\033[M' 2
 
 exit 0

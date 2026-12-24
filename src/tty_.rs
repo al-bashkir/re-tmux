@@ -179,7 +179,7 @@ pub fn tty_set_size(tty: &mut tty, sx: u32, sy: u32, xpixel: u32, ypixel: u32) -
     tty.ypixel = ypixel;
     #[cfg(feature = "images")]
     if changed {
-        crate::image_draw::image_tty_update(tty);
+        crate::image_draw::image_tty_size_changed(tty);
     }
     changed
 }
@@ -2097,115 +2097,6 @@ pub fn tty_check_codeset<'a>(
     new
 }
 
-/// Update context for client (the image commands of a pane). The pane is read in the table of
-/// panes and the session of the client in the table of sessions: the client that is given is
-/// borrowed by the caller, so no client is looked up.
-#[cfg(feature = "images")]
-fn tty_image_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
-    let Some((window, has_layout, yoff)) = with_state(|st| {
-        st.panes
-            .with_any(id, |wp| (wp.window_id, wp.layout_cell.is_some(), wp.yoff))
-    }) else {
-        return 0;
-    };
-    if client_session_id(c)
-        .and_then(session_curw)
-        .and_then(winlink_window)
-        != window
-    {
-        return 0;
-    }
-    if !has_layout {
-        return 0;
-    }
-
-    // Set the properties relevant to the current client.
-    let (bigger, wox, woy, wsx, wsy) = tty_window_offset(&c.tty);
-    (ttyctx.wox, ttyctx.woy, ttyctx.wsx, ttyctx.wsy) = (wox, woy, wsx, wsy);
-    if bigger != 0 {
-        ttyctx.flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
-    } else {
-        ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
-    }
-
-    ttyctx.xoff = ttyctx.rxoff.wrapping_add(status_window_left(c));
-
-    ttyctx.yoff = yoff as u32;
-    ttyctx.ryoff = yoff as u32;
-    let (at_line, lines) = with_state(|st| (status_at_line_in(st, c), status_line_size_in(st, c)));
-    if at_line == 0 {
-        ttyctx.yoff += lines;
-    }
-
-    1
-}
-
-/// The image `n` of the screen that a pane shows, with the region of the screen and the place of
-/// the pane: none if there is no such image or no pane. The pane is read in a scope of its own.
-#[cfg(feature = "images")]
-fn pane_image(pid: PaneId, n: usize) -> Option<(ImageId, u32, u32, i32, u32, u32)> {
-    with_state(|st| {
-        st.panes.with_any(pid, |wp| {
-            let pick = |s: &screen| {
-                s.images
-                    .as_deref()
-                    .and_then(|list| list.get(n))
-                    .map(|&id| (id, s.rlower, s.rupper))
-            };
-            // A pane whose mode is gone shows its base screen.
-            let (id, rlower, rupper) =
-                window_pane_with_shown_screen(wp, pick).unwrap_or_else(|| pick(&wp.base))?;
-            Some((id, rlower, rupper, wp.xoff, wp.sx, wp.sy))
-        })
-    })
-    .flatten()
-}
-
-/// Draw the images of a pane to a client (the images are part of the content of the pane).
-#[cfg(feature = "images")]
-pub fn tty_draw_images(cid: ClientId, pid: PaneId) {
-    use crate::server_state::with_images;
-
-    let mut n = 0;
-    // Drawing an image does not change the list; an ID that the store does not know is no image.
-    while let Some((id, rlower, rupper, xoff, sx, sy)) = pane_image(pid, n) {
-        n += 1;
-        let Some((px, py)) = with_images(|st| st.get(id).map(|im| (im.px, im.py))) else {
-            continue;
-        };
-        // Set the client independent properties.
-        let mut ttyctx = tty_ctx {
-            ocx: px,
-            ocy: py,
-
-            orlower: rlower,
-            orupper: rupper,
-
-            xoff: xoff as u32,
-            rxoff: xoff as u32,
-            sx,
-            sy,
-
-            data: tty_ctx_data::Image(id),
-            target: TtyTarget::PaneImage(pid),
-            flags: tty_ctx_flags::TTY_CTX_INVISIBLE_PANES,
-            ..tty_ctx::default()
-        };
-        let src = tty_src {
-            s: None,
-            cell: None,
-            bytes: &[],
-            clip: None,
-        };
-        // The client is borrowed for its own command, as in the walk of a write.
-        with_state(|st| {
-            st.clients.with_mut_any(cid, |c| {
-                tty_write_one(tty_cmd_sixelimage, c, &mut ttyctx, &src);
-            })
-        });
-    }
-}
-
 pub fn tty_sync_start(tty: &mut tty) {
     if tty.flags.intersects(tty_flags::TTY_BLOCK) {
         return;
@@ -2269,8 +2160,6 @@ impl TtyTarget {
             TtyTarget::None => {}
             TtyTarget::Pane(id) => screen_write_damage_lines(id, py, ny),
             TtyTarget::PanePending(id) => screen_write_collect_redraw_lines(id, py, ny),
-            #[cfg(feature = "images")]
-            TtyTarget::PaneImage(_) => {}
         }
     }
 
@@ -2281,8 +2170,6 @@ impl TtyTarget {
         match self {
             TtyTarget::None => 0,
             TtyTarget::Pane(id) | TtyTarget::PanePending(id) => screen_write_set_client(id, ctx, c),
-            #[cfg(feature = "images")]
-            TtyTarget::PaneImage(id) => tty_image_set_client(id, ctx, c),
         }
     }
 }
@@ -2294,9 +2181,8 @@ impl TtyTarget {
 /// may add, close or remove a client. What runs in the walk, and what it reads:
 /// - `tty_client_ready`, `tty_window_offset`, `sidebar_width`, `status_at_line` and
 ///   `status_line_size`: the client that they get, the table of sessions and the options;
-/// - `screen_write_set_client` and `tty_image_set_client`: the client that they get, the tables of
-///   sessions, winlinks, windows and panes (so no pane may be in a scope of its table when a write
-///   runs);
+/// - `screen_write_set_client`: the client that it gets, the tables of sessions, winlinks, windows
+///   and panes (so no pane may be in a scope of its table when a write runs);
 /// - `TtyTarget::redraw`: the pane in the table of panes;
 /// - the commands (`tty_cmd_*`): the client that they get, the options, and the stores of
 ///   hyperlinks and images.
@@ -2320,15 +2206,6 @@ pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
         }
         ControlFlow::Continue(())
     });
-}
-
-/// Only write to the incoming tty instead of every client.
-#[cfg(feature = "images")]
-pub fn tty_write_one(cmdfn: tty_cmd_fn, c: &mut client, ctx: &mut tty_ctx, src: &tty_src<'_>) {
-    let state = ctx.target.set_client(ctx, c);
-    if state == 1 {
-        cmdfn(c, ctx, src);
-    }
 }
 
 pub fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
@@ -2753,74 +2630,6 @@ pub fn tty_cmd_rawstring(c: &mut client, _ctx: &tty_ctx, src: &tty_src<'_>) {
     tty.flags |= tty_flags::TTY_NOBLOCK;
     tty_add(tty, src.bytes);
     tty_invalidate(tty);
-}
-
-#[cfg(feature = "images")]
-pub fn tty_cmd_sixelimage(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
-    use crate::image_sixel::{sixel_print, sixel_scale, sixel_size_in_cells};
-    use crate::server_state::with_images;
-
-    let tty = &mut c.tty;
-    let tty_ctx_data::Image(id) = ctx.data else {
-        return;
-    };
-    let cx = ctx.ocx;
-    let cy = ctx.ocy;
-
-    let mut i: u32 = 0;
-    let mut j: u32 = 0;
-    let mut x: u32 = 0;
-    let mut y: u32 = 0;
-    let mut rx: u32 = 0;
-    let mut ry: u32 = 0;
-    let mut fallback = 0;
-
-    if !tty.term().flags.intersects(term_flags::TERM_SIXEL) && !tty.has(tty_code_code::TTYC_SXL) {
-        fallback = 1;
-    }
-    if tty.xpixel == 0 || tty.ypixel == 0 {
-        fallback = 1;
-    }
-
-    // The store has the image (it is not freed while the command runs).
-    let Some((sx, sy)) = with_images(|st| st.get(id).map(|im| sixel_size_in_cells(&im.data)))
-    else {
-        return;
-    };
-    log_debug!("tty_cmd_sixelimage: image is {sx}x{sy}");
-    if !tty_clamp_area(
-        ctx, cx, cy, sx, sy, &mut i, &mut j, &mut x, &mut y, &mut rx, &mut ry,
-    ) {
-        return;
-    }
-    log_debug!("tty_cmd_sixelimage: clamping to {i},{j}-{rx},{ry} fallback={fallback}");
-
-    // Scale and print inside the store; the terminal gets the bytes outside it. No bytes (an
-    // image that cannot be scaled or that has no colour) means no write.
-    let (xpixel, ypixel) = (tty.xpixel, tty.ypixel);
-    let data = with_images(|st| {
-        let im = st.get(id)?;
-        if fallback == 1 {
-            Some(im.fallback.to_bytes().to_vec())
-        } else {
-            let new = sixel_scale(&im.data, xpixel, ypixel, i, j, rx, ry, 0)?;
-            sixel_print(&new, Some(&im.data))
-        }
-    });
-    if let Some(data) = data {
-        log_debug!(
-            "tty_cmd_sixelimage: {} bytes: {}",
-            data.len(),
-            String::from_utf8_lossy(&data)
-        );
-        tty_region_off(tty);
-        tty_margin_off(tty);
-        tty_cursor(tty, x, y);
-
-        tty.flags |= tty_flags::TTY_NOBLOCK;
-        tty_add(tty, &data);
-        tty_invalidate(tty);
-    }
 }
 
 pub fn tty_cmd_syncstart(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
@@ -4491,7 +4300,7 @@ mod tests {
     }
 
     /// A pane in the table of this thread: it is in a window that has no other pane, and it has no
-    /// cell in a layout and no images.
+    /// cell in a layout.
     fn zero_pane() -> PaneId {
         server_options();
         let window = window_create_id(80, 24, 0, 0);
@@ -4610,57 +4419,6 @@ mod tests {
             tty_update_client_offset(a);
             ControlFlow::Continue(())
         });
-    }
-
-    #[cfg(feature = "images")]
-    #[test]
-    fn the_images_of_a_pane_or_a_client_that_is_gone_are_not_drawn() {
-        let a = ready_client(1);
-        let pane = zero_pane();
-        // No pane, no client, and a pane with no images: nothing is written and nothing panics.
-        tty_draw_images(a, PaneId(77));
-        tty_draw_images(ClientId(77), pane);
-        tty_draw_images(a, pane);
-        assert!(pane_image(pane, 0).is_none());
-        assert!(pane_image(PaneId(77), 0).is_none());
-        drop_all(&[a]);
-        drop(with_state(|st| st.panes.remove(pane)));
-    }
-
-    #[cfg(feature = "images")]
-    #[test]
-    fn an_image_command_is_not_set_for_a_pane_that_is_gone_or_has_no_layout() {
-        let a = ready_client(1);
-        let pane = zero_pane();
-        let mut ctx = ctx_for(TtyTarget::PaneImage(pane));
-        // The pane that is gone is not shown, and the zero pane has no cell in a layout.
-        with_state(|st| {
-            st.clients.with_mut(a, |c| {
-                assert_eq!(tty_image_set_client(PaneId(77), &mut ctx, c), 0);
-                assert_eq!(tty_image_set_client(pane, &mut ctx, c), 0);
-            })
-        });
-        // The write walk gives the same answer for the target.
-        WROTE.with_borrow_mut(Vec::clear);
-        tty_write_one_for_test(&mut ctx, a);
-        assert!(wrote().is_empty());
-        drop_all(&[a]);
-        drop(with_state(|st| st.panes.remove(pane)));
-    }
-
-    /// `tty_write_one` for the client `cid`, with the command that notes its client.
-    #[cfg(feature = "images")]
-    fn tty_write_one_for_test(ctx: &mut tty_ctx, cid: ClientId) {
-        with_state(|st| {
-            st.clients
-                .with_mut(cid, |c| tty_write_one(note_cmd_alone, c, ctx, &NO_SRC))
-        });
-    }
-
-    /// A command that notes its client and reads no other client.
-    #[cfg(feature = "images")]
-    fn note_cmd_alone(c: &mut client, _ctx: &tty_ctx, _src: &tty_src<'_>) {
-        WROTE.with_borrow_mut(|wrote| wrote.push(c.id));
     }
 
     #[test]

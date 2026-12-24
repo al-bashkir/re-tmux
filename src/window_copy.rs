@@ -466,6 +466,14 @@ pub struct window_copy_mode_data {
     searcho: i32,
     searchgen: u8,
 
+    /// The line of the history that the images were last drawn from the top of. None before the
+    /// first draw and after the view moved sideways.
+    #[cfg(feature = "images")]
+    image_base: Option<u32>,
+    /// Do the lines of this draw damage their images?
+    #[cfg(feature = "images")]
+    image_refresh: bool,
+
     /// search has timed out
     timeout: i32,
 
@@ -542,6 +550,10 @@ impl window_copy_mode_data {
             searchy: -1,
             searcho: -1,
             searchgen: 0,
+            #[cfg(feature = "images")]
+            image_base: None,
+            #[cfg(feature = "images")]
+            image_refresh: false,
             timeout: 0,
             jumptype: window_copy::WINDOW_COPY_OFF,
             jumpchar: None,
@@ -1484,6 +1496,8 @@ fn window_copy_start(id: ModeId, args: Option<&args>) -> Option<()> {
     })?;
 
     let (sy, cx, cy) = window_copy_with_data(id, |data| (data.screen.size_y(), data.cx, data.cy))?;
+    #[cfg(feature = "images")]
+    window_copy_update_image_refresh(id);
     if let Some(mut ctx) = window_copy_start_ctx(id, ModeCtx::Screen) {
         for i in 0..sy {
             window_copy_write_line(id, &mut ctx, i);
@@ -6321,6 +6335,9 @@ enum CellDraw {
     Tab(u8),
     /// The cell.
     Cell,
+    /// The cell of an image: it goes to the screen as it is.
+    #[cfg(feature = "images")]
+    Image,
 }
 
 /// How to draw the cell `gc` that is at the column `fx` of a line that is `nx` columns wide.
@@ -6358,6 +6375,18 @@ fn window_copy_write_one(
             .map(|fx| {
                 let mut gc = grid_get_cell(gd, fx, fy);
                 let draw = window_copy_cell_draw(&gc, fx, end);
+                #[cfg(feature = "images")]
+                if draw != CellDraw::Blank
+                    && crate::image_grid::image_grid_area_has_images(
+                        gd,
+                        fx,
+                        fy,
+                        gc.data.width.into(),
+                        1,
+                    )
+                {
+                    return (CellDraw::Image, gc);
+                }
                 if draw != CellDraw::Blank {
                     data.update_style(gd, fx, fy, &mut gc, st, emacs);
                 }
@@ -6389,6 +6418,11 @@ fn window_copy_write_one(
                 }
             }
             CellDraw::Cell => ctx.cell(&gc),
+            #[cfg(feature = "images")]
+            CellDraw::Image => {
+                grid_view_set_cell(ctx.screen_mut().grid_mut(), at, py, &gc);
+                ctx.cursormove((at + u32::from(gc.data.width)) as i32, py as i32, 0);
+            }
         }
     }
 }
@@ -6548,6 +6582,10 @@ fn window_copy_update_view(id: ModeId) -> bool {
         data.ox = ox;
         data.line_width = width;
         screen_set_selection_offset(&mut data.screen, width, ox);
+        #[cfg(feature = "images")]
+        {
+            data.image_base = None;
+        }
         true
     }) == Some(true)
 }
@@ -6696,6 +6734,16 @@ pub fn window_copy_write_line(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u3
 
     window_copy_write_one(id, ctx, width, py, hsize - oy + py, content_sx, &st);
 
+    // The images of the line go with its cells. The text that follows removes the images that it
+    // covers, as the output of a program does.
+    #[cfg(feature = "images")]
+    let flags = ctx.flags;
+    #[cfg(feature = "images")]
+    {
+        window_copy_write_images(id, ctx, py, (width, content_sx), hsize - oy + py);
+        ctx.flags |= SCREEN_WRITE_INPUT;
+    }
+
     let Some((region, hide_position, cx)) = window_copy_with_data(id, |data| {
         (
             data.screen.rupper < data.screen.rlower,
@@ -6724,6 +6772,61 @@ pub fn window_copy_write_line(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u3
         ctx.cursormove(sx.saturating_sub(1) as i32, py as i32, 0);
         ctx.putc(&GRID_DEFAULT_CELL, b'$');
     }
+
+    #[cfg(feature = "images")]
+    {
+        ctx.flags = flags;
+    }
+}
+
+/// Put the images of the line `fy` of the backing grid on the line `py` of the screen of the mode,
+/// from the column `px` on, `nx` columns of them.
+#[cfg(feature = "images")]
+fn window_copy_write_images(
+    id: ModeId,
+    ctx: &screen_write_ctx<'_>,
+    py: u32,
+    (px, nx): (u32, u32),
+    fy: u32,
+) {
+    let refresh = window_copy_with_data(id, |data| {
+        let gd = data.screen.grid_mut();
+        let dy = gd.hsize + py;
+        crate::image_grid::image_grid_free_line(gd, dy);
+        crate::image_grid::image_grid_copy_area(
+            gd,
+            px,
+            dy,
+            data.backing.grid(),
+            data.ox,
+            fy,
+            nx,
+            1,
+        );
+        data.image_refresh
+    });
+    if refresh == Some(true) {
+        crate::image_grid::image_redraw_area(ctx, px, py, nx, 1);
+    }
+}
+
+/// Damage the images with the next draw of the lines if the view shows other lines of the history.
+#[cfg(feature = "images")]
+fn window_copy_update_image_refresh(id: ModeId) {
+    window_copy_with_data(id, |data| {
+        let base = data.backing.hsize() - data.oy;
+        data.image_refresh = data.image_base != Some(base);
+        data.image_base = Some(base);
+    });
+}
+
+/// Do the lines of the history that the view shows have images?
+#[cfg(feature = "images")]
+fn window_copy_visible_has_images(id: ModeId) -> bool {
+    window_copy_with(id, |data, gd| {
+        let (sx, sy) = (data.screen.size_x(), data.screen.size_y());
+        crate::image_grid::image_grid_area_has_images(gd, 0, gd.hsize - data.oy, sx, sy)
+    }) == Some(true)
 }
 
 /// The first line and the number of lines to draw again when the cursor goes from the line `old_y`
@@ -6763,6 +6866,8 @@ pub fn window_copy_redraw_lines(id: ModeId, mut py: u32, mut ny: u32) {
     if window_copy_update_view(id) {
         (py, ny) = (0, window_copy_view(id).sy);
     }
+    #[cfg(feature = "images")]
+    window_copy_update_image_refresh(id);
     let numbers = window_copy_with_data(id, |data| data.line_width != 0) == Some(true);
 
     // With line numbers, and under an overlay scrollbar, the pane is redrawn by the scene, not
@@ -7706,6 +7811,15 @@ fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
     if window_copy_update_view(id) || window_copy_cursor_line_active(id) {
         window_copy_redraw_screen(id);
         return;
+    }
+    // Images do not move with the lines: all lines are drawn again.
+    #[cfg(feature = "images")]
+    {
+        if window_copy_visible_has_images(id) {
+            window_copy_redraw_screen(id);
+            return;
+        }
+        window_copy_update_image_refresh(id);
     }
     let numbers = window_copy_with_data(id, |data| data.line_width != 0) == Some(true);
     if numbers

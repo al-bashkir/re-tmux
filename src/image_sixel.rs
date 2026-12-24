@@ -12,8 +12,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
-// The conversion to and from the RGBA image has no caller yet.
-#![cfg_attr(not(test), expect(dead_code))]
 
 //! SIXEL (C: image-sixel.c).
 //!
@@ -369,7 +367,13 @@ fn sixel_parse_repeat(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usi
 }
 
 /// Parse the data of a sixel image from the `q` (the end of the slice reads as NUL).
-pub fn sixel_parse(buf: &[u8], p2: u32, xpixel: u32, ypixel: u32) -> Option<Box<sixel_image>> {
+pub fn sixel_parse(
+    buf: &[u8],
+    p2: u32,
+    xpixel: u32,
+    ypixel: u32,
+    limit: u64,
+) -> Option<Box<sixel_image>> {
     if buf.len() < 2 || buf[0] != b'q' {
         log_debug!("sixel_parse: empty image");
         return None;
@@ -380,7 +384,7 @@ pub fn sixel_parse(buf: &[u8], p2: u32, xpixel: u32, ypixel: u32) -> Option<Box<
         xpixel,
         ypixel,
         p2,
-        limit: u64::MAX,
+        limit,
         ..Default::default()
     });
 
@@ -416,86 +420,6 @@ pub fn sixel_parse(buf: &[u8], p2: u32, xpixel: u32, ypixel: u32) -> Option<Box<
         return None;
     }
     Some(si)
-}
-
-pub fn sixel_size_in_cells(si: &sixel_image) -> (u32, u32) {
-    (si.x.div_ceil(si.xpixel), si.y().div_ceil(si.ypixel))
-}
-
-/// Scale the part of the image at `ox`,`oy` (in cells) that is `sx` by `sy` cells. None if the
-/// part starts outside the image.
-pub fn sixel_scale(
-    si: &sixel_image,
-    mut xpixel: u32,
-    mut ypixel: u32,
-    ox: u32,
-    oy: u32,
-    mut sx: u32,
-    mut sy: u32,
-    colours: i32,
-) -> Option<Box<sixel_image>> {
-    log_debug!("sixel_scale");
-
-    // We want to get the section of the image at ox,oy in image cells and
-    // map it onto the same size in terminal cells.
-
-    let (cx, cy) = sixel_size_in_cells(si);
-    if ox >= cx {
-        return None;
-    }
-    if oy >= cy {
-        return None;
-    }
-    if ox + sx >= cx {
-        sx = cx - ox;
-    }
-    if oy + sy >= cy {
-        sy = cy - oy;
-    }
-
-    if xpixel == 0 {
-        xpixel = si.xpixel;
-    }
-    if ypixel == 0 {
-        ypixel = si.ypixel;
-    }
-
-    let pox = ox * si.xpixel;
-    let poy = oy * si.ypixel;
-    let psx = sx * si.xpixel;
-    let psy = sy * si.ypixel;
-
-    let tsx = sx * xpixel;
-    let tsy = sy * ypixel;
-
-    let mut new = Box::new(sixel_image {
-        xpixel,
-        ypixel,
-        p2: si.p2,
-        used_colours: si.used_colours,
-        set_ra: si.set_ra,
-        limit: u64::MAX,
-        ..Default::default()
-    });
-
-    // Subtract the slice origin, clamp to the slice size and resize.
-    let ra_x = si.ra_x.saturating_sub(pox).min(psx);
-    let ra_y = si.ra_y.saturating_sub(poy).min(psy);
-    new.ra_x = (ra_x as u64 * xpixel as u64 / si.xpixel as u64) as u32;
-    new.ra_y = (ra_y as u64 * ypixel as u64 / si.ypixel as u64) as u32;
-
-    for y in 0..tsy {
-        let py: u32 = poy + ((y as f64) * psy as f64 / tsy as f64) as u32;
-        for x in 0..tsx {
-            let px: u32 = pox + (x as f64 * psx as f64 / tsx as f64) as u32;
-            sixel_set_pixel(&mut new, x, y, sixel_get_pixel(si, px, py));
-        }
-    }
-
-    if colours != 0 {
-        new.colours.clone_from(&si.colours);
-    }
-    Some(new)
 }
 
 /// Append `ch` repeated `count` times, using the `!` repeat introducer for more than three.
@@ -1253,7 +1177,7 @@ mod tests {
 
     /// Parse `src` (the data after the DCS parameters, from the q) and free the image.
     fn parsed(src: &[u8]) -> Option<Parsed> {
-        let si = sixel_parse(src, 0, 1, 1)?;
+        let si = sixel_parse(src, 0, 1, 1, u64::MAX)?;
         Some(Parsed {
             size: (si.x, si.y()),
             used_colours: si.used_colours,
@@ -1581,7 +1505,7 @@ mod tests {
     #[test]
     fn parsed_image_counts_used_registers() {
         let src = b"q#0;2;100;0;0#3~~~";
-        let si = sixel_parse(src, 0, 1, 1).unwrap();
+        let si = sixel_parse(src, 0, 1, 1, u64::MAX).unwrap();
         assert_eq!((si.colours.len(), si.used_colours), (1, 4));
         let printed = sixel_print(&si, None).unwrap();
         assert!(printed.ends_with(b"#3~~~\x1b\\"));
@@ -1592,7 +1516,7 @@ mod tests {
     #[test]
     fn repeat_takes_a_byte_below_the_data_range_with_its_low_bits() {
         let print = |src: &[u8]| {
-            let si = sixel_parse(src, 0, 1, 1).unwrap();
+            let si = sixel_parse(src, 0, 1, 1, u64::MAX).unwrap();
             sixel_print(&si, None).unwrap()
         };
         for byte in [b'-', b'#', b'$', b';', b' ', 0u8] {
@@ -1611,33 +1535,14 @@ mod tests {
     }
 
     #[test]
-    fn scaled_height_is_not_a_multiple_of_six() {
-        // 12 pixel rows of 4 pixel cells: one cell of 4 pixels, not (4 / 6) * 6 = 0.
-        let src = b"q\"1;1;3;12#0;2;100;0;0~~~-~~~";
-        let si = sixel_parse(src, 0, 1, 4).unwrap();
-        let new = sixel_scale(&si, 1, 4, 0, 0, 3, 1, 1).unwrap();
-        assert_eq!((new.x, new.y()), (3, 4));
-    }
-
-    #[test]
-    fn scaled_raster_size_is_offset_then_clamped() {
-        // 10 pixels wide, with a raster size of 10x12; a slice 4 wide from x 3.
-        let src = b"q\"1;1;10;12#0;2;100;0;0~~~~~~~~~~";
-        let si = sixel_parse(src, 0, 1, 1).unwrap();
-        let new = sixel_scale(&si, 1, 1, 3, 0, 4, 1, 1).unwrap();
-        // 10 - 3 = 7 left of the raster size, limited to the 4 of the slice.
-        assert_eq!((new.ra_x, new.ra_y), (4, 1));
-    }
-
-    #[test]
     fn print_then_parse_round_trips() {
         let src = b"q\"1;1;5;12#0;2;100;0;0#1;2;0;100;0#0@??@@$#1?AA-#1~~~~~";
-        let si = sixel_parse(src, 1, 1, 1).unwrap();
+        let si = sixel_parse(src, 1, 1, 1, u64::MAX).unwrap();
         let printed = sixel_print(&si, None).unwrap();
         assert!(printed.starts_with(b"\x1bP9;1q\"1;1;5;12") && printed.ends_with(b"\x1b\\"));
         // The parser takes the data after the DCS parameters, from the q.
         let body = &printed[printed.iter().position(|&b| b == b'q').unwrap()..printed.len() - 2];
-        let si2 = sixel_parse(body, 1, 1, 1).unwrap();
+        let si2 = sixel_parse(body, 1, 1, 1, u64::MAX).unwrap();
         assert_eq!((si.x, si.y()), (si2.x, si2.y()));
         assert_eq!((si2.set_ra, si2.ra_x, si2.ra_y), (true, 5, 12));
         for y in 0..si.y() {
@@ -1823,7 +1728,7 @@ mod tests {
             }
             // Cut anywhere.
             src.truncate((next() % (src.len() as u64 + 1)) as usize);
-            if let Some(si) = sixel_parse(&src, 0, 1, 1) {
+            if let Some(si) = sixel_parse(&src, 0, 1, 1, u64::MAX) {
                 assert!(si.x <= SIXEL_WIDTH_LIMIT && si.y() <= SIXEL_HEIGHT_LIMIT);
             }
         }
@@ -1857,7 +1762,7 @@ mod tests {
     };
 
     fn image(src: &[u8], p2: u32) -> ImageRef {
-        sixel_to_image(&sixel_parse(src, p2, 2, 4).unwrap(), &LIMITS).unwrap()
+        sixel_to_image(&sixel_parse(src, p2, 2, 4, u64::MAX).unwrap(), &LIMITS).unwrap()
     }
 
     #[test]

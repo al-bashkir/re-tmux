@@ -454,10 +454,24 @@ impl redraw_draw_ctx<'_> {
 
     /// Begin the draw: start the synchronized update and hide the cursor.
     fn start(&self) {
-        self.with_tty(|tty| {
-            tty_sync_start(tty);
-            tty_update_mode(tty, tty.mode & !CURSOR_MODES, None);
-        });
+        self.with_tty(tty_sync_start);
+        self.hide_cursor();
+    }
+
+    fn hide_cursor(&self) {
+        self.with_tty(|tty| tty_update_mode(tty, tty.mode & !CURSOR_MODES, None));
+    }
+
+    /// Erase old image pixels from an area that is drawn again (`image_redraw_start`).
+    #[cfg(feature = "images")]
+    fn image_redraw_start(&self, x: u32, y: u32, sx: u32, sy: u32) {
+        self.with_tty(|tty| crate::image_draw::image_redraw_start(tty, x, y, sx, sy));
+    }
+
+    /// Send the image that is pending after the images of a draw (`image_draw_flush`).
+    #[cfg(feature = "images")]
+    fn image_draw_flush(&self) {
+        self.with_tty(crate::image_draw::image_draw_flush);
     }
 
     /// End the draw (`tty_reset`).
@@ -1780,11 +1794,35 @@ fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32
     }
 }
 
+/// Draw the images of a pane span, over its text. The span is as in the scene, not yet moved to
+/// the columns of the tty.
+#[cfg(feature = "images")]
+fn redraw_draw_image_span(dctx: &redraw_draw_ctx, span: &redraw_span, y: u32) {
+    let redraw_span_data::Pane { wp: id, px, py } = span.data else {
+        return;
+    };
+    let (x, n) = (span.x + dctx.left, span.width);
+    with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            let draw = |s: &screen| {
+                dctx.with_tty(|tty| {
+                    crate::image_draw::image_draw_line(tty, s, px, py, n, x, y);
+                });
+            };
+            if window_pane_with_shown_screen(wp, draw).is_none() {
+                draw(&wp.base);
+            }
+        })
+    });
+}
+
 /// Draw a menu span.
 fn redraw_draw_menu_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
     let redraw_span_data::Menu { md, px, py } = span.data else {
         return;
     };
+    #[cfg(feature = "images")]
+    dctx.image_redraw_start(x, y, n, 1);
     let px = px.wrapping_add(x.wrapping_sub(span.x));
     with_state(|st| {
         st.menus.with(md, |data| {
@@ -1850,6 +1888,30 @@ fn redraw_draw_pane_lines(dctx: &mut redraw_draw_ctx, wp: PaneId, flags: i32) {
     let top = max(yoff - oy, 0);
     let bottom = (yoff + psy - oy).clamp(0, i64::from(scene.sy));
 
+    // The spans of the pane in the lines it covers.
+    #[cfg(feature = "images")]
+    let pane_spans = || {
+        (top..bottom)
+            .filter_map(|y| Some((y as usize, scene.lines.get(y as usize)?)))
+            .flat_map(|(y, line)| {
+                line.spans[REDRAW_SPAN_PANE]
+                    .iter()
+                    .filter(|span| {
+                        matches!(span.data, redraw_span_data::Pane { wp: swp, .. } if swp == wp)
+                    })
+                    .map(move |span| (y, span))
+            })
+    };
+
+    // Erase only the spans of the pane, so that panes over it stay.
+    #[cfg(feature = "images")]
+    if flags & REDRAW_PANE != 0 {
+        for (y, span) in pane_spans() {
+            let cy = redraw_client_line(dctx, y);
+            dctx.image_redraw_start(span.x + dctx.left, cy, span.width, 1);
+        }
+    }
+
     for y in top..bottom {
         let Some(line) = scene.lines.get(y as usize) else {
             break;
@@ -1874,6 +1936,17 @@ fn redraw_draw_pane_lines(dctx: &mut redraw_draw_ctx, wp: PaneId, flags: i32) {
             }
         }
     }
+
+    // The images go over the text of all lines.
+    #[cfg(feature = "images")]
+    {
+        if flags & REDRAW_PANE != 0 {
+            for (y, span) in pane_spans() {
+                redraw_draw_image_span(dctx, span, redraw_client_line(dctx, y));
+            }
+        }
+        dctx.image_draw_flush();
+    }
 }
 
 /// Draw lines.
@@ -1890,6 +1963,20 @@ fn redraw_draw_lines(dctx: &mut redraw_draw_ctx, flags: i32) {
                 redraw_draw_span(dctx, span, cy);
             }
         }
+    }
+
+    // The images go over the text of all lines.
+    #[cfg(feature = "images")]
+    {
+        if flags == REDRAW_ALL || flags & REDRAW_SPAN_OPERATION[REDRAW_SPAN_PANE] != 0 {
+            for (y, line) in scene.lines.iter().enumerate() {
+                let cy = redraw_client_line(dctx, y);
+                for span in &line.spans[REDRAW_SPAN_PANE] {
+                    redraw_draw_image_span(dctx, span, cy);
+                }
+            }
+        }
+        dctx.image_draw_flush();
     }
 }
 
@@ -2119,6 +2206,9 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
         return;
     };
 
+    #[cfg(feature = "images")]
+    dctx.image_redraw_start(px as u32 + dctx.left, cy as u32, width as u32, 1);
+
     // The first cell of the screen to draw, the line, the width, then where on the tty.
     dctx.draw_line(
         &screen,
@@ -2168,12 +2258,10 @@ fn redraw_damage_draw_pane_prompt(dctx: &redraw_draw_ctx, span: &redraw_span, y:
         return;
     };
     if px < psx {
-        dctx.draw_line(
-            &screen,
-            (px, 0, min(span.width, psx - px)),
-            (span.x + dctx.left, y),
-            None,
-        );
+        let (x, width) = (span.x + dctx.left, min(span.width, psx - px));
+        #[cfg(feature = "images")]
+        dctx.image_redraw_start(x, y, width, 1);
+        dctx.draw_line(&screen, (px, 0, width), (x, y), None);
     }
     screen_free(&mut screen);
 }
@@ -2195,6 +2283,20 @@ fn redraw_draw_damage_rectangle(
             .take(sy as usize)
     };
 
+    // Clear old image pixels on all damaged spans.
+    #[cfg(feature = "images")]
+    for (yy, line) in lines() {
+        let cy = redraw_client_line(dctx, yy);
+        for (type_, spans) in line.spans.iter().enumerate() {
+            if type_ == REDRAW_SPAN_STATUS {
+                continue;
+            }
+            for span in spans.iter().filter(hit) {
+                dctx.image_redraw_start(span.x + dctx.left, cy, span.width, 1);
+            }
+        }
+    }
+
     for (yy, line) in lines() {
         let cy = redraw_client_line(dctx, yy);
         for (type_, spans) in line.spans.iter().enumerate() {
@@ -2205,6 +2307,17 @@ fn redraw_draw_damage_rectangle(
                 redraw_draw_span(dctx, span, cy);
             }
         }
+    }
+
+    #[cfg(feature = "images")]
+    {
+        for (yy, line) in lines() {
+            let cy = redraw_client_line(dctx, yy);
+            for span in line.spans[REDRAW_SPAN_PANE].iter().filter(hit) {
+                redraw_draw_image_span(dctx, span, cy);
+            }
+        }
+        dctx.image_draw_flush();
     }
 
     // Prompts and pane status lines last.
@@ -2218,31 +2331,6 @@ fn redraw_draw_damage_rectangle(
                 redraw_damage_refresh_status(dctx, wp, generation);
                 redraw_draw_span(dctx, span, cy);
             }
-        }
-    }
-}
-
-/// Draw the images of the panes that a damaged rectangle of the window touches: the text that was
-/// drawn there covers them.
-#[cfg(feature = "images")]
-fn redraw_damage_images(cid: ClientId, w: WindowId, damage: &[redraw_damage]) {
-    for wp in window_pane_ids_of(w, PaneList::Panes) {
-        let Some((x, y, sx, sy)) = with_state(|st| {
-            st.panes.with_any(wp, |p| {
-                let (x, y) = (i64::from(p.xoff), i64::from(p.yoff));
-                (x, y, i64::from(p.sx), i64::from(p.sy))
-            })
-        }) else {
-            continue;
-        };
-        let touched = damage.iter().any(|rd| {
-            i64::from(rd.x) < x + sx
-                && i64::from(rd.x + rd.sx) > x
-                && i64::from(rd.y) < y + sy
-                && i64::from(rd.y + rd.sy) > y
-        });
-        if touched && window_pane_is_visible_id(wp) {
-            tty_draw_images(cid, wp);
         }
     }
 }
@@ -2289,8 +2377,6 @@ pub fn redraw_client_damage(cid: ClientId) {
                 redraw_draw_damage_rectangle(&mut dctx, r, generation);
             }
         }
-        #[cfg(feature = "images")]
-        redraw_damage_images(cid, w, &damage);
     }
 }
 
@@ -2371,7 +2457,14 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
             }
         }
     }
-    dctx.start(); // ends in server_client_reset_state
+    // The synchronized update ends in server_client_reset_state.
+    dctx.with_tty(tty_sync_start);
+    #[cfg(feature = "images")]
+    if wp.is_none() && flags & REDRAW_PANE != 0 {
+        let top = redraw_client_line(&dctx, 0);
+        dctx.image_redraw_start(dctx.left, top, scene.sx, scene.sy);
+    }
+    dctx.hide_cursor();
 
     if let Some(wp) = wp {
         redraw_draw_pane_lines(&mut dctx, wp, flags);
@@ -2423,23 +2516,6 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
     }
 
     dctx.reset();
-
-    // Images are part of the content of a pane, and only of a pane that is shown.
-    #[cfg(feature = "images")]
-    if flags & REDRAW_PANE != 0 {
-        let draw_images = |id: PaneId| {
-            if window_pane_is_visible_id(id) {
-                tty_draw_images(cid, id);
-            }
-        };
-        if let Some(wp) = wp {
-            draw_images(wp);
-        } else {
-            for &pane in &panes {
-                draw_images(pane);
-            }
-        }
-    }
 
     if log_get_level() != 0 {
         log_debug!(

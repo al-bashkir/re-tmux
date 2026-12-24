@@ -2852,7 +2852,9 @@ fn input_dcs_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: 
 
     #[cfg(feature = "images")]
     {
-        use crate::image_sixel::sixel_parse;
+        use crate::image_grid::image_write;
+        use crate::image_sixel::{sixel_parse, sixel_to_image};
+        use crate::image_store::Limits;
 
         if let Some(pane) = ictx.pane()
             && data.first() == Some(&b'q')
@@ -2863,10 +2865,13 @@ fn input_dcs_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: 
                 return 0;
             }
             let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
-            if let Some((_, _, xpixel, ypixel)) = pixels
-                && let Some(si) = sixel_parse(data, p2, xpixel, ypixel)
-            {
-                sctx.sixelimage(si, ictx.cell.cell.bg as _);
+            if let Some((_, _, xpixel, ypixel)) = pixels {
+                let limits = Limits::from_options();
+                let image = sixel_parse(data, p2, xpixel, ypixel, limits.size)
+                    .and_then(|si| sixel_to_image(&si, &limits));
+                if let Some(image) = image {
+                    image_write(sctx, &image, ictx.cell.cell.bg as _);
+                }
             }
         }
     }

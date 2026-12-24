@@ -13,8 +13,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
-// The SIXEL path does not use the store yet.
-#![expect(dead_code)]
 
 //! Decoded images (C: image.c).
 //!
@@ -75,8 +73,6 @@ pub struct ImageBounds {
 /// A part of an image to draw.
 pub struct ImageRect {
     pub image: ImageRef,
-    /// Placement creation order.
-    pub index: u64,
     /// Size in cells.
     pub sx: u32,
     pub sy: u32,
@@ -229,6 +225,7 @@ pub fn image_touch(im: &Image) {
 }
 
 /// Find an image by its ID.
+#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_find(id: u32) -> Option<ImageRef> {
     with_image_store_mut(|st| st.images.get(&id).and_then(Weak::upgrade))
 }
@@ -293,7 +290,12 @@ fn image_check_limits(keep: Option<&ImageRef>, size: u64, limits: &Limits) -> bo
         return true;
     }
 
-    // C also frees the image state of the terminals here (image_tty_free): there is none yet.
+    for c in all_client_ids() {
+        with_state(|st| {
+            st.clients
+                .with_mut_any(c, |c| crate::image_draw::image_tty_free(&mut c.tty))
+        });
+    }
     let mut tried = Vec::new();
     while !image_can_add(&totals, size, limits) {
         let Some(oldest) = image_find_oldest(keep, size, limits, &tried) else {
@@ -398,6 +400,7 @@ pub fn image_create(
 
 /// Create an image that shares the pixels of `parent`, from `offset` bytes after the start of the
 /// pixels of the parent.
+#[cfg_attr(not(test), expect(dead_code))] // For the Kitty protocol.
 pub fn image_create_with_parent(
     limits: &Limits,
     type_: ImageType,

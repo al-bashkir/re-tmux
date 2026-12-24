@@ -279,8 +279,6 @@ use crate::{
 };
 
 #[cfg(feature = "images")]
-mod image_;
-#[cfg(feature = "images")]
 mod image_draw;
 #[cfg(feature = "images")]
 mod image_fallback;
@@ -290,10 +288,6 @@ mod image_grid;
 mod image_sixel;
 #[cfg(feature = "images")]
 mod image_store;
-#[cfg(feature = "images")]
-use image_::{ImageId, ImageList};
-#[cfg(feature = "images")]
-use image_sixel::sixel_image;
 
 #[cfg(feature = "utempter")]
 mod utempter;
@@ -1236,14 +1230,6 @@ struct screen {
     tabs: Option<Box<BitStr>>,
     /// the selection (none for no selection)
     sel: Option<Box<screen_sel>>,
-
-    /// The images on the screen, the oldest first (none until there is one). The store has the
-    /// images; an ID that the store does not know any more is dropped when a list is walked.
-    #[cfg(feature = "images")]
-    images: ImageList,
-    /// The images saved by the alternate screen.
-    #[cfg(feature = "images")]
-    saved_images: ImageList,
 
     /// The lines that a screen write context collects (none until the first context; one line
     /// for each row). The Box makes the field one pointer, null for none (see `titles`).
@@ -2476,9 +2462,6 @@ enum TtyTarget {
     /// A pane, for the scroll of the output that sync mode held back: where a command would
     /// redraw the pane, redraws of the lines are collected, and the flush draws them.
     PanePending(PaneId),
-    /// A pane, for the image commands: they have no redraw.
-    #[cfg(feature = "images")]
-    PaneImage(PaneId),
 }
 
 bitflags::bitflags! {
@@ -2508,8 +2491,6 @@ enum tty_ctx_data {
     None,
     /// A count: characters, lines, columns.
     N(u32),
-    #[cfg(feature = "images")]
-    Image(ImageId),
 }
 
 impl tty_ctx_data {
@@ -2527,7 +2508,7 @@ impl tty_ctx_data {
 /// terminals (`tty_send`) makes it from what it borrows, so the commands only read it for the
 /// time of the write.
 struct tty_src<'a> {
-    /// The screen of the write. An image drawn alone (`tty_draw_images`) has none.
+    /// The screen of the write.
     s: Option<&'a screen>,
     /// The cell of a cell command, or of the attributes of a line of cells.
     cell: Option<&'a grid_cell>,

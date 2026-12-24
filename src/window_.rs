@@ -2975,6 +2975,11 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
             log_debug!("{}: %%{} resize {}x{}", "window_pane_resize", wp.id, sx, sy,);
             let reflow = wp.base.saved_grid.is_none();
             screen_resize(&mut wp.base, sx, sy, reflow);
+            // Show more of the images that were cut at the right edge.
+            #[cfg(feature = "images")]
+            if sx > r.osx {
+                crate::image_grid::image_grid_resize_width(wp.base.grid(), sx);
+            }
 
             (r, wp.modes.first().copied())
         })
