@@ -1,7 +1,9 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: extended cells have room for 8 and then double, and a line is larger.
+
 # history_bytes and history_all_bytes count the stored cell entries: 5 bytes
-# for a cell and 23 for an extended cell, as tmux packs them.
+# for a cell and 24 for an extended cell, as tmux packs them.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -22,10 +24,10 @@ until $TMUX capture-pane -p | grep -q '^abXY$'; do
 done
 
 all=$($TMUX display -p '#{history_all_bytes}')
-[ "$all" = "24,960,20,100,2,46" ] ||
-    fail "history_all_bytes is '$all', expected '24,960,20,100,2,46'"
+[ "$all" = "24,1344,20,100,8,192" ] ||
+    fail "history_all_bytes is '$all', expected '24,1344,20,100,8,192'"
 bytes=$($TMUX display -p '#{history_bytes}')
-[ "$bytes" = 1106 ] || fail "history_bytes is '$bytes', expected '1106'"
+[ "$bytes" = 1636 ] || fail "history_bytes is '$bytes', expected '1636'"
 
 $TMUX kill-server 2>/dev/null
 exit 0

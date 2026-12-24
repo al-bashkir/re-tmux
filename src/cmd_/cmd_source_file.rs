@@ -86,7 +86,10 @@ fn cmd_source_file_complete_cb(data: SourceFileRef, item: CmdqItemId) -> cmd_ret
         }
     }
 
-    cfg_print_causes(item);
+    // While the configuration loads, the causes wait for its end.
+    if CFG_FINISHED.load(atomic::Ordering::Acquire) {
+        cfg_print_causes(item);
+    }
     // The data and the reference to the client go here.
     drop(data);
     cmd_retval::CMD_RETURN_NORMAL
@@ -94,15 +97,12 @@ fn cmd_source_file_complete_cb(data: SourceFileRef, item: CmdqItemId) -> cmd_ret
 
 /// Queue the item that ends the command, after the commands of the files.
 fn cmd_source_file_complete(data: &SourceFileRef) {
-    if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
-        return;
-    }
-
     let (c, retval, after) = {
         let d = data.borrow();
         (d.client_id(), d.retval, d.after)
     };
-    if retval == cmd_retval::CMD_RETURN_ERROR
+    if CFG_FINISHED.load(atomic::Ordering::Acquire)
+        && retval == cmd_retval::CMD_RETURN_ERROR
         && let Some(c) = c
     {
         with_state(|st| {
@@ -134,6 +134,18 @@ fn cmd_source_file_done(data: &SourceFileRef, call: FileCall<'_>) {
         let d = data.borrow();
         (d.item, d.client_id(), d.after, d.flags)
     };
+
+    // A lost client reads no more files: end the command. The server goes on with the files that
+    // it reads itself.
+    let dead = call
+        .client
+        .and_then(client_flags_and_session)
+        .is_some_and(|(flags, _)| flags.intersects(client_flag::DEAD));
+    if dead {
+        cmd_source_file_complete(data);
+        cmdq_continue_id(item);
+        return;
+    }
 
     if call.error != 0 {
         cmdq_error_bytes_id(

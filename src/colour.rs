@@ -228,7 +228,7 @@ pub fn colour_dim(c: i32, dim: u32) -> i32 {
 /// Convert a colour that is not a theme colour to an SGR escape sequence for a terminal with the
 /// colour flags `flags` (`TERM_256COLOURS` and `TERM_RGBCOLOURS`): a colour the terminal does not have
 /// is changed to the nearest one it has. None for a colour with no sequence.
-fn colour_to_sgr(mut colour: i32, bg: bool, flags: term_flags) -> Option<String> {
+fn colour_to_sgr(mut colour: i32, bg: bool, flags: term_flags, colours: i32) -> Option<String> {
     let o: i32 = if bg { 40 } else { 30 };
 
     if colour == 8 || colour == 9 {
@@ -239,8 +239,17 @@ fn colour_to_sgr(mut colour: i32, bg: bool, flags: term_flags) -> Option<String>
         let (r, g, b) = colour_split_rgb(colour);
         colour = colour_find_rgb(r, g, b);
     }
-    if !flags.intersects(term_flags::TERM_256COLOURS) && colour & COLOUR_FLAG_256 != 0 {
+    // `colours` is the number of colours of a terminal without 256.
+    if colours < 256 && colour & COLOUR_FLAG_256 != 0 {
         colour = colour_256to16(colour);
+        if colour & 8 != 0 {
+            colour &= 7;
+            if colours >= 16 {
+                colour += 90;
+            }
+        }
+    } else if colours < 16 && (90..=97).contains(&colour) {
+        colour -= 90;
     }
 
     if colour & COLOUR_FLAG_RGB != 0 {
@@ -269,11 +278,21 @@ pub fn colour_toescape(c: Option<ClientId>, mut colour: i32, bg: bool) -> Option
     let client = c.and_then(|c| {
         with_client(c, |c| {
             let open = c.tty.flags.intersects(tty_flags::TTY_OPENED) && c.tty.term.is_some();
-            (open.then(|| c.tty.term().flags), c.tty.theme_colours)
+            let term = open.then(|| {
+                let flags = c.tty.term().flags;
+                let colours = if flags.intersects(term_flags::TERM_256COLOURS) {
+                    256
+                } else {
+                    c.tty.number(tty_code_code::TTYC_COLORS)
+                };
+                (flags, colours)
+            });
+            (term, c.tty.theme_colours)
         })
     });
+    let mut colours = 256;
     if let Some((Some(term), _)) = client {
-        flags = term;
+        (flags, colours) = term;
     }
 
     if colour & COLOUR_FLAG_THEME != 0 {
@@ -284,7 +303,7 @@ pub fn colour_toescape(c: Option<ClientId>, mut colour: i32, bg: bool) -> Option
         };
     }
 
-    colour_to_sgr(colour, bg, flags)
+    colour_to_sgr(colour, bg, flags, colours)
 }
 
 /// Convert colour to a string.
@@ -1294,7 +1313,7 @@ mod tests {
     #[test]
     fn sgr_for_each_kind_of_colour() {
         let all = term_flags::TERM_256COLOURS | term_flags::TERM_RGBCOLOURS;
-        let sgr = |c: &str, bg: bool, flags| colour_to_sgr(colour_fromstring(c), bg, flags);
+        let sgr = |c: &str, bg: bool, flags| colour_to_sgr(colour_fromstring(c), bg, flags, 256);
         assert_eq!(sgr("red", false, all).as_deref(), Some("\x1b[31m"));
         assert_eq!(sgr("red", true, all).as_deref(), Some("\x1b[41m"));
         assert_eq!(sgr("brightred", false, all).as_deref(), Some("\x1b[91m"));
@@ -1310,35 +1329,38 @@ mod tests {
             Some("\x1b[48;2;255;128;0m")
         );
         // A number that is not a colour (the format code does not call this for -1).
-        assert_eq!(colour_to_sgr(50, false, all), None);
+        assert_eq!(colour_to_sgr(50, false, all, 256), None);
     }
 
-    // A terminal with fewer colours gets the nearest colour it has. As in C, a colour that maps
-    // to 8 to 15 of the 16 colours has no sequence (those are not 0 to 7 or 90 to 97).
+    // A terminal with fewer colours gets the nearest colour it has: a bright one is its bright
+    // colour with 16 colours and the plain one with 8.
     #[test]
     fn sgr_for_a_terminal_with_fewer_colours() {
         let no_rgb = term_flags::TERM_256COLOURS;
         let none = term_flags::empty();
+        let sgr = |c: &str, bg: bool, flags, colours| {
+            colour_to_sgr(colour_fromstring(c), bg, flags, colours)
+        };
         assert_eq!(
-            colour_to_sgr(colour_fromstring("#ff0000"), false, no_rgb).as_deref(),
+            sgr("#ff0000", false, no_rgb, 256).as_deref(),
             Some("\x1b[38;5;196m")
         );
-        assert_eq!(
-            colour_to_sgr(colour_fromstring("colour22"), false, none).as_deref(),
-            Some("\x1b[32m")
-        );
-        assert_eq!(
-            colour_to_sgr(colour_fromstring("colour16"), true, none).as_deref(),
-            Some("\x1b[40m")
-        );
-        assert_eq!(
-            colour_to_sgr(colour_fromstring("colour196"), true, none),
-            None
-        );
-        assert_eq!(
-            colour_to_sgr(colour_fromstring("#ff0000"), false, none),
-            None
-        );
+        for (colour, bg, colours, want) in [
+            ("colour22", false, 8, "\x1b[32m"),
+            ("colour16", true, 8, "\x1b[40m"),
+            ("colour196", true, 8, "\x1b[41m"),
+            ("colour196", true, 16, "\x1b[101m"),
+            ("#ff0000", false, 8, "\x1b[31m"),
+            ("#ff0000", false, 16, "\x1b[91m"),
+            ("brightred", false, 8, "\x1b[31m"),
+            ("brightred", false, 16, "\x1b[91m"),
+        ] {
+            assert_eq!(
+                sgr(colour, bg, none, colours).as_deref(),
+                Some(want),
+                "{colour} {colours}"
+            );
+        }
     }
 
     #[test]

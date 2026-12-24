@@ -1,8 +1,9 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: 3.8 takes a negative delay.
 
 # run-shell: -d waits before it runs the command (a foreground command keeps
-# the client until it has run, and -b does not); 0 and a negative time do not
-# wait, and a bad time is an error. -C runs a tmux command, also with a delay
+# the client until it has run, and -b does not); 0 does not wait, and a bad or
+# negative time is an error. -C runs a tmux command, also with a delay
 # and a target. -t puts the output in a pane (in view mode) instead of the
 # client, for a command that ends and for one in the background. The exit
 # status is the status of the command, with the text "'cmd' returned N" after
@@ -88,7 +89,7 @@ want "-d 1" "$($TMUX run-shell -d 1 'echo delayed')" delayed
 t1=$(now)
 [ $((t1 - t0)) -ge 900 ] || fail "-d 1 waited only $((t1 - t0)) ms"
 want "-d 0" "$($TMUX run-shell -d 0 'echo zero')" zero
-want "-d -1" "$($TMUX run-shell -d -1 'echo negative')" negative
+want "-d -1" "$(err run-shell -d -1 'echo x')" "invalid delay time: -1"
 want "-d bad" "$(err run-shell -d abc 'echo x')" "invalid delay time: abc"
 want "-d bad 2" "$(err run-shell -d 0.2s 'echo x')" "invalid delay time: 0.2s"
 want "-d value" "$(err run-shell -d)" "command run-shell: -d expects an argument"

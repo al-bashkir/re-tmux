@@ -520,6 +520,11 @@ impl window {
             new_xpixel: 0,
             new_ypixel: 0,
             redraw_scene_generation: 0,
+            damage: Vec::new(),
+            #[cfg(feature = "images")]
+            scroll_generation: 0,
+            #[cfg(feature = "images")]
+            scroll_pending: false,
             menu: None,
             menu_last_px: 0,
             menu_last_py: 0,
@@ -661,11 +666,14 @@ pub fn window_pane_destroy_ready_id(id: PaneId) -> bool {
             {
                 return false;
             }
-            // Not while the pty still has output to read, piped or not.
-            if wp
-                .pty()
-                .is_some_and(|fd| crate::sys::fionread(fd).is_ok_and(|n| n > 0))
-            {
+            // Not while the pty still has output to read, piped or not. FIONREAD of Linux does not
+            // count all of it: poll makes it do so.
+            if wp.pty().is_some_and(|fd| {
+                if cfg!(target_os = "linux") {
+                    let _ = crate::sys::wait_readable(fd, 0);
+                }
+                crate::sys::fionread(fd).is_ok_and(|n| n > 0)
+            }) {
                 return false;
             }
 
@@ -946,9 +954,68 @@ impl window_pane {
     }
 }
 
-/// Close the pty of a pane, if it has one: the record of the terminal is removed (with utempter),
-/// the event of the pty is freed first, and then the descriptor closes.
+/// Add a utmp record for the terminal of a pane with a process, if the option utmp is on and it has
+/// none. Without the feature utempter there are no records.
+pub fn window_pane_utmp_add(id: PaneId) {
+    #[cfg(feature = "utempter")]
+    {
+        use window_pane_flags as f;
+        if options_global_number("utmp") == 0 {
+            return;
+        }
+        let host =
+            CString::new(format!("tmux({}).%{}", std::process::id(), id.0)).unwrap_or_default();
+        let added = with_state(|st| {
+            st.panes.with_mut_any(id, |p| {
+                if p.flags
+                    .intersects(f::PANE_EMPTY | f::PANE_EXITED | f::PANE_UTMP)
+                {
+                    return false;
+                }
+                let Some(fd) = p.pty() else {
+                    return false;
+                };
+                crate::utempter::add_record(fd, &host);
+                p.flags |= f::PANE_UTMP;
+                true
+            })
+        });
+        if added == Some(true) {
+            let _ = crate::sys::kill(std::process::id() as i32, libc::SIGCHLD);
+        }
+    }
+    #[cfg(not(feature = "utempter"))]
+    let _ = id;
+}
+
+/// Remove the utmp record of the terminal of a pane, if it has one.
+pub fn window_pane_utmp_remove(id: PaneId) {
+    #[cfg(feature = "utempter")]
+    {
+        let removed = with_state(|st| {
+            st.panes.with_mut_any(id, |p| {
+                if !p.flags.intersects(window_pane_flags::PANE_UTMP) {
+                    return false;
+                }
+                if let Some(fd) = p.pty() {
+                    crate::utempter::remove_record(fd);
+                }
+                p.flags &= !window_pane_flags::PANE_UTMP;
+                true
+            })
+        });
+        if removed == Some(true) {
+            let _ = crate::sys::kill(std::process::id() as i32, libc::SIGCHLD);
+        }
+    }
+    #[cfg(not(feature = "utempter"))]
+    let _ = id;
+}
+
+/// Close the pty of a pane, if it has one: the utmp record is removed, the event of the pty is
+/// freed first, and then the descriptor closes.
 pub fn window_pane_close_pty(id: PaneId) {
+    window_pane_utmp_remove(id);
     // The pty and the event are taken out of the pane in one scope; the calls that free them run
     // after it.
     let taken = with_state(|st| {
@@ -959,11 +1026,6 @@ pub fn window_pane_close_pty(id: PaneId) {
     let Some((fd, event)) = taken else {
         return;
     };
-    #[cfg(feature = "utempter")]
-    {
-        crate::utempter::remove_record(std::os::fd::AsFd::as_fd(&fd));
-        let _ = crate::sys::kill(std::process::id() as i32, libc::SIGCHLD);
-    }
     drop(event);
     crate::sys::close(fd);
 }
@@ -1077,8 +1139,8 @@ pub fn window_update_focus_id(w: WindowId) {
 }
 
 /// Is the pane `wp` the active pane of its window `w`, and does a client that has focus show that
-/// window with no overlay and no menu over it? The client has an attached session, and the window
-/// is the current window of the session.
+/// window with no menu over it? The client has an attached session, and the window is the current
+/// window of the session.
 fn window_pane_has_focus_id(wp: PaneId, w: WindowId) -> bool {
     let active = with_state(|st| {
         st.windows
@@ -1089,15 +1151,10 @@ fn window_pane_has_focus_id(wp: PaneId, w: WindowId) -> bool {
     }
     all_client_ids().any(|c| {
         let shown = with_state(|st| {
-            st.clients.with(c, |c| {
-                (
-                    c.session,
-                    c.flags.intersects(client_flag::FOCUSED),
-                    c.tty.overlay.is_none(),
-                )
-            })
+            st.clients
+                .with(c, |c| (c.session, c.flags.intersects(client_flag::FOCUSED)))
         });
-        let Some((Some(s), true, true)) = shown else {
+        let Some((Some(s), true)) = shown else {
             return false;
         };
         with_state(|st| st.sessions.with_any(s, |s| s.attached != 0)) == Some(true)
@@ -1171,7 +1228,8 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
     if modal.is_some() && modal != Some(wp) {
         return false;
     }
-    if window_is_zoomed_id(w) && !window_pane_is_visible_id(wp) {
+    let unzoomed = window_is_zoomed_id(w) && !window_pane_is_visible_id(wp);
+    if unzoomed {
         window_unzoom_id(w, true);
     }
     // The unzoom can change the active pane.
@@ -1203,7 +1261,15 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
     }
 
     tty_update_window_offset(w);
-    server_redraw_window_id(w);
+
+    // An unzoom moves every pane and needs a full redraw. Else only the borders and status of the
+    // old and new active pane look different.
+    if unzoomed {
+        server_redraw_window_id(w);
+    } else {
+        server_redraw_window_borders_id(w);
+        server_status_window_id(w);
+    }
     if notify {
         window_fire_pane_changed(w, wp, lastwp);
     }
@@ -1218,14 +1284,133 @@ fn window_pane_get_palette(wp: Option<&window_pane>, c: i32) -> i32 {
     }
 }
 
-/// Redraw the panes from `wp` to the active pane if their active and inactive styles differ, and
-/// bring a floating pane to the front.
-pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
+/// The class of a pane in the Z order: a class is in front of the classes after it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ZindexClass {
+    Modal,
+    AlwaysOnTop,
+    Normal,
+}
+
+/// The Z order class of a pane of a window.
+pub fn window_pane_zindex_class_id(w: WindowId, wp: PaneId) -> ZindexClass {
+    if window_modal_id(w) == Some(wp) {
+        ZindexClass::Modal
+    } else if pane_flags_of(wp).intersects(window_pane_flags::PANE_ALWAYSONTOP) {
+        ZindexClass::AlwaysOnTop
+    } else {
+        ZindexClass::Normal
+    }
+}
+
+/// Is the pane floating, also when it is hidden (it has no cell and its floating cell is saved)?
+pub fn window_pane_is_floating_with_hidden_id(wp: PaneId) -> bool {
+    let flags_of = |(w, lc): (WindowId, LayoutCellId)| layout_cell_flags(w, lc);
+    layout_pane_cell(wp)
+        .and_then(flags_of)
+        .or_else(|| layout_pane_saved_cell(wp).and_then(flags_of))
+        .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
+}
+
+fn window_pane_has_cell_id(wp: PaneId) -> bool {
+    with_state(|st| st.panes.with_any(wp, |p| p.layout_cell.is_some())) == Some(true)
+}
+
+/// The floating pane of the same class next to `wp` in the Z order, in front of it (`front`) or
+/// behind it. Hidden panes are skipped.
+pub fn window_pane_zindex_adjacent_id(w: WindowId, wp: PaneId, front: bool) -> Option<PaneId> {
+    let step = |from| pane_list_neighbour(w, PaneList::ZIndex, from, !front).map(|i| i.id);
+    let mut other = step(wp)?;
+    while !window_pane_has_cell_id(other) {
+        other = step(other)?;
+    }
+    (pane_is_floating_id(other)
+        && window_pane_zindex_class_id(w, other) == window_pane_zindex_class_id(w, wp))
+    .then_some(other)
+}
+
+/// Put a pane before the first pane of the Z order, the modal pane excepted, for which `stop` is
+/// true.
+fn window_pane_z_move(w: WindowId, wp: PaneId, stop: impl Fn(PaneId) -> bool) {
+    pane_list_remove(w, PaneList::ZIndex, wp);
+    let modal = window_modal_id(w);
+    let before = window_pane_ids_of(w, PaneList::ZIndex)
+        .into_iter()
+        .find(|&other| modal != Some(other) && stop(other));
+    let pos = before.map_or(PaneListPos::Tail, PaneListPos::Before);
+    pane_list_insert(w, PaneList::ZIndex, pos, wp);
+}
+
+pub fn window_pane_is_always_on_top_id(wp: PaneId) -> bool {
+    pane_flags_of(wp).intersects(window_pane_flags::PANE_ALWAYSONTOP)
+}
+
+/// Move a floating or hidden pane to the front of its class.
+pub fn window_raise_pane_id(w: WindowId, wp: PaneId) {
+    if window_pane_has_cell_id(wp) && !pane_is_floating_id(wp) {
+        return;
+    }
+    let previous = || pane_list_neighbour(w, PaneList::ZIndex, wp, false).map(|i| i.id);
+    let old = previous();
+    let on_top = window_pane_is_always_on_top_id(wp);
+    window_pane_z_move(w, wp, |other| {
+        on_top
+            || !window_pane_is_always_on_top_id(other)
+            || !window_pane_is_floating_with_hidden_id(other)
+    });
+    if previous() == old {
+        return;
+    }
+    if let Some(place) = window_pane_place_id(wp) {
+        window_redraw_floating_pane(wp, place);
+    }
+    redraw_invalidate_scene_id(w);
+}
+
+/// Move a pane to the back of its class.
+pub fn window_lower_pane_id(w: WindowId, wp: PaneId) {
+    if window_modal_id(w) == Some(wp) {
+        return;
+    }
+    let on_top = window_pane_is_always_on_top_id(wp);
+    window_pane_z_move(w, wp, |other| {
+        !window_pane_is_floating_with_hidden_id(other)
+            || (on_top && !window_pane_is_always_on_top_id(other))
+    });
+    window_pane_set_flags_id(wp, window_pane_flags::PANE_REDRAW);
+    redraw_invalidate_scene_id(w);
+}
+
+/// Restore the Z order after panes change their places: always-on-top floating panes are in front,
+/// and the modal pane is first.
+pub fn window_fix_pane_zindex_id(w: WindowId) {
+    let (mut order, rest): (Vec<PaneId>, Vec<PaneId>) = window_pane_ids_of(w, PaneList::ZIndex)
+        .into_iter()
+        .partition(|&wp| window_pane_is_always_on_top_id(wp) && pane_is_floating_id(wp));
+    order.extend(rest);
+    if let Some(modal) = window_modal_id(w) {
+        order.retain(|&wp| wp != modal);
+        order.insert(0, modal);
+    }
+    for wp in order {
+        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, wp);
+    }
+}
+
+/// Bring a floating pane to the front if `raise`, and redraw the panes from `wp` to the active
+/// pane if their active and inactive styles differ.
+pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId, raise: bool) {
     let Some((active, modal)) = window_links(w) else {
         return;
     };
     if modal.is_some() && modal != Some(wp) {
         return;
+    }
+    if raise
+        && pane_is_floating_id(wp)
+        && pane_list_first(w, PaneList::ZIndex).map(|i| i.id) != Some(wp)
+    {
+        window_raise_pane_id(w, wp);
     }
     if active == Some(wp) {
         return;
@@ -1255,21 +1440,71 @@ pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
             break;
         }
 
-        // If the pane is floating, move to the front.
-        if pane_is_floating_id(cur) {
-            pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, cur);
-            with_state(|st| {
-                st.panes
-                    .with_mut_any(cur, |p| p.flags |= window_pane_flags::PANE_REDRAW)
-            });
-            redraw_invalidate_scene_id(w);
-        }
-
         match active {
             Some(a) => cur = a,
             None => break,
         }
     }
+}
+
+/// Record the damage of a floating pane at the given place, with its border and scrollbar.
+fn window_damage_floating_pane(
+    w: WindowId,
+    id: PaneId,
+    (xoff, yoff, sx, sy): (i32, i32, u32, u32),
+) {
+    let (mut sb_left, mut sb_right) = (0, 0);
+    if window_pane_scrollbar_reserve_id(id)
+        && let Some((left, width)) = with_state(|st| {
+            let left = st
+                .windows
+                .with_any(w, |win| win.sb_pos == PANE_SCROLLBARS_LEFT)?;
+            let width = st.panes.with_any(id, |p| {
+                p.scrollbar_style
+                    .width
+                    .saturating_add(p.scrollbar_style.pad)
+            })?;
+            Some((left, i64::from(width)))
+        })
+    {
+        if left {
+            sb_left = width;
+        } else {
+            sb_right = width;
+        }
+    }
+    let x0 = (i64::from(xoff) - 1 - sb_left).max(0);
+    let x1 = i64::from(xoff) + i64::from(sx) + sb_right;
+    let y0 = (i64::from(yoff) - 1).max(0);
+    let y1 = i64::from(yoff) + i64::from(sy);
+    if x1 >= x0 && y1 >= y0 {
+        let cells = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
+        redraw_damage_window(
+            w,
+            cells(x0),
+            cells(y0),
+            cells(x1 - x0 + 1),
+            cells(y1 - y0 + 1),
+        );
+    }
+}
+
+/// Draw the old area of a floating pane that moved or changed size, and its new one. `old` is the
+/// offset and size before: (xoff, yoff, sx, sy).
+pub fn window_redraw_floating_pane(id: PaneId, old: (i32, i32, u32, u32)) {
+    let Some(w) = pane_window_id(id) else {
+        return;
+    };
+    window_damage_floating_pane(w, id, old);
+    if let Some(new) = window_pane_place_id(id) {
+        window_damage_floating_pane(w, id, new);
+    }
+    server_status_window_id(w);
+}
+
+/// The offset and size of a pane: (xoff, yoff, sx, sy).
+pub fn window_pane_place_id(id: PaneId) -> Option<(i32, i32, u32, u32)> {
+    with_state(|st| st.panes.with_any(id, |p| (p.xoff, p.yoff, p.sx, p.sy)))
 }
 
 /// Does a floating pane, including its borders and scrollbar, overlap any cell of another pane,
@@ -1296,7 +1531,7 @@ pub fn window_get_active_at_id(w: WindowId, x: u32, y: u32) -> Option<PaneId> {
         .into_iter()
         .filter_map(|id| pane_geometry_in(id, &win))
         .collect();
-    active_at(win.status, &z, x, y)
+    active_at(win.status, win.separate, &z, x, y)
 }
 
 /// The pane at a place of a window that a name gives: top, bottom, left, right, top-left,
@@ -1340,6 +1575,20 @@ pub fn window_find_string_id(w: WindowId, s: &str) -> Option<PaneId> {
         return None;
     }
 
+    // With separate borders the edge of the window is a border: take the cell inside it.
+    if win.separate {
+        if x == 0 {
+            x = 1;
+        } else if x == right_edge && win.sx > 1 {
+            x = win.sx - 2;
+        }
+        if y == top {
+            y = top.wrapping_add(1);
+        } else if y == bottom && bottom > top {
+            y = bottom - 1;
+        }
+    }
+
     window_get_active_at_id(w, x, y)
 }
 
@@ -1366,7 +1615,7 @@ pub fn window_zoom_id(wp: PaneId) -> i32 {
     let active = window_active_id(w);
     if active != Some(wp)
         && active.is_none_or(|a| {
-            !pane_flags_of(a).intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+            !pane_flags_of(a).intersects(window_pane_flags::PANE_ALWAYSONTOP)
                 || !pane_is_floating_id(a)
         })
     {
@@ -1410,16 +1659,18 @@ pub fn window_zoom_id(wp: PaneId) -> i32 {
         let Some(lg) = saved else {
             continue;
         };
-        if wp1 == wp || !flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+        if wp1 == wp || !flags.intersects(window_pane_flags::PANE_ALWAYSONTOP) {
             continue;
         }
         if let Some(lc) = layout_floating_pane(w, Some(wp), lg) {
             layout_assign_pane(lc, wp1, false);
         }
     }
-    // A floating zoom target is now tiled, so put it behind the floats.
+    // A floating zoom target is now tiled, so put it behind the floats; a modal pane stays first.
     let saved_cell = with_state(|st| st.panes.with_any(wp, |p| p.saved_layout_cell)).flatten();
-    if pane_cell_flags_id(wp, saved_cell).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0) {
+    if window_modal_id(w) != Some(wp)
+        && pane_cell_flags_id(wp, saved_cell).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
+    {
         pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, wp);
     }
     with_state(|st| {
@@ -1462,7 +1713,7 @@ pub fn window_unzoom_id(w: WindowId, notify: bool) -> i32 {
         if flags.intersects(window_pane_flags::PANE_ZOOMED) {
             zoomed = Some(wp);
         }
-        if !flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+        if !flags.intersects(window_pane_flags::PANE_ALWAYSONTOP) {
             continue;
         }
         if flags.intersects(window_pane_flags::PANE_ZOOMED) {
@@ -1512,16 +1763,10 @@ pub fn window_unzoom_id(w: WindowId, notify: bool) -> i32 {
     if let Some(zoomed) = zoomed
         && pane_is_floating_id(zoomed)
     {
-        pane_list_remove(w, PaneList::ZIndex, zoomed);
         if Some(zoomed) == window_active_id(w) {
-            pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, zoomed);
+            window_raise_pane_id(w, zoomed);
         } else {
-            let first_tiled = window_z_pane_ids(w).find(|&wp| !pane_is_floating_id(wp));
-            let pos = match first_tiled {
-                None => PaneListPos::Tail,
-                Some(wp) => PaneListPos::Before(wp),
-            };
-            pane_list_insert(w, PaneList::ZIndex, pos, zoomed);
+            window_lower_pane_id(w, zoomed);
         }
     }
     layout_fix_panes(w, None);
@@ -1537,7 +1782,7 @@ pub fn window_unzoom_id(w: WindowId, notify: bool) -> i32 {
 
 /// The pane the window is zoomed on: the last tiled pane in the z-order, or none if the window is
 /// not zoomed.
-fn window_zoomed_pane_id(w: WindowId) -> Option<PaneId> {
+pub fn window_zoomed_pane_id(w: WindowId) -> Option<PaneId> {
     if !window_is_zoomed_id(w) {
         return None;
     }
@@ -1566,7 +1811,7 @@ pub fn window_active_pane_is_over_zoom_id(w: WindowId) -> bool {
     };
     let over = with_state(|st| {
         st.panes.with_any(active, |p| {
-            p.flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+            p.flags.intersects(window_pane_flags::PANE_ALWAYSONTOP)
         })
     });
     over == Some(true) && layout_pane_is_floating(active)
@@ -1619,7 +1864,7 @@ pub fn window_pop_zoom_id(w: WindowId) -> bool {
         });
         let active = window_active_id(w);
         if let Some(a) = active
-            && (!pane_flags_of(a).intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+            && (!pane_flags_of(a).intersects(window_pane_flags::PANE_ALWAYSONTOP)
                 || !pane_is_floating_id(a))
         {
             wp = Some(a);
@@ -1646,7 +1891,7 @@ pub fn window_add_pane_id(
 ) -> Option<PaneId> {
     let func = "window_add_pane";
     let (sx, sy) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy)))?;
-    let (active, modal) = window_links(w)?;
+    let active = window_active_id(w);
     let other = other.or(active);
 
     let wp = window_pane_create_id(w, sx, sy, hlimit)?;
@@ -1675,12 +1920,17 @@ pub fn window_add_pane_id(
         };
         pane_list_insert(w, list, pos, wp);
     }
-    let pos = match modal {
-        _ if !flags.intersects(spawn_flags::SPAWN_FLOATING) => PaneListPos::Tail,
-        Some(m) => PaneListPos::After(m),
-        None => PaneListPos::Head,
-    };
-    pane_list_insert(w, PaneList::ZIndex, pos, wp);
+    if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
+        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, wp);
+    } else {
+        if flags.intersects(spawn_flags::SPAWN_ALWAYSONTOP) {
+            window_pane_set_flags_id(wp, window_pane_flags::PANE_ALWAYSONTOP);
+        }
+        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp);
+        if !flags.intersects(spawn_flags::SPAWN_MODAL) {
+            window_raise_pane_id(w, wp);
+        }
+    }
 
     redraw_invalidate_scene_id(w);
     Some(wp)
@@ -1752,6 +2002,11 @@ pub fn window_pane_set_wait_item_id(wp: PaneId, item: CmdqItemId) {
     with_state(|st| st.panes.with_mut_any(wp, |p| p.wait_item = item));
 }
 
+/// Does a command queue item wait for the command of this pane?
+pub fn window_pane_has_wait_item_id(wp: PaneId) -> bool {
+    with_state(|st| st.panes.with_any(wp, |p| p.wait_item.is_some())) == Some(true)
+}
+
 /// Set the title of a pane. False if the pane is gone or the title is not valid.
 pub fn window_pane_set_title_id(wp: PaneId, title: &[u8]) -> bool {
     with_state(|st| {
@@ -1806,21 +2061,7 @@ pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<P
     if window_links(w).is_none() {
         return;
     }
-    if marked_pane() == Some(wp) {
-        server_clear_marked();
-    }
-    with_state(|st| {
-        st.windows.with_mut_any(w, |w| {
-            if w.modal_last == Some(wp) {
-                w.modal_last = None;
-            }
-            if w.was_zoomed == Some(wp) {
-                w.was_zoomed = None;
-            }
-        })
-    });
-
-    window_pane_stack_remove_id(w, wp);
+    window_forget_pane_id(w, wp);
     let Some((active, modal)) = window_links(w) else {
         return;
     };
@@ -1860,6 +2101,36 @@ pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<P
         window_link_modal_id(w, None);
         with_state(|st| st.windows.with_mut_any(w, |w| w.modal_last = None));
     }
+}
+
+/// The modal pane of a window does not give the focus back to a pane that left the window.
+pub fn window_forget_modal_last_id(w: WindowId, wp: PaneId) {
+    with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            if w.modal_last == Some(wp) {
+                w.modal_last = None;
+            }
+        })
+    });
+}
+
+/// Forget the links of a window to a pane that goes: the mark, the modal and the zoom history and
+/// the stack of last panes.
+fn window_forget_pane_id(w: WindowId, wp: PaneId) {
+    if marked_pane() == Some(wp) {
+        server_clear_marked();
+    }
+    with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            if w.modal_last == Some(wp) {
+                w.modal_last = None;
+            }
+            if w.was_zoomed == Some(wp) {
+                w.was_zoomed = None;
+            }
+        })
+    });
+    window_pane_stack_remove_id(w, wp);
     redraw_invalidate_scene_id(w);
 }
 
@@ -1949,14 +2220,15 @@ pub fn window_pane_zindex_id(wp: PaneId) -> (u32, bool) {
     let Some(w) = pane_window_id(wp) else {
         return (0, false);
     };
+    let modal = window_modal_id(w);
     with_pane_list(w, PaneList::ZIndex, |v| {
         let mut i = 0;
         for item in v {
-            let floating = pane_is_floating_id(item.id);
+            let raised = modal == Some(item.id) || pane_is_floating_id(item.id);
             if item.id == wp {
-                return (i + u32::from(!floating), true);
+                return (i + u32::from(!raised), true);
             }
-            i += u32::from(floating);
+            i += u32::from(raised);
         }
         (i, false)
     })
@@ -1994,6 +2266,15 @@ pub fn window_destroy_panes_id(w: WindowId) {
     }
 
     while let Some(i) = pane_list_first(w, PaneList::Panes) {
+        window_forget_pane_id(w, i.id);
+        if let Some((active, modal)) = window_links(w) {
+            if active == Some(i.id) {
+                window_link_active_id(w, None);
+            }
+            if modal == Some(i.id) {
+                window_link_modal_id(w, None);
+            }
+        }
         pane_list_remove(w, PaneList::Panes, i.id);
         pane_list_remove(w, PaneList::ZIndex, i.id);
         window_pane_destroy_id(i.id);
@@ -2072,7 +2353,7 @@ pub fn window_pane_printable_flags_id(wp: PaneId) -> String {
     if pane_is_floating_id(wp) {
         flags.push('F');
     }
-    if pane_flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+    if pane_flags.intersects(window_pane_flags::PANE_ALWAYSONTOP) {
         flags.push('A');
     }
     if modal == Some(wp) {
@@ -2140,6 +2421,7 @@ impl window_pane {
             xoff: 0,
             yoff: 0,
             flags: window_pane_flags::empty(),
+            visible_scenes: 0,
             sb_slider_y: 0,
             sb_slider_h: 0,
             sb_auto_visible: false,
@@ -2161,6 +2443,8 @@ impl window_pane {
             cmd_start_time: 0,
             cmd_end_time: 0,
             cmd_status: -1,
+            cmd_line: None,
+            program: None,
             event: None,
             fd: None,
             offset: window_pane_offset { used: 0 },
@@ -2168,7 +2452,7 @@ impl window_pane {
             resize_queue: VecDeque::new(),
             resize_timer: Timer::new(),
             sync_timer: Timer::new(),
-            sync_dirty: Vec::new(),
+            write_timer: Timer::new(),
             ictx: None,
             cached_gc: grid_cell::ZERO,
             cached_active_gc: grid_cell::ZERO,
@@ -2187,6 +2471,8 @@ impl window_pane {
             screen: ShownScreen::Base,
             base: screen::default(),
             status_screen: screen::default(),
+            status_generation: 0,
+            status_dim: 0,
             modes: Vec::new(),
             searchstr: None,
             searchregex: 0,
@@ -2196,6 +2482,8 @@ impl window_pane {
             border_gc: grid_cell::ZERO,
             active_border_gc_set: 0,
             active_border_gc: grid_cell::ZERO,
+            border_dim: 0,
+            active_border_dim: 0,
             control_bg: -1,
             control_fg: -1,
         }
@@ -2465,7 +2753,7 @@ fn window_pane_destroy_id(id: PaneId) {
     window_pane_clear_prompt(id);
 
     window_pane_free_modes(id);
-    screen_write_clear_dirty(id);
+    screen_write_clear_pending(id);
 
     window_pane_close_pty(id);
     // The parser goes out of the table first: its drop calls server code.
@@ -2483,6 +2771,7 @@ fn window_pane_destroy_id(id: PaneId) {
         s.panes.with_any(id, |p| {
             p.resize_timer.del();
             p.sync_timer.del();
+            p.write_timer.del();
             p.sb_auto_timer.del();
         })
     });
@@ -2672,6 +2961,7 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
         return;
     }
 
+    screen_write_flush_batch(id);
     screen_write_stop_sync_id(id);
 
     // The queue, the size and the screen change in one scope. The mode and the event come after
@@ -2692,6 +2982,11 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
             log_debug!("{}: %%{} resize {}x{}", "window_pane_resize", wp.id, sx, sy,);
             let reflow = wp.base.saved_grid.is_none();
             screen_resize(&mut wp.base, sx, sy, reflow);
+            // Show more of the images that were cut at the right edge.
+            #[cfg(feature = "images")]
+            if sx > r.osx {
+                crate::image_grid::image_grid_resize_width(wp.base.grid(), sx);
+            }
 
             (r, wp.modes.first().copied())
         })
@@ -2734,9 +3029,9 @@ pub fn window_pane_keep_through<R>(id: PaneId, read_only: bool, f: impl FnOnce()
 }
 
 /// Put a pane in a mode, or make a mode of the pane the first one. The result is 0 if the pane is
-/// in the mode now, and 1 if it was in the mode already (the first one), or the mode cannot start,
-/// or the pane is gone. A mode that does not stack (`WINDOW_MODE_NO_STACK`) first leaves the mode
-/// that shows. `item`, `fs` and `args` are for the `init` function of the mode, which reads them
+/// in the mode now, 1 if it was in the mode already (the first one), or the mode cannot start, or
+/// the pane is gone, and -1 if leaving the mode that shows killed the pane. A mode that does not
+/// stack (`WINDOW_MODE_NO_STACK`) first leaves the mode that shows. `item`, `fs` and `args` are for the `init` function of the mode, which reads them
 /// and keeps none of them; `-k` in `args` kills the pane when the mode ends.
 pub fn window_pane_set_mode_id(
     id: PaneId,
@@ -2763,9 +3058,12 @@ pub fn window_pane_set_mode_id(
             return 1;
         }
         if head_mode.flags & WINDOW_MODE_NO_STACK != 0 {
-            // C kills the pane here (display-panes -k) and goes on to use it.
-            window_mode_set_kill(head, false);
+            // The reset kills the pane of a mode with -k (display-panes -k).
+            let kill = with_state(|st| st.modes.with_any(head, |wme| wme.kill)) == Some(true);
             window_pane_reset_mode_id(id);
+            if kill {
+                return -1;
+            }
         }
     }
     let p = window_pane_mode_first_id(id)
@@ -2817,12 +3115,28 @@ pub fn window_pane_set_mode_id(
         st.panes
             .with_mut_any(id, |p| p.screen = ShownScreen::Mode(mode_id))
     });
+    // A copy mode that comes back to the front can have missed a resize. With the redraw flag set
+    // first, the resize sends nothing to the terminal: the redraw of the pane does.
+    if std::ptr::eq(mode, &raw const WINDOW_COPY_MODE)
+        && let Some((sx, sy)) = with_state(|st| st.panes.with_any(id, |p| (p.sx, p.sy)))
+    {
+        window_pane_set_flags_id(id, window_pane_flags::PANE_REDRAW);
+        window_mode_resize(mode_id, sx, sy);
+    }
 
     window_pane_mode_redraw(id);
     window_fire_pane_mode_changed("pane-mode-entered", id, p, Some(name), true);
     window_fire_pane_mode_changed("pane-mode-changed", id, p, Some(name), true);
 
     0
+}
+
+/// What is under the mouse in the window may have changed.
+pub fn window_set_update_pointer(w: WindowId) {
+    with_state(|st| {
+        st.windows
+            .with_mut_any(w, |win| win.flags |= window_flag::UPDATEPOINTER)
+    });
 }
 
 /// After a mode was set or reset: ask for a redraw of the pane, fix the layout, and redraw the
@@ -2841,6 +3155,7 @@ fn window_pane_mode_redraw(id: PaneId) {
         return;
     };
     layout_fix_panes(w, None);
+    window_set_update_pointer(w);
 
     server_redraw_window_borders_id(w);
     server_status_window_id(w);
@@ -2973,6 +3288,33 @@ pub fn window_pane_pending_id(id: PaneId) -> Option<Vec<u8>> {
     .flatten()
 }
 
+/// Replace the program status of a pane and tell the clients that show the pane as active.
+pub fn window_pane_set_program_status(wp: PaneId, status: Option<program_status>) {
+    let changed = with_state(|st| {
+        st.panes
+            .with_mut_any(wp, |p| p.program = status.map(Box::new))
+    });
+    if changed.is_some() && window_pane_exists_any(wp) {
+        server_client_program_status_changed(wp);
+    }
+}
+
+/// Clear the program status of a pane. Without `all`, done and error stay. Gives true if the pane
+/// had a status.
+pub fn window_pane_clear_program_status(wp: PaneId, all: bool) -> bool {
+    let Some(state) = with_state(|st| {
+        st.panes
+            .with_any(wp, |p| p.program.as_ref().map(|s| s.state))
+    })
+    .flatten() else {
+        return false;
+    };
+    if all || !matches!(state, "done" | "error") {
+        window_pane_set_program_status(wp, None);
+    }
+    true
+}
+
 /// Open a prompt owned by a pane, drawn over the pane instead of the status line. `c` is the
 /// client that opens it (the callbacks get the client that types). A pane that is not in the table
 /// gets no prompt.
@@ -3086,7 +3428,7 @@ fn window_pane_prompt_mouse(
         return not_handled;
     };
     // The prompt is on the last row of the pane, the first one with the status line at the top.
-    let at_top = c.is_some_and(|c| status_at_line_id(c) == 0);
+    let at_top = c.is_some_and(status_position_top);
     let py = if at_top { Some(0) } else { sy.checked_sub(1) };
     if py != Some(y) {
         return not_handled;
@@ -3209,11 +3551,24 @@ pub fn window_pane_write_id(id: PaneId, buf: &[u8]) {
     });
 }
 
-fn window_pane_copy_paste(id: PaneId, buf: &[u8]) {
+fn window_pane_copy_paste(id: PaneId, key: key_code, buf: &[u8]) {
     for other in synchronized_panes(id) {
+        if !window_pane_takes_paste(other, key) {
+            continue;
+        }
         log_debug!("window_pane_copy_paste: {}", String::from_utf8_lossy(buf));
         window_pane_write_id(other, buf);
     }
+}
+
+/// The markers of a paste go only to a pane with the bracketed paste mode. The pane has no mode,
+/// so it shows its base screen.
+fn window_pane_takes_paste(id: PaneId, key: key_code) -> bool {
+    !KEYC_IS_PASTE(key)
+        || with_state(|st| {
+            st.panes
+                .with_any(id, |p| p.base.mode.intersects(mode_flag::MODE_BRACKETPASTE))
+        }) == Some(true)
 }
 
 fn window_pane_copy_key(id: PaneId, key: key_code) {
@@ -3232,10 +3587,6 @@ pub fn window_pane_paste_id(id: PaneId, key: key_code, buf: &[u8]) {
             {
                 return None;
             }
-            // A pane with no mode shows its base screen.
-            if KEYC_IS_PASTE(key) && !p.base.mode.intersects(mode_flag::MODE_BRACKETPASTE) {
-                return None;
-            }
             Some(pane_synchronizes(p))
         })
     })
@@ -3243,11 +3594,13 @@ pub fn window_pane_paste_id(id: PaneId, key: key_code, buf: &[u8]) {
         return;
     };
 
-    log_debug!("window_pane_paste: {}", String::from_utf8_lossy(buf));
-    window_pane_write_id(id, buf);
+    if window_pane_takes_paste(id, key) {
+        log_debug!("window_pane_paste: {}", String::from_utf8_lossy(buf));
+        window_pane_write_id(id, buf);
+    }
 
     if sync {
-        window_pane_copy_paste(id, buf);
+        window_pane_copy_paste(id, key, buf);
     }
 }
 
@@ -3403,6 +3756,15 @@ struct WindowFacts {
     status: pane_status,
     /// The `pane-border-lines` of the window.
     lines: pane_lines,
+    /// Each tiled pane has its own borders.
+    separate: bool,
+}
+
+impl WindowFacts {
+    /// The cells between the content of two tiled panes that are side by side.
+    fn gap(&self) -> i32 {
+        if self.separate { 2 } else { 1 }
+    }
 }
 
 /// Read what the navigation functions need of a window. None if the window is gone, or has no
@@ -3430,6 +3792,8 @@ fn window_facts(w: WindowId) -> Option<WindowFacts> {
                 status,
                 lines: pane_lines::try_from(options_get_number___::<i32>(oo, "pane-border-lines"))
                     .unwrap_or_default(),
+                separate: options_get_number___::<i32>(oo, "pane-border-type")
+                    != PANE_BORDER_TYPE_JOINED,
             })
         })
     })
@@ -3608,7 +3972,13 @@ impl PaneGeometry {
 }
 
 /// The pane at the cell x,y of a window that has no modal pane. `z` is the panes in z order.
-fn active_at(status: pane_status, z: &[PaneGeometry], x: u32, y: u32) -> Option<PaneId> {
+fn active_at(
+    status: pane_status,
+    separate: bool,
+    z: &[PaneGeometry],
+    x: u32,
+    y: u32,
+) -> Option<PaneId> {
     // A floating pane is above every tiled pane, including their status lines, so check those
     // first.
     if let Some(g) = z.iter().find(|g| g.floating && g.contains(x, y)) {
@@ -3641,7 +4011,15 @@ fn active_at(status: pane_status, z: &[PaneGeometry], x: u32, y: u32) -> Option<
         // The offsets are signed: a pane with a scrollbar on the left may start before 0.
         let (xoff, yoff) = (xoff as i64, yoff as i64);
         let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
-        if !g.floating {
+        if !g.floating && separate {
+            // Tiled with its own borders: all of them.
+            if x < xoff - 1 || x > xoff + sx {
+                continue;
+            }
+            if y < yoff - 1 || y > yoff + sy {
+                continue;
+            }
+        } else if !g.floating {
             // Tiled - to and including the right border, excluding the bottom border.
             if x < xoff || x > xoff + sx {
                 continue;
@@ -3705,12 +4083,12 @@ fn find_up(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Opti
             }
         }
         pane_status::PANE_STATUS_BOTTOM => {
-            if edge == 0 {
-                edge = win.sy as i32;
+            if edge == win.gap() - 1 {
+                edge = win.sy as i32 + win.gap() - 1;
             }
         }
         _ => {
-            if edge == 0 {
+            if edge == win.gap() - 1 {
                 edge = win.sy as i32 + 1;
             }
         }
@@ -3724,7 +4102,7 @@ fn find_up(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Opti
         if next.id == me.id {
             return false;
         }
-        if yoff.wrapping_add(sy as i32).wrapping_add(1) != edge {
+        if yoff.wrapping_add(sy as i32).wrapping_add(win.gap()) != edge {
             return false;
         }
         let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
@@ -3736,7 +4114,7 @@ fn find_up(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Opti
 fn find_down(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Option<PaneId> {
     let (_, yoff, _, sy) = me.full;
 
-    let mut edge = yoff.wrapping_add(sy as i32).wrapping_add(1);
+    let mut edge = yoff.wrapping_add(sy as i32).wrapping_add(win.gap());
     match win.status {
         pane_status::PANE_STATUS_TOP => {
             if edge >= win.sy as i32 {
@@ -3744,13 +4122,13 @@ fn find_down(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Op
             }
         }
         pane_status::PANE_STATUS_BOTTOM => {
-            if edge >= win.sy as i32 - 1 {
-                edge = 0;
+            if edge >= win.sy as i32 + win.gap() - 2 {
+                edge = win.gap() - 1;
             }
         }
         _ => {
             if edge >= win.sy as i32 {
-                edge = 0;
+                edge = win.gap() - 1;
             }
         }
     }
@@ -3777,7 +4155,7 @@ fn find_left(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Op
     let (xoff, yoff, _sx, sy) = me.full;
 
     let mut edge = xoff;
-    if edge == 0 {
+    if edge == win.gap() - 1 {
         edge = win.sx as i32 + 1;
     }
 
@@ -3789,7 +4167,7 @@ fn find_left(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Op
         if next.id == me.id {
             return false;
         }
-        if xoff.wrapping_add(sx as i32).wrapping_add(1) != edge {
+        if xoff.wrapping_add(sx as i32).wrapping_add(win.gap()) != edge {
             return false;
         }
         let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
@@ -3801,9 +4179,9 @@ fn find_left(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Op
 fn find_right(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Option<PaneId> {
     let (xoff, _yoff, sx, _sy) = me.full;
 
-    let mut edge = xoff.wrapping_add(sx as i32).wrapping_add(1);
+    let mut edge = xoff.wrapping_add(sx as i32).wrapping_add(win.gap());
     if edge >= win.sx as i32 {
-        edge = 0;
+        edge = win.gap() - 1;
     }
 
     // The span of the pane itself, without its scrollbar (as C).
@@ -4390,26 +4768,25 @@ pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, 
         let (call, done) = match event {
             FileEvent::Read(call) => (call, false),
             FileEvent::Done(call) => (call, true),
-            FileEvent::Check => return,
+            FileEvent::Check(_) => return,
         };
         let alive = with_state(|st| st.panes.contains(wp));
-        let dead = client_flags_and_session(c)
-            .is_none_or(|(flags, _)| flags.intersects(client_flag::DEAD));
-        if let Some(id) = handler_file.get()
-            && (!alive || dead)
-        {
-            if !alive {
-                with_state(|st| {
-                    st.clients.with_mut_any(c, |c| {
-                        c.retval = 1;
-                        c.flags |= client_flag::EXIT;
-                    })
-                });
-            }
-            file_cancel_id(id);
-        } else if handler_file.get().is_none() || done || call.error != 0 {
+        let file = handler_file.get();
+        if file.is_some() && !alive {
+            with_state(|st| {
+                st.clients.with_mut_any(c, |c| {
+                    c.retval = 1;
+                    c.flags |= client_flag::EXIT;
+                })
+            });
+        }
+        if file.is_none() || done || call.error != 0 {
             cmdq_continue_id(item);
             drop(held.take());
+        } else if let Some(id) = file
+            && !alive
+        {
+            file_cancel_id(id);
         } else {
             let len = call.buffer.len();
             let data = call.buffer.data();
@@ -4540,11 +4917,17 @@ pub fn window_pane_buffer(id: PaneId) -> Option<PaneBuffer> {
     })
 }
 
-/// Set the cursor of the screen that a pane shows to the default of its options (the options are read
-/// first). Do nothing if the pane is gone.
+/// Set the cursor of the screen that a pane shows to the default of its options, or to the copy
+/// mode cursor of its window in copy and view mode (the options are read first). Do nothing if the
+/// pane is gone.
 pub fn window_pane_default_cursor_id(id: PaneId) {
     // The options are read before the screen is borrowed: the screen can be in the pane.
-    let Some(cursor) = screen_default_cursor(OptionsOwner::Pane(id)) else {
+    let cursor = if window_pane_mode_id(id) == WINDOW_PANE_NO_MODE {
+        screen_default_cursor(OptionsOwner::Pane(id))
+    } else {
+        pane_window_id(id).and_then(screen_copy_cursor)
+    };
+    let Some(cursor) = cursor else {
         return;
     };
     with_state(|st| {
@@ -4641,9 +5024,7 @@ fn window_pane_scrollbar_redraw_visibility(id: PaneId) {
         return;
     };
     with_state(|st| {
-        st.windows.with_mut_any(w, |win| {
-            win.redraw_scene_generation = win.redraw_scene_generation.wrapping_add(1);
-        });
+        st.windows.with_mut_any(w, redraw_invalidate_scene);
         st.panes
             .with_mut_any(id, |p| p.flags |= window_pane_flags::PANE_REDRAW);
     });
@@ -4944,6 +5325,34 @@ pub fn window_pane_get_theme_id(id: PaneId) -> client_theme {
     }
 }
 
+/// Fire the hook of a pane that became visible or invisible on the clients. True if it did.
+pub fn window_pane_update_visible(id: PaneId) -> bool {
+    let visible = with_state(|st| {
+        st.panes.with_mut(id, |p| {
+            let visible = p.visible_scenes != 0;
+            if p.flags.intersects(window_pane_flags::PANE_DESTROYED)
+                || visible == p.flags.intersects(window_pane_flags::PANE_VISIBLE)
+            {
+                return None;
+            }
+            p.flags.set(window_pane_flags::PANE_VISIBLE, visible);
+            Some(visible)
+        })
+    })
+    .flatten();
+    let Some(visible) = visible else {
+        return false;
+    };
+    let name = if visible {
+        "pane-visible"
+    } else {
+        "pane-invisible"
+    };
+    log_debug!("window_pane_update_visible: %{} {}", id.0, name);
+    events_fire_pane(name, id);
+    true
+}
+
 /// Tell the pane about a change of theme, if it has asked for them.
 pub fn window_pane_send_theme_update_id(id: PaneId) {
     if window_pane_exited_id(id) {
@@ -5077,6 +5486,29 @@ pub fn window_get_pane_status_id(w: WindowId) -> i32 {
         }
         _ => pane_status::PANE_STATUS_OFF as i32,
     }
+}
+
+/// Does each tiled pane of the window have its own borders (`pane-border-type` is not `joined`)?
+pub fn window_border_type_is_separate_id(w: WindowId) -> bool {
+    window_border_type_id(w) != PANE_BORDER_TYPE_JOINED
+}
+
+/// The option `pane-border-type` of a window. A window with no options has the default.
+pub fn window_border_type_id(w: WindowId) -> i32 {
+    with_state(|st| {
+        st.windows.with_any(w, |win| {
+            win.options
+                .as_deref()
+                .map(|o| options_get_number___::<i32>(o, "pane-border-type"))
+        })
+    })
+    .flatten()
+    .unwrap_or(PANE_BORDER_TYPE_JOINED)
+}
+
+/// Does the mode that shows in a pane (the first of its modes) fill the whole zoomed window?
+pub fn pane_mode_fills_window(id: PaneId) -> bool {
+    pane_first_mode(id).is_some_and(|(_, flags)| flags & WINDOW_MODE_FILL_WINDOW != 0)
 }
 
 /// Get the pane-border-status setting of a pane: a floating pane has its own.
@@ -5275,6 +5707,8 @@ mod tests {
             windows: RbIndex::new(),
             statusat: 0,
             statuslines: 0,
+            sidestatusat: -1,
+            sidestatuswidth: 0,
             options: None,
             flags: 0,
             attached: 0,
@@ -5698,7 +6132,26 @@ mod tests {
             modal: None,
             status,
             lines: pane_lines::PANE_LINES_SINGLE,
+            separate: false,
         }
+    }
+
+    /// With separate borders two content cells are between two panes, and the first pane
+    /// starts at 1.
+    #[test]
+    fn separate_borders_have_two_cells_between_panes() {
+        let mut win = facts(pane_status::PANE_STATUS_OFF);
+        win.separate = true;
+        let a = tiled(1, 1, 1, 38, 22, 0);
+        let b = tiled(2, 41, 1, 38, 22, 0);
+        let all = [a, b];
+        for find in [find_right, find_left] {
+            assert_eq!(find(&win, &a, &all), Some(PaneId(2)));
+            assert_eq!(find(&win, &b, &all), Some(PaneId(1)));
+        }
+        let status = pane_status::PANE_STATUS_OFF;
+        assert_eq!(active_at(status, true, &all, 0, 0), Some(PaneId(1)));
+        assert_eq!(active_at(status, true, &all, 40, 5), Some(PaneId(2)));
     }
 
     /// The pane that is next to another in each direction is the one that touches its edge, the
@@ -5749,21 +6202,27 @@ mod tests {
         let z = [float, tile];
         let status = pane_status::PANE_STATUS_OFF;
 
-        assert_eq!(active_at(status, &z, 12, 6), Some(PaneId(2)));
+        assert_eq!(active_at(status, false, &z, 12, 6), Some(PaneId(2)));
         // The top left border cell of the floating pane.
-        assert_eq!(active_at(status, &z, 9, 4), Some(PaneId(2)));
-        assert_eq!(active_at(status, &z, 8, 4), Some(PaneId(1)));
+        assert_eq!(active_at(status, false, &z, 9, 4), Some(PaneId(2)));
+        assert_eq!(active_at(status, false, &z, 8, 4), Some(PaneId(1)));
         let mut bare = float;
         bare.no_lines = true;
-        assert_eq!(active_at(status, &[bare, tile], 9, 4), Some(PaneId(1)));
-        assert_eq!(active_at(status, &[bare, tile], 10, 5), Some(PaneId(2)));
+        assert_eq!(
+            active_at(status, false, &[bare, tile], 9, 4),
+            Some(PaneId(1))
+        );
+        assert_eq!(
+            active_at(status, false, &[bare, tile], 10, 5),
+            Some(PaneId(2))
+        );
         // Outside the window.
-        assert_eq!(active_at(status, &[tile], 200, 0), None);
+        assert_eq!(active_at(status, false, &[tile], 200, 0), None);
         // A pane that is not visible has no cell.
         let mut hidden = tile;
         hidden.visible = false;
         assert!(!hidden.contains(1, 1));
-        assert_eq!(active_at(status, &[hidden], 1, 1), None);
+        assert_eq!(active_at(status, false, &[hidden], 1, 1), None);
     }
 
     /// The status line of a pane (the line over it) belongs to the pane when the status is on top.
@@ -5774,11 +6233,11 @@ mod tests {
         let z = [a, b];
         // The border line between them is the status line of the lower pane.
         assert_eq!(
-            active_at(pane_status::PANE_STATUS_TOP, &z, 5, 11),
+            active_at(pane_status::PANE_STATUS_TOP, false, &z, 5, 11),
             Some(PaneId(2))
         );
         assert_eq!(
-            active_at(pane_status::PANE_STATUS_OFF, &z, 5, 11),
+            active_at(pane_status::PANE_STATUS_OFF, false, &z, 5, 11),
             Some(PaneId(1))
         );
     }
@@ -5925,6 +6384,28 @@ mod tests {
     /// The flags of a pane in the table.
     fn pane_flags(id: PaneId) -> window_pane_flags {
         with_state(|st| st.panes.with_any(id, |p| p.flags)).expect("the pane is in the table")
+    }
+
+    /// The kernel can still hold output that `FIONREAD` does not count: the pane must wait for it.
+    #[test]
+    fn a_pane_with_output_that_was_just_written_is_not_ready_to_be_destroyed() {
+        use std::io::{Read as _, Write as _};
+        let (master, slave) = crate::sys::openpty();
+        let mut reader = std::fs::File::from(master.try_clone().unwrap());
+        let mut writer = std::fs::File::from(slave);
+        let id = PaneId(0);
+        let mut wp = Box::new(window_pane::new(id.0, None, None, 0, 0));
+        wp.fd = Some(master);
+        wp.flags |= window_pane_flags::PANE_EXITED;
+        with_state(|s| s.panes.insert(id, wp, 1));
+
+        assert!(window_pane_destroy_ready_id(id));
+        for i in 0..2000 {
+            writer.write_all(b"x").unwrap();
+            assert!(!window_pane_destroy_ready_id(id), "write {i}");
+            reader.read_exact(&mut [0]).unwrap();
+        }
+        assert!(window_pane_destroy_ready_id(id));
     }
 
     #[test]

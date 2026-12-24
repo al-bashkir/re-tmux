@@ -24,6 +24,7 @@ use crate::*;
 
 // Choice option type lists.
 static OPTIONS_TABLE_MODE_KEYS_LIST: [&str; 2] = ["emacs", "vi"];
+static OPTIONS_TABLE_UNICODE_CLUSTER_WIDTH_LIST: [&str; 3] = ["1", "2", "separate"];
 static OPTIONS_TABLE_CLOCK_MODE_STYLE_LIST: [&str; 4] =
     ["12", "24", "12-with-seconds", "24-with-seconds"];
 static OPTIONS_TABLE_STATUS_LIST: [&str; 6] = ["off", "on", "2", "3", "4", "5"];
@@ -32,9 +33,20 @@ static OPTIONS_TABLE_STATUS_KEYS_LIST: [&str; 2] = ["emacs", "vi"];
 static OPTIONS_TABLE_STATUS_JUSTIFY_LIST: [&str; 4] =
     ["left", "centre", "right", "absolute-centre"];
 static OPTIONS_TABLE_STATUS_POSITION_LIST: [&str; 2] = ["top", "bottom"];
+static OPTIONS_TABLE_SIDE_STATUS_LIST: [&str; 3] = ["off", "left", "right"];
 static OPTIONS_TABLE_BELL_ACTION_LIST: [&str; 4] = ["none", "any", "current", "other"];
 static OPTIONS_TABLE_VISUAL_BELL_LIST: [&str; 3] = ["off", "on", "both"];
 static OPTIONS_TABLE_CURSOR_STYLE_LIST: [&str; 7] = [
+    "default",
+    "blinking-block",
+    "block",
+    "blinking-underline",
+    "underline",
+    "blinking-bar",
+    "bar",
+];
+static OPTIONS_TABLE_COPY_CURSOR_STYLE_LIST: [&str; 8] = [
+    "inherit",
     "default",
     "blinking-block",
     "block",
@@ -48,10 +60,11 @@ static OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST: [&str; 2] = ["right", "left"
 static OPTIONS_TABLE_PANE_STATUS_LIST: [&str; 5] =
     ["off", "top", "bottom", "top-floating", "bottom-floating"];
 static OPTIONS_TABLE_PANE_BORDER_INDICATORS_LIST: [&str; 4] = ["off", "colour", "arrows", "both"];
-static OPTIONS_TABLE_PANE_BORDER_LINES_LIST: [&str; 7] = [
-    "single", "double", "heavy", "simple", "number", "spaces", "none",
+static OPTIONS_TABLE_PANE_BORDER_LINES_LIST: [&str; 8] = [
+    "single", "double", "heavy", "simple", "number", "spaces", "none", "rounded",
 ];
-static OPTIONS_TABLE_POPUP_BORDER_LINES_LIST: [&str; 7] = [
+static OPTIONS_TABLE_PANE_BORDER_TYPE_LIST: [&str; 3] = ["joined", "separate", "separate-active"];
+static OPTIONS_TABLE_MENU_BORDER_LINES_LIST: [&str; 7] = [
     "single", "double", "heavy", "simple", "rounded", "padded", "none",
 ];
 static OPTIONS_TABLE_SET_CLIPBOARD_LIST: [&str; 3] = ["off", "external", "on"];
@@ -70,11 +83,12 @@ static OPTIONS_TABLE_COPY_MODE_LINE_NUMBERS_LIST: [&str; 5] =
 
 #[rustfmt::skip]
 /// Map of name conversions.
-pub static OPTIONS_OTHER_NAMES: [options_name_map; 7] = [
+pub static OPTIONS_OTHER_NAMES: [options_name_map; 8] = [
     options_name_map::new("display-panes-color", "display-panes-colour"),
     options_name_map::new("display-panes-active-color", "display-panes-active-colour"),
     options_name_map::new("clock-mode-color", "clock-mode-colour"),
     options_name_map::new("cursor-color", "cursor-colour"),
+    options_name_map::new("copy-mode-cursor-color", "copy-mode-cursor-colour"),
     options_name_map::new("prompt-cursor-color", "prompt-cursor-colour"),
     options_name_map::new("prompt-command-cursor-color", "prompt-command-cursor-colour"),
     options_name_map::new("pane-colors", "pane-colours"),
@@ -147,6 +161,69 @@ pub const OPTIONS_TABLE_STATUS_FORMAT1: &str = concat!(
     "#[pop-default]",
     "#[norange default]"
 );
+
+/// The default of `side-status-format`: the sessions (when there is more than one), with the
+/// windows of the session of the client below its row, or else the windows.
+const OPTIONS_TABLE_SIDE_STATUS_FORMAT: &str = {
+    macro_rules! window {
+        () => {
+            concat!(
+                "#[range=window|#{window_index} #{E:window-status-style}]",
+                "#I:#W#{?window_flags,#{window_flags}, }",
+                "#[norange default]#[nl]"
+            )
+        };
+    }
+    macro_rules! current {
+        () => {
+            concat!(
+                "#[range=window|#{window_index} list=focus ",
+                "#{?#{!=:#{E:window-status-current-style},default},",
+                "#{E:window-status-current-style},",
+                "#{E:window-status-style}",
+                "}",
+                "]",
+                "#I:#W#{?window_flags,#{window_flags}, }",
+                "#[norange list=on default]#[nl]"
+            )
+        };
+    }
+    macro_rules! branch {
+        () => {
+            concat!(
+                "#[acs fg=themelightgrey]#{?window_end_flag,mq,tq}+",
+                "#[noacs default] "
+            )
+        };
+    }
+    concat!(
+        "#[list=on]",
+        "#[list=left-marker]#[acs]-#[noacs]#[nl]",
+        "#[list=right-marker]#[acs].#[noacs]#[nl]",
+        "#{?#{e|>:#{server_sessions},1},",
+        "#{S:",
+        "#[range=session|#{session_id}]",
+        "#{session_name}",
+        "#[norange]#[nl]",
+        "#{?#{==:#{session_name},#{client_session}},",
+        "#{W:",
+        branch!(),
+        window!(),
+        ",",
+        branch!(),
+        current!(),
+        "}",
+        ",}",
+        "}",
+        ",",
+        "#{W:",
+        window!(),
+        ",",
+        current!(),
+        "}",
+        "}"
+    )
+};
 
 pub const OPTIONS_TABLE_STATUS_FORMAT2: &str = concat!(
     "#[align=left]",
@@ -269,7 +346,18 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 272] = [
+pub static OPTIONS_TABLE: [options_table_entry;
+    289 + cfg!(feature = "utempter") as usize + 3 * cfg!(feature = "images") as usize] = [
+    options_table_entry {
+        name: "ambiguous-width",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SERVER,
+        minimum: 1,
+        maximum: 2,
+        default_num: 1,
+        text: Some("Width of characters with ambiguous East Asian width."),
+        ..options_table_entry::const_default()
+    },
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -308,7 +396,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_ARRAY,
         default_str: Some(
-            "split-pane=split-window,splitp=split-window,server-info=show-messages -JT,info=show-messages -JT,choose-window=choose-tree -w,choose-session=choose-tree -s",
+            "split-pane=split-window,splitp=split-window,server-info=show-messages -JT,info=show-messages -JT,choose-window=choose-tree -w,choose-session=choose-tree -s,help=list-commands -h",
         ),
         separator: Some(","),
         text: Some(
@@ -366,6 +454,14 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         default_str: Some(TMUX_TERM),
         text: Some("Default for the 'TERM' environment variable."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "disable-backoff",
+        type_: options_table_type::OPTIONS_TABLE_FLAG,
+        scope: OPTIONS_TABLE_SERVER,
+        default_num: 0,
+        text: Some("Whether to disable output backoff for slow clients."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -450,6 +546,41 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         ),
         ..options_table_entry::const_default()
     },
+    #[cfg(feature = "images")]
+    options_table_entry {
+        name: "image-size-limit",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SERVER,
+        minimum: 1,
+        maximum: u32::MAX,
+        default_num: 64 * 1024 * 1024,
+        unit: Some("bytes"),
+        text: Some("Maximum size of an uploaded or decoded image."),
+        ..options_table_entry::const_default()
+    },
+    #[cfg(feature = "images")]
+    options_table_entry {
+        name: "image-total-count-limit",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SERVER,
+        minimum: 1,
+        maximum: i32::MAX as u32,
+        default_num: 1000,
+        text: Some("Maximum number of stored images."),
+        ..options_table_entry::const_default()
+    },
+    #[cfg(feature = "images")]
+    options_table_entry {
+        name: "image-total-size-limit",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SERVER,
+        minimum: 1,
+        maximum: u32::MAX,
+        default_num: 1024 * 1024 * 1024,
+        unit: Some("bytes"),
+        text: Some("Maximum total image pixel memory."),
+        ..options_table_entry::const_default()
+    },
     options_table_entry {
         name: "input-buffer-size",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -494,7 +625,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         name: "menu-border-lines",
         type_: options_table_type::OPTIONS_TABLE_CHOICE,
         scope: OPTIONS_TABLE_WINDOW,
-        choices: &OPTIONS_TABLE_POPUP_BORDER_LINES_LIST,
+        choices: &OPTIONS_TABLE_MENU_BORDER_LINES_LIST,
         default_num: box_lines::BOX_LINES_SINGLE as i64,
         text: Some(
             "Type of characters used to draw menu border lines. Some of these are only supported on terminals with UTF-8 support.",
@@ -662,7 +793,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         name: "light-theme-black",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},gray10,black}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray95,black}"),
         text: Some("Light theme colour for black."),
         ..options_table_entry::const_default()
     },
@@ -670,7 +801,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         name: "light-theme-white",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},gray95,white}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray10,white}"),
         text: Some("Light theme colour for white."),
         ..options_table_entry::const_default()
     },
@@ -739,6 +870,17 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         ..options_table_entry::const_default()
     },
     options_table_entry {
+        name: "unicode-cluster-width",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_SERVER,
+        choices: &OPTIONS_TABLE_UNICODE_CLUSTER_WIDTH_LIST,
+        default_num: 2,
+        text: Some(
+            "How to handle Unicode clusters such as Indic conjuncts: joined and one or two columns wide, or each character separately.",
+        ),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
         name: "user-keys",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SERVER,
@@ -748,6 +890,15 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         text: Some(
             "User key assignments. Each sequence in the list is translated into a key: 'User0', 'User1' and so on.",
         ),
+        ..options_table_entry::const_default()
+    },
+    #[cfg(feature = "utempter")]
+    options_table_entry {
+        name: "utmp",
+        type_: options_table_type::OPTIONS_TABLE_FLAG,
+        scope: OPTIONS_TABLE_SERVER,
+        default_num: 1,
+        text: Some("Whether to maintain utmp records."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -980,6 +1131,14 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         ..options_table_entry::const_default()
     },
     options_table_entry {
+        name: "mouse-pointer",
+        type_: options_table_type::OPTIONS_TABLE_FLAG,
+        scope: OPTIONS_TABLE_SESSION,
+        default_num: 0,
+        text: Some("Whether to change the mouse pointer shape on terminals that support it."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
         name: "prefix",
         type_: options_table_type::OPTIONS_TABLE_KEY,
         scope: OPTIONS_TABLE_SESSION,
@@ -1028,6 +1187,43 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("#S:#I:#W - \"#T\" #{session_alerts}"),
         text: Some("Format of the terminal title to set."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "side-status",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_SESSION,
+        choices: &OPTIONS_TABLE_SIDE_STATUS_LIST,
+        default_num: 0,
+        text: Some("Whether to draw a vertical status line at the left or right of the terminal."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "side-status-format",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_SESSION,
+        default_str: Some(OPTIONS_TABLE_SIDE_STATUS_FORMAT),
+        text: Some("Format for the side status line."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "side-status-style",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_SESSION,
+        default_str: Some("fg=themegreen"),
+        flags: OPTIONS_TABLE_IS_STYLE,
+        separator: Some(","),
+        text: Some("Style of the side status line."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "side-status-width",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SESSION,
+        minimum: 1,
+        maximum: i16::MAX as u32,
+        default_num: 14,
+        text: Some("Width of the side status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1187,6 +1383,16 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: Some(","),
         text: Some("Style of the status line."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "prompt-completion-format",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_SESSION,
+        default_str: Some(
+            "#[dim]#{?is_selected,#[reverse],}#{q/e:completion_prefix}#[default,bold,underscore]#{?is_selected,#[reverse],}#{q/e:completion_suffix}",
+        ),
+        text: Some("Format of each inline command prompt completion."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1457,6 +1663,24 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         ..options_table_entry::const_default()
     },
     options_table_entry {
+        name: "copy-mode-cursor-colour",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some(""),
+        text: Some("Colour of the cursor in copy mode."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "copy-mode-cursor-style",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_WINDOW,
+        choices: &OPTIONS_TABLE_COPY_CURSOR_STYLE_LIST,
+        default_num: 0,
+        text: Some("Style of the cursor in copy mode."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
         name: "copy-mode-match-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
@@ -1487,11 +1711,19 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         ..options_table_entry::const_default()
     },
     options_table_entry {
+        name: "copy-mode-pointer-shape",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
+        default_str: Some("xterm"),
+        text: Some("Format of the mouse pointer shape in copy mode."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
         name: "copy-mode-position-format",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_str: Some(
-            "#[align=right]#{t/p:top_line_time}#{?#{e|>:#{top_line_time},0}, ,}[#{copy_position}/#{copy_position_limit}]#{?search_timed_out, (timed out),#{?search_count, (#{search_count}#{?search_count_partial,+,} results),}}",
+            "#[align=right]#{t/p:top_line_time}#{?#{e|>:#{top_line_time},0}, ,}[#{copy_position}/#{copy_position_limit}]#{?search_timed_out, (timed out),#{?search_count_present, (#{?#{==:#{search_count},0},0 matches,#{?search_count_partial,#{search_count}+ matches,#{?#{==:#{search_count},1},1 of 1 match,#{?search_count_current,#{search_count_current} of #{search_count} matches,#{search_count} matches}}}}),}}",
         ),
         text: Some("Format of the position indicator in copy mode."),
         ..options_table_entry::const_default()
@@ -1553,6 +1785,14 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         choices: &OPTIONS_TABLE_COPY_MODE_LINE_NUMBERS_LIST,
         default_num: 0,
         text: Some("Line number mode in copy mode."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "copy-mode-keep-column",
+        type_: options_table_type::OPTIONS_TABLE_FLAG,
+        scope: OPTIONS_TABLE_WINDOW,
+        default_num: 0,
+        text: Some("Keep the cursor column when moving vertically in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1722,6 +1962,17 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         ..options_table_entry::const_default()
     },
     options_table_entry {
+        name: "pane-border-type",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_WINDOW,
+        choices: &OPTIONS_TABLE_PANE_BORDER_TYPE_LIST,
+        default_num: PANE_BORDER_TYPE_JOINED as i64,
+        text: Some(
+            "How pane borders are drawn: 'joined' shares borders between adjacent panes, 'separate' draws a full border around each pane, 'separate-active' uses the same layout but only draws the border around the active pane.",
+        ),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
         name: "pane-colours",
         type_: options_table_type::OPTIONS_TABLE_COLOUR,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
@@ -1770,34 +2021,13 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         ..options_table_entry::const_default()
     },
     options_table_entry {
-        name: "popup-style",
+        name: "pointer-shape",
         type_: options_table_type::OPTIONS_TABLE_STRING,
-        scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("bg=themedarkgrey,fg=themewhite"),
-        flags: OPTIONS_TABLE_IS_STYLE,
-        separator: Some(","),
-        text: Some("Default style of popups."),
-        ..options_table_entry::const_default()
-    },
-    options_table_entry {
-        name: "popup-border-style",
-        type_: options_table_type::OPTIONS_TABLE_STRING,
-        scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("bg=themedarkgrey,fg=themelightgrey"),
-        flags: OPTIONS_TABLE_IS_STYLE,
-        separator: Some(","),
-        text: Some("Default style of popup borders."),
-        ..options_table_entry::const_default()
-    },
-    options_table_entry {
-        name: "popup-border-lines",
-        type_: options_table_type::OPTIONS_TABLE_CHOICE,
-        scope: OPTIONS_TABLE_WINDOW,
-        choices: &OPTIONS_TABLE_POPUP_BORDER_LINES_LIST,
-        default_num: box_lines::BOX_LINES_SINGLE as i64,
-        text: Some(
-            "Type of characters used to draw popup border lines. Some of these are only supported on terminals with UTF-8 support.",
+        scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
+        default_str: Some(
+            "#{?#{&&:#{border_side},#{||:#{==:#{mouse_location},Border},#{==:#{mouse_location},SideStatusBorder}}},#{?#{&&:#{pane_floating_flag},#{==:#{border_side},Top}},fleur,#{?#{||:#{==:#{border_side},Left},#{==:#{border_side},Right}},sb_h_double_arrow,sb_v_double_arrow}},#{?#{&&:#{==:#{mouse_location},Pane},#{&&:#{mouse_meta},#{pane_floating_flag}}},fleur,left_ptr}}",
         ),
+        text: Some("Format of the mouse pointer shape."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1849,6 +2079,16 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_num: 0,
         text: Some("Whether typing should be sent to all panes simultaneously."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "tiled-layout-min-columns",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_WINDOW,
+        minimum: 1,
+        maximum: u16::MAX as u32,
+        default_num: 1,
+        text: Some("Minimum number of columns in the 'tiled' layout. "),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1911,6 +2151,14 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: Some(","),
         text: Some("Default style of the active pane."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "window-default-command",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW,
+        default_str: Some(""),
+        text: Some("Default command to run in new panes. If set, overrides 'default-command'."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -2113,6 +2361,11 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
     ),
     options_table_hook!("command-error", "", "Run when a command fails."),
     options_table_hook!(
+        "key-table-changed",
+        "",
+        "Run when a client's key table is changed."
+    ),
+    options_table_hook!(
         "marked-pane-changed",
         "",
         "Run when the marked pane is set or cleared."
@@ -2158,6 +2411,11 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         "",
         "Run when the focus exits a pane, if the focus-events option is on."
     ),
+    options_table_pane_hook!(
+        "pane-invisible",
+        "",
+        "Run when a pane is no longer visible on any attached client."
+    ),
     options_table_pane_hook!("pane-mode-changed", "", "Run when a pane changes mode."),
     options_table_pane_hook!("pane-mode-entered", "", "Run when a pane enters a mode."),
     options_table_pane_hook!("pane-mode-exited", "", "Run when a pane exits a mode."),
@@ -2191,6 +2449,11 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         "pane-title-changed",
         "",
         "Run when a pane title is changed."
+    ),
+    options_table_pane_hook!(
+        "pane-visible",
+        "",
+        "Run when a pane becomes visible on an attached client."
     ),
     options_table_hook!("session-closed", "", "Run when a session is closed."),
     options_table_hook!("session-created", "", "Run when a new session is created."),

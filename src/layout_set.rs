@@ -198,6 +198,7 @@ fn print_root(t: &LayoutTree, func: &str) {
 
 /// Finish a layout set: fix the offsets and the panes, and tell the window.
 fn layout_set_finish(w: WindowId, func: &str) {
+    layout_fit(w);
     layout_fix_offsets(w);
     layout_fix_panes(w, None);
 
@@ -417,12 +418,22 @@ fn layout_set_main(w: WindowId, vertical: bool, mirrored: bool, func: &str) {
     }
     n -= 1; // take off main pane
 
+    // With separate borders the main cell and the other cell are larger than their panes by
+    // their borders: the one at the edge of the window has two.
+    let (mainb, otherb) = match (env.separate, mirrored) {
+        (false, _) => (0, 0),
+        (true, false) => (1, 2),
+        (true, true) => (2, 1),
+    };
+    // The size for the two panes: without the line between them and the borders.
+    let room = |total: u32| total.wrapping_sub(1).saturating_sub(mainb + otherb);
+
     let (root_size, root_type, sizes);
     if vertical {
-        // Find available width - take off one column for the border.
-        let sx = wsx - 1;
+        let sx = room(wsx);
         let options = ("main-pane-width", "other-pane-width");
         let (mainw, otherw) = layout_set_main_sizes(w, sx, options, 80);
+        let (mainw, otherw) = (mainw + mainb, otherw + otherb);
 
         // Work out what height is needed.
         let sy = ((n * (PANE_MINIMUM + 1)) - 1).max(wsy);
@@ -437,10 +448,10 @@ fn layout_set_main(w: WindowId, vertical: bool, mirrored: bool, func: &str) {
             mirrored,
         };
     } else {
-        // Find available height - take off one line for the border.
-        let sy = wsy - 1;
+        let sy = room(wsy);
         let options = ("main-pane-height", "other-pane-height");
         let (mainh, otherh) = layout_set_main_sizes(w, sy, options, 24);
+        let (mainh, otherh) = (mainh + mainb, otherh + otherb);
 
         // Work out what width is needed.
         let sx = ((n * (PANE_MINIMUM + 1)) - 1).max(wsx);
@@ -477,30 +488,39 @@ fn layout_set_tiled(w: WindowId) {
         return;
     }
 
-    // Get maximum columns from window option.
-    let max_columns = with_state(|st| {
-        st.windows.with_any(w, |win| {
-            win.options
-                .as_ref()
-                .map(|o| o.number("tiled-layout-max-columns"))
+    // Get column limits from window option.
+    let limit = |name| {
+        with_state(|st| {
+            st.windows
+                .with_any(w, |win| win.options.as_ref().map(|o| o.number(name)))
         })
-    })
-    .flatten()
-    .unwrap_or(0) as u32;
+        .flatten()
+        .unwrap_or(0) as u32
+    };
+    let max_columns = limit("tiled-layout-max-columns");
+    let mut min_columns = limit("tiled-layout-min-columns");
+
+    // Ensure that min-columns =< max-columns.
+    if max_columns > 0 && min_columns > max_columns {
+        min_columns = max_columns;
+    }
 
     // How many rows and columns are wanted?
     let mut rows = 1;
     let mut columns = 1;
     while rows * columns < n {
-        rows += 1;
+        if columns >= min_columns {
+            rows += 1;
+        }
         if rows * columns < n && (max_columns == 0 || columns < max_columns) {
             columns += 1;
         }
     }
 
-    // What width and height should they be?
-    let width = ((wsx - (columns - 1)) / columns).max(PANE_MINIMUM);
-    let height = ((wsy - (rows - 1)) / rows).max(PANE_MINIMUM);
+    // What width and height should they be? A window with fewer cells than the borders gets cells
+    // of the minimum size and grows. C wraps the `u_int` there: cells of millions of lines.
+    let width = (wsx.saturating_sub(columns - 1) / columns).max(PANE_MINIMUM);
+    let height = (wsy.saturating_sub(rows - 1) / rows).max(PANE_MINIMUM);
 
     let grid = Grid {
         n,
@@ -640,6 +660,8 @@ mod tests {
         sb_always: false,
         sb_width: 0,
         sb_pad: 0,
+        pane_sb: Vec::new(),
+        separate: false,
     };
 
     /// A tree whose root is a leaf, and panes (the first is the cell of the root's leaf).

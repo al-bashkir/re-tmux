@@ -22,14 +22,22 @@ const WINDOW_SWITCH_DEFAULT_COMMAND: &str = "switch-client -Zt '%%'";
 const WINDOW_SWITCH_DEFAULT_FORMAT: &str = concat!(
     "#{?window_format,",
     "#{window_name} ",
-    "#[dim]#{session_name}:#{window_index}#{window_flags}#[default] ",
-    "#[dim]#{pane_current_command}#[default] ",
-    "#[dim]#{?#{!=:#{pane_title},#{host_short}},#{pane_title},}#[default]",
+    "#{?is_selected,,#[dim]}",
+    "#{session_name}:#{window_index}#{window_flags}#[default] ",
+    "#{?is_selected,,#[dim]}#{pane_current_command}#[default] ",
+    "#{?is_selected,,#[dim]}",
+    "#{?#{!=:#{pane_title},#{host_short}},#{pane_title},}",
+    "#[default]",
+    "#{?pane_program_state, #{?is_selected,,#[dim]}",
+    "#{q/e:pane_program_name} #{pane_program_state}",
+    "#{?pane_program_kind, (#{q/e:pane_program_kind}),}#[default],}",
     ",",
     "#{session_name} ",
-    "#[dim]#{session_windows} windows#[default] ",
-    "#{?session_attached,attached,#[dim]detached#[default]} ",
-    "#[dim]#{window_name}#[default]",
+    "#{?is_selected,,#[dim]}",
+    "#{session_windows} windows#[default] ",
+    "#{?session_attached,attached,",
+    "#{?is_selected,,#[dim]}detached#[default]} ",
+    "#{?is_selected,,#[dim]}#{window_name}#[default]",
     "}"
 );
 
@@ -57,6 +65,8 @@ pub static WINDOW_SWITCH_MODE: window_mode = window_mode {
 enum window_switch_type {
     WINDOW_SWITCH_TYPE_SESSION,
     WINDOW_SWITCH_TYPE_WINDOW,
+    /// A line of the file of -f.
+    WINDOW_SWITCH_TYPE_INPUT,
 }
 
 /// A row of the list: a session or a window.
@@ -68,6 +78,10 @@ struct window_switch_itemdata {
     winlink: i32,
 
     text: Vec<u8>,
+    /// The text of the row when it is selected; None if it is the same as `text`.
+    selected_text: Option<Vec<u8>>,
+    /// The line of the file of an input row.
+    value: Vec<u8>,
     /// The columns of the text that the filter matched; None with no filter.
     columns: Option<Vec<u32>>,
 
@@ -97,6 +111,10 @@ impl window_switch_list {
 
         let mut matches = Vec::new();
         for (idx, item) in self.item_list.iter_mut().enumerate() {
+            // A row with no text is left out.
+            if item.text.is_empty() {
+                continue;
+            }
             if !filter.is_empty() {
                 let Some(found) = fuzzy_match(filter, &item.text, sx) else {
                     continue;
@@ -237,6 +255,10 @@ pub struct SwitchMode {
     command: Vec<u8>,
 
     type_: window_switch_type,
+    /// The sort order of the rows (-O and -r).
+    sort: sort_criteria,
+    /// The lines of the file of -f.
+    lines: Vec<Vec<u8>>,
     filter: Vec<u8>,
     prompt: Option<PromptId>,
     prompt_cx: u32,
@@ -279,6 +301,17 @@ fn window_switch_with_screen(mode: ModeId, f: &mut dyn FnMut(&mut screen)) {
     });
 }
 
+/// The text of a row, and the text that it has as the selected row if that differs: the format
+/// sees `is_selected`.
+fn window_switch_expand(ft: &mut FormatTree, format: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    ft.add("is_selected", 0);
+    let text = until_nul(&ft.expand(format)).to_vec();
+    ft.add("is_selected", 1);
+    let selected = until_nul(&ft.expand(format)).to_vec();
+    let selected = (selected != text).then_some(selected);
+    (text, selected)
+}
+
 /// A row for a session or window. The text is the format expanded for it: the names in it are
 /// text, they are not expanded again. None if the winlink is gone.
 fn window_switch_item(
@@ -289,8 +322,7 @@ fn window_switch_item(
 ) -> Option<window_switch_itemdata> {
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(None, Some(s), wl, None);
-    let expanded = ft.expand(format);
-    let text = until_nul(&expanded).to_vec();
+    let (text, selected_text) = window_switch_expand(&mut ft, format);
     drop(ft);
 
     let (type_, winlink) = match wl {
@@ -305,21 +337,76 @@ fn window_switch_item(
         session: s.0,
         winlink,
         text,
+        selected_text,
+        value: Vec::new(),
         columns: None,
         score: 0,
         order,
     })
 }
 
+/// The rows of the lines of a file: the format is expanded for the objects of the pane, with the
+/// line as `switch_item`.
+fn window_switch_input_items(mode: ModeId, format: &[u8]) -> Vec<window_switch_itemdata> {
+    let Some((lines, reversed, pane)) = with_data(mode, |data| {
+        (data.lines.clone(), data.sort.reversed, data.pane)
+    }) else {
+        return Vec::new();
+    };
+    let fs = cmd_find_state::from_pane(pane, cmd_find_flags::empty());
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(
+        None,
+        fs.and_then(|fs| fs.s),
+        fs.and_then(|fs| fs.wl),
+        fs.and_then(|fs| fs.wp),
+    );
+    let count = lines.len() as u32;
+    lines
+        .into_iter()
+        .zip(0..)
+        .map(|(value, idx)| {
+            ft.add_bytes("switch_item", &value);
+            let (text, selected_text) = window_switch_expand(&mut ft, format);
+            window_switch_itemdata {
+                type_: window_switch_type::WINDOW_SWITCH_TYPE_INPUT,
+                session: 0,
+                winlink: -1,
+                text,
+                selected_text,
+                value,
+                columns: None,
+                score: 0,
+                order: if reversed { count - idx - 1 } else { idx },
+            }
+        })
+        .collect()
+}
+
+/// Give a switch mode of -f the bytes of the file: each line that is not empty is a row.
+pub fn window_switch_set_input(mode: ModeId, buf: &[u8]) {
+    let lines = buf
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    if with_data(mode, |data| data.lines = lines).is_none() {
+        return;
+    }
+    window_switch_build(mode);
+    with_data(mode, |data| {
+        let visible = data.visible();
+        data.list.set_current(0, visible);
+    });
+    window_switch_redraw(mode);
+}
+
 /// Make the rows again and filter them.
 fn window_switch_build(mode: ModeId) {
-    let Some((type_, format)) = with_data(mode, |data| (data.type_, data.format.clone())) else {
+    let Some((type_, format, sort_crit)) =
+        with_data(mode, |data| (data.type_, data.format.clone(), data.sort))
+    else {
         return;
-    };
-    let sort_crit = sort_criteria {
-        order: SORT_NAME,
-        reversed: false,
-        order_seq: None,
     };
 
     let rows: Vec<(SessionId, Option<WinlinkId>)> = match type_ {
@@ -334,13 +421,17 @@ fn window_switch_build(mode: ModeId) {
                 Some((s, Some(wl)))
             })
             .collect(),
+        window_switch_type::WINDOW_SWITCH_TYPE_INPUT => Vec::new(),
     };
 
-    let item_list = rows
-        .into_iter()
-        .zip(0..)
-        .filter_map(|((s, wl), order)| window_switch_item(&format, s, wl, order))
-        .collect();
+    let item_list = if type_ == window_switch_type::WINDOW_SWITCH_TYPE_INPUT {
+        window_switch_input_items(mode, &format)
+    } else {
+        rows.into_iter()
+            .zip(0..)
+            .filter_map(|((s, wl), order)| window_switch_item(&format, s, wl, order))
+            .collect()
+    };
     with_data(mode, |data| {
         data.list.item_list = item_list;
         let sx = data.width();
@@ -399,10 +490,21 @@ fn window_switch_draw_screen(mode: ModeId) {
             .map_while(|i| {
                 let idx = data.list.offset.saturating_add(i);
                 let item = data.list.get(idx)?;
+                let selected = idx == data.list.current;
+                let mut text = &item.text;
+                let mut columns = item.columns.clone();
+                // The selected row can have another text, with the matches at other places.
+                if selected && let Some(other) = &item.selected_text {
+                    text = other;
+                    if columns.is_some() {
+                        columns =
+                            fuzzy_match(&data.filter, text, s.grid().sx).map(|found| found.columns);
+                    }
+                }
                 Some(window_switch_row {
-                    text: item.text.clone(),
-                    columns: item.columns.clone(),
-                    selected: idx == data.list.current,
+                    text: text.clone(),
+                    columns,
+                    selected,
                 })
             })
             .collect();
@@ -452,12 +554,19 @@ fn window_switch_draw_screen(mode: ModeId) {
 
 /// The type of the list (windows with -w), the format of a row and the command for the chosen row.
 fn window_switch_arguments(args: Option<&args>) -> (window_switch_type, Vec<u8>, Vec<u8>) {
-    let type_ = if args.is_some_and(|args| args.has(b'w')) {
+    let type_ = if args.is_some_and(|args| args.has(b'f')) {
+        window_switch_type::WINDOW_SWITCH_TYPE_INPUT
+    } else if args.is_some_and(|args| args.has(b'w')) {
         window_switch_type::WINDOW_SWITCH_TYPE_WINDOW
     } else {
         window_switch_type::WINDOW_SWITCH_TYPE_SESSION
     };
-    let format = mode_tree_flag_or_default(args, b'F', WINDOW_SWITCH_DEFAULT_FORMAT);
+    let default = if type_ == window_switch_type::WINDOW_SWITCH_TYPE_INPUT {
+        "#{switch_item}"
+    } else {
+        WINDOW_SWITCH_DEFAULT_FORMAT
+    };
+    let format = mode_tree_flag_or_default(args, b'F', default);
     let command = args
         .filter(|args| args.count() != 0)
         .and_then(|args| args.string(0))
@@ -501,6 +610,17 @@ fn window_switch_init(
         return false;
     };
     let (type_, format, command) = window_switch_arguments(args);
+    let mut sort = args.map_or(
+        sort_criteria {
+            order: SORT_NAME,
+            reversed: false,
+            order_seq: None,
+        },
+        sort_criteria_of_args,
+    );
+    if sort.order == SORT_END {
+        sort.order = SORT_NAME;
+    }
 
     // The screen is needed before the zoom, which resizes the pane and so the mode.
     let data = SwitchMode {
@@ -510,6 +630,8 @@ fn window_switch_init(
         format,
         command,
         type_,
+        sort,
+        lines: Vec::new(),
         filter: Vec::new(),
         prompt: None,
         prompt_cx: 0,
@@ -592,11 +714,13 @@ fn window_switch_resize(mode: ModeId, sx: u32, sy: u32) {
 /// Run the command for the selected row. False if there is none, or if its session or window is
 /// gone.
 fn window_switch_run_command(mode: ModeId, c: Option<ClientId>) -> bool {
-    let Some(((type_, session, winlink), command)) = with_data(mode, |data| {
+    let Some(((type_, session, winlink), value, command, pane)) = with_data(mode, |data| {
         data.list.selected().map(|item| {
             (
                 (item.type_, item.session, item.winlink),
+                item.value.clone(),
                 data.command.clone(),
+                data.pane,
             )
         })
     })
@@ -604,14 +728,20 @@ fn window_switch_run_command(mode: ModeId, c: Option<ClientId>) -> bool {
         return false;
     };
 
+    if type_ == window_switch_type::WINDOW_SWITCH_TYPE_INPUT {
+        let fs = cmd_find_state::from_pane(pane, cmd_find_flags::empty());
+        mode_tree_run_command_item(c, fs.as_ref(), &command, &value, &value);
+        return true;
+    }
+
     let s = SessionId(session);
     // A session that is gone (or closed) has no row to run.
-    let Some(name) = with_state(|st| st.sessions.with(s, |s| s.name.to_string())) else {
+    if with_state(|st| st.sessions.with(s, |_| ())).is_none() {
         return false;
-    };
+    }
     let (target, fs) = match type_ {
         window_switch_type::WINDOW_SWITCH_TYPE_SESSION => (
-            format!("={name}:"),
+            format!("${session}:"),
             cmd_find_state::from_session(s, cmd_find_flags::empty()),
         ),
         window_switch_type::WINDOW_SWITCH_TYPE_WINDOW => {
@@ -619,10 +749,12 @@ fn window_switch_run_command(mode: ModeId, c: Option<ClientId>) -> bool {
                 return false;
             };
             (
-                format!("={name}:{winlink}."),
+                format!("${session}:{winlink}."),
                 cmd_find_state::from_winlink(wl, cmd_find_flags::empty()),
             )
         }
+        // Run above.
+        window_switch_type::WINDOW_SWITCH_TYPE_INPUT => return false,
     };
 
     mode_tree_run_command_bytes(c, Some(&fs), &command, Some(target.as_bytes()));
@@ -832,6 +964,8 @@ mod tests {
                     session: 0,
                     winlink: order as i32,
                     text: text.as_bytes().to_vec(),
+                    selected_text: None,
+                    value: Vec::new(),
                     columns: None,
                     score: 0,
                     order,

@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: select-pane -m makes a floating pane active there.
 
 # select-pane flags: -d and -e turn the input of a pane off and on, -m and -M
 # set and clear the marked pane (-m on the marked pane clears it), -P and -g
@@ -151,5 +152,11 @@ want "argument" "$(err select-pane extra)" "command select-pane: too many argume
 want "no -T value" "$(err select-pane -T)" "command select-pane: -T expects an argument"
 want "no last pane" "$(err last-pane -t t:1)" "no last pane"
 want "last-pane window" "$(err last-pane -t t:9)" "can't find window: 9"
+
+# -m of a floating pane marks it and does not make it active.
+$TMUX new-window -d -t t:2 sleep 100 || fail "new-window failed"
+$TMUX new-pane -d -t t:2 sleep 100 || fail "new-pane failed"
+$TMUX select-pane -m -t t:2.1 || fail "select-pane -m of a floating pane failed"
+want "-m floating" "$(fmt t:2.1 '#{pane_marked}:#{pane_active}')" 1:0
 
 exit 0

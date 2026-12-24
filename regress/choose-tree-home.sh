@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the targets of a tree mode have the session ID
 # In choose-tree the key H opens the session and the window of the target pane
 # and makes that pane the current item, also when all the items are closed.
 
@@ -93,9 +94,9 @@ screen "H" \
 	'(5) └─→ - 2: a3: "x"'
 keys Enter
 n=0
-while [ "$($TMUX show -gv @picked)" != "=a:1.%1" ]; do
+while [ "$($TMUX show -gv @picked)" != '$0:1.%1' ]; do
 	n=$((n + 1))
-	[ $n -le 50 ] || fail "picked '$($TMUX show -gv @picked)', want '=a:1.%1'"
+	[ $n -le 50 ] || fail "picked '$($TMUX show -gv @picked)', want '\$0:1.%1'"
 	sleep 0.1
 done
 

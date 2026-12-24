@@ -31,7 +31,7 @@ pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
         -1,
         None,
     ),
-    usage: "[-AbCDefhIkKLMOPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-X x-position] [-y height] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
+    usage: "[-AbCDdEfhIkKLMOPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -45,7 +45,7 @@ pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     alias: Some("splitw"),
 
     args: args_parse::new("bB:c:de:EfF:hIkl:m:p:PR:s:S:t:T:vWZ", 0, -1, None),
-    usage: "[-bdefhIklPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-t target-pane] [shell-command [argument ...]]",
+    usage: "[-bdEfhIkPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -105,21 +105,14 @@ fn cmd_split_window_set_options(
 
 /// The error path of `cmd_split_window_exec`: tear down the pane if it was spawned (`new_wp` is
 /// none if `spawn_pane_spec` failed, as it has torn the pane down itself), give the zoom back.
-fn cmd_split_window_fail(
-    w: WindowId,
-    new_wp: Option<PaneId>,
-    restore_zoom: bool,
-    flags: spawn_flags,
-) -> cmd_retval {
+fn cmd_split_window_fail(w: WindowId, new_wp: Option<PaneId>) -> cmd_retval {
     if let Some(new_wp) = new_wp {
         server_client_remove_pane_id(new_wp);
         // A floating cell is in the root layout too.
         layout_close_pane(new_wp);
         window_remove_pane_id(w, new_wp);
     }
-    if restore_zoom || !flags.intersects(spawn_flags::SPAWN_FLOATING) {
-        window_pop_zoom_id(w);
-    }
+    window_pop_zoom_id(w);
     cmd_retval::CMD_RETURN_ERROR
 }
 
@@ -147,7 +140,11 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             window_unzoom_id(w, true);
         }
         flags |= spawn_flags::SPAWN_SPLIT;
+        // A zoom that stays hides the floating cell of the pane in its saved cell.
         layout_pane_is_floating(wp)
+            || layout_pane_saved_cell(wp)
+                .and_then(|(w, lc)| layout_cell_flags(w, lc))
+                .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
     };
 
     if args.has(b'O') {
@@ -189,12 +186,12 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         flags |= SPAWN_ZOOM;
     }
     if args.has(b'O') {
-        flags |= spawn_flags::SPAWN_MODAL | spawn_flags::SPAWN_FLOATOVERZOOM;
+        flags |= spawn_flags::SPAWN_MODAL | spawn_flags::SPAWN_ALWAYSONTOP;
     }
     if is_floating && args.has(b'A') {
-        flags |= spawn_flags::SPAWN_FLOATOVERZOOM;
+        flags |= spawn_flags::SPAWN_ALWAYSONTOP;
     }
-    if window_is_zoomed_id(w) && flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) {
+    if window_is_zoomed_id(w) && flags.intersects(spawn_flags::SPAWN_ALWAYSONTOP) {
         restore_zoom = true;
     }
 
@@ -268,7 +265,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         Err(cause) => {
             cmdq_error_id!(item, "create pane failed: {}", cause);
             // spawn_pane_spec has already torn the half-built pane down.
-            return cmd_split_window_fail(w, None, restore_zoom, flags);
+            return cmd_split_window_fail(w, None);
         }
     };
     if args.has(b'K') && args.has(b'O') {
@@ -281,7 +278,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         window_pane_set_flags_id(new_wp, window_pane_flags::PANE_CLOSEONCANCEL);
     }
     if !cmd_split_window_set_options(item, args, new_wp, lines) {
-        return cmd_split_window_fail(w, Some(new_wp), restore_zoom, flags);
+        return cmd_split_window_fail(w, Some(new_wp));
     }
     if let Some(template) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
         let title = format_single_from_target_bytes(item, template);
@@ -292,7 +289,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         match window_pane_start_input_id(new_wp, item) {
             Err(cause) => {
                 cmdq_error_id!(item, "{}", cause);
-                return cmd_split_window_fail(w, Some(new_wp), restore_zoom, flags);
+                return cmd_split_window_fail(w, Some(new_wp));
             }
             Ok(false) => input = false,
             Ok(true) => (),
@@ -305,10 +302,8 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         );
     }
 
-    if restore_zoom || (!flags.intersects(spawn_flags::SPAWN_FLOATING) && !args.has(b'O')) {
-        window_pop_zoom_id(w);
-        server_redraw_window_id(w);
-    }
+    window_pop_zoom_id(w);
+    server_redraw_window_id(w);
     server_redraw_session_id(s);
 
     if let Some(tc) = mouse_client {
@@ -345,7 +340,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         // With -W, block this command queue item until the command of the pane exits;
         // window_pane_wait_finish continues it.
         window_pane_set_wait_item_id(new_wp, item);
-        return cmd_retval::CMD_RETURN_WAIT;
+        return cmd_retval::CMD_RETURN_WAIT_DEFER;
     }
     cmd_retval::CMD_RETURN_NORMAL
 }
@@ -423,8 +418,11 @@ pub fn cmd_split_window_mouse_move(c: ClientId, m: &mouse_event) {
     let xoff = xoff.clamp(0, i64::from(wsx)) as i32;
     let yoff = yoff.clamp(0, i64::from(wsy)) as i32;
 
+    let old = window_pane_place_id(wp);
     layout_set_pane_geometry(wp, layout_geometry { sx, sy, xoff, yoff });
     layout_fix_panes(w, None);
-    server_redraw_window_id(w);
+    if let Some(old) = old {
+        window_redraw_floating_pane(wp, old);
+    }
     server_redraw_window_borders_id(w);
 }

@@ -1,8 +1,9 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: it doubles a backslash in a name.
 
 # Buffer names are cleaned as other names are: set-buffer -b and set-buffer -n
 # (rename) refuse a name with a control character ("invalid buffer name") and
-# escape a backslash.
+# keep a backslash.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -32,10 +33,10 @@ esac
 [ "$($TMUX list-buffers -F '#{buffer_name}')" = good ] || fail "buffer renamed"
 
 $TMUX set-buffer -b good -n 'a\b' || fail "rename with a backslash"
-[ "$($TMUX list-buffers -F '#{buffer_name}')" = 'a\\b' ] ||
+[ "$($TMUX list-buffers -F '#{buffer_name}')" = 'a\b' ] ||
 	fail "rename with a backslash: $($TMUX list-buffers -F '#{buffer_name}')"
 $TMUX set-buffer -b 'c\d' data || fail "set-buffer with a backslash"
-[ "$($TMUX list-buffers -F '#{buffer_name}' | sort | tail -1)" = 'c\\d' ] ||
+[ "$($TMUX list-buffers -F '#{buffer_name}' | sort | tail -1)" = 'c\d' ] ||
 	fail "set-buffer with a backslash: $($TMUX list-buffers -F '#{buffer_name}')"
 
 $TMUX kill-server 2>/dev/null

@@ -98,6 +98,9 @@ fn cmd_copy_mode_run(self_: &cmd, item: CmdqItemId, wp: PaneId) -> cmd_retval {
     let line_numbers = event.is_none_or(|event| !KEYC_IS_MOUSE(event.key));
     // The mode reads the arguments in its `init` and keeps none of them.
     let set = window_pane_set_mode_id(wp, swp, &WINDOW_COPY_MODE, Some(item), None, Some(args));
+    if set == -1 {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
     window_copy_set_line_numbers(wp, line_numbers);
     if set == 0 && args.has(b'M') {
         window_copy_start_drag(c, &m);

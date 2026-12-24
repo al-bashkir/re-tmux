@@ -480,6 +480,20 @@ fn options_entry_release(mut o: Box<options_entry>) {
     }
 }
 
+/// End the hook monitors of the set of an owner. The monitor of a session holds a reference to it,
+/// so a destroyed session ends them to be freed.
+pub fn options_free_monitors(owner: OptionsOwner) {
+    let monitors = options_write(owner, |set| {
+        set.tree
+            .values_mut()
+            .filter_map(|o| o.set_monitor(None))
+            .collect::<Vec<_>>()
+    });
+    for hm in monitors.unwrap_or_default() {
+        hooks_monitor_free(hm);
+    }
+}
+
 /// Set the parent of a set of options.
 pub fn options_set_parent(oo: &mut options, parent: Option<OptionsOwner>) {
     oo.parent = parent;
@@ -1036,7 +1050,7 @@ pub fn options_match_name(
 
 /// The value of the user option `name` (it starts with @) in `oo` or a parent, None if it is not
 /// set.
-pub fn options_get_user(oo: &options, name: &str) -> Option<Vec<u8>> {
+pub fn options_get_user(oo: &options, name: impl ByteName) -> Option<Vec<u8>> {
     oo.find_with(name, |o| o.value.bytes().map(<[u8]>::to_vec))
         .flatten()
 }
@@ -2015,9 +2029,27 @@ fn options_from_string_set(
     }
 }
 
-/// Tell the server that the option `name` changed: the code that depends on an option runs again
-/// (C: `options_push_changes`).
-pub fn options_changed(name: impl ByteName) {
+/// Grow the layout of a window that is too small for its separate borders, or else set its panes
+/// again. Tell the window if something changed.
+fn options_fit_window(w: WindowId) {
+    let (root, changed) = layout_fit(w);
+    let Some(g) = root.and_then(|root| layout_cell_geometry(w, root)) else {
+        return;
+    };
+    let takes_part = root.and_then(|root| read_tree(w, |t| t.takes_part(root))) == Some(true);
+    let Some((sx, sy)) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy))) else {
+        return;
+    };
+    if takes_part && (g.sx > sx || g.sy > sy) {
+        resize_window(w, g.sx, g.sy, -1, -1);
+    } else if layout_fix_panes(w, None) || changed {
+        events_fire_window("window-layout-changed", w);
+    }
+}
+
+/// Tell the server that the option `name` changed in the set of `owner`: the code that depends on
+/// an option runs again (C: `options_push_changes`).
+pub fn options_changed(name: impl ByteName, owner: OptionsOwner) {
     // The options that were removed end first, as C ends them when it removes them.
     options_release_removed();
     let bytes = name.byte_name();
@@ -2052,7 +2084,10 @@ pub fn options_changed(name: impl ByteName) {
         }
     }
 
-    if name == "cursor-colour" || name == "cursor-style" {
+    if matches!(
+        name,
+        "cursor-colour" | "cursor-style" | "copy-mode-cursor-colour" | "copy-mode-cursor-style"
+    ) {
         for wp in all_pane_ids() {
             window_pane_default_cursor_id(wp);
         }
@@ -2080,7 +2115,19 @@ pub fn options_changed(name: impl ByteName) {
         }
     }
 
-    if name == "status" || name == "status-interval" {
+    #[cfg(feature = "utempter")]
+    if name == "utmp" {
+        let on = options_global_number("utmp") != 0;
+        for wp in all_pane_ids() {
+            if on {
+                window_pane_utmp_add(wp);
+            } else {
+                window_pane_utmp_remove(wp);
+            }
+        }
+    }
+
+    if name == "status" || name == "status-interval" || name == "side-status" {
         status_timer_start_all();
     }
 
@@ -2088,6 +2135,8 @@ pub fn options_changed(name: impl ByteName) {
         name,
         "status"
             | "status-position"
+            | "side-status"
+            | "side-status-width"
             | "pane-border-indicators"
             | "pane-border-lines"
             | "pane-border-status"
@@ -2095,12 +2144,27 @@ pub fn options_changed(name: impl ByteName) {
             | "pane-scrollbars-timeout"
             | "pane-scrollbars-position"
             | "pane-scrollbars-style"
+            | "pane-border-type"
     ) {
         redraw_invalidate_all_scenes();
     }
 
+    // Only the windows whose value changed start their timer again.
     if name == "monitor-silence" {
-        alerts_reset_all();
+        match owner {
+            OptionsOwner::GlobalWindow => {
+                for w in all_window_ids() {
+                    let own = options_read(&[OptionsOwner::Window(w)], |sets| {
+                        sets[0].find_only(name).is_some()
+                    });
+                    if own == Some(false) {
+                        alerts_reset_id(w);
+                    }
+                }
+            }
+            OptionsOwner::Window(w) => alerts_reset_id(w),
+            _ => (),
+        }
     }
 
     if name == "window-style" || name == "window-active-style" {
@@ -2127,6 +2191,7 @@ pub fn options_changed(name: impl ByteName) {
     if name == "pane-border-status"
         || name == "pane-scrollbars"
         || name == "pane-scrollbars-position"
+        || name == "pane-border-type"
     {
         for w in all_window_ids() {
             let sb = options_read(&[OptionsOwner::Window(w)], |sets| {
@@ -2143,7 +2208,12 @@ pub fn options_changed(name: impl ByteName) {
                     })
                 });
             }
-            layout_fix_panes(w, None);
+            // These can change the smallest size of a pane.
+            if name == "pane-scrollbars" || name == "pane-border-type" {
+                options_fit_window(w);
+            } else if layout_fix_panes(w, None) {
+                events_fire_window("window-layout-changed", w);
+            }
         }
     }
 
@@ -2167,12 +2237,22 @@ pub fn options_changed(name: impl ByteName) {
             }
         }
         for w in all_window_ids() {
-            layout_fix_panes(w, None);
+            options_fit_window(w);
         }
     }
 
-    if name == "codepoint-widths" {
-        utf8_update_width_cache(&options_global_array("codepoint-widths"));
+    if matches!(
+        name,
+        "codepoint-widths" | "ambiguous-width" | "unicode-cluster-width"
+    ) {
+        utf8_update_width_cache(
+            &options_global_array("codepoint-widths"),
+            options_global_number("ambiguous-width") == 2,
+            unicode_cluster_width::from_option(options_global_number("unicode-cluster-width")),
+        );
+        for w in all_window_ids().collect::<Vec<_>>() {
+            window_set_fill_cells_id(w);
+        }
     }
     if name == "input-buffer-size" {
         input_set_buffer_size(options_global_number(name) as usize);
@@ -2263,20 +2343,26 @@ pub fn options_unset_found(
 }
 
 /// Unset an option in the set of this owner and in each of its parents, one after the other (see
-/// `options_remove_or_default_name`): a global set gets the default value.
-pub fn options_unset_chain(owner: OptionsOwner, name: impl ByteName) {
+/// `options_remove_or_default_name`): a global set gets the default value. The result is the last
+/// set that had the option.
+pub fn options_unset_chain(owner: OptionsOwner, name: impl ByteName) -> Option<OptionsOwner> {
     let name = name.byte_name();
+    let mut changed = None;
     let mut next = Some(owner);
     while let Some(owner) = next {
         // A default that is a command is parsed before the write (it reads the aliases).
         let command = options_default_command(name);
         // The cause of an error does not matter here, as in C: only an array key gives one.
         next = options_write(owner, |set| {
+            if set.find_only(name).is_some() {
+                changed = Some(owner);
+            }
             _ = options_remove_or_default_parsed(set, name, None, command);
             set.parent
         })
         .flatten();
     }
+    changed
 }
 
 #[cfg(test)]
@@ -3131,7 +3217,7 @@ mod tests {
         assert_eq!(found("@x[1]"), name("@x", Some("1")));
         assert_eq!(found("hist"), Err(OptionsMatchError::Ambiguous));
         assert_eq!(found("nonsense"), Err(OptionsMatchError::Unknown));
-        assert_eq!(found("ambiguous"), Err(OptionsMatchError::Unknown));
+        assert_eq!(found("histories"), Err(OptionsMatchError::Unknown));
         // A name that does not parse.
         assert_eq!(found(""), Err(OptionsMatchError::Invalid));
         assert_eq!(found("status-format[]"), Err(OptionsMatchError::Invalid));

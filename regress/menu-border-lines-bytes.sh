@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: display-popup is a pane after tmux 3.8, so its error names pane-border-lines.
+#
 # The error of display-menu -b and display-popup -b for a value that is not a
 # border style keeps the bytes of the value, also when they are not valid
 # UTF-8 (here 0x80 and 0xe9).
@@ -42,7 +44,7 @@ printf 'menu-border-lines unknown value: %s\n' "$bad" >"$D/want"
 cmp -s "$D/out" "$D/want" || fail "menu: '$(od -c <"$D/out" | head -3)'"
 
 $TMUX display-popup -b "$bad" true >"$D/out" 2>&1
-printf 'popup-border-lines unknown value: %s\n' "$bad" >"$D/want"
+printf 'pane-border-lines unknown value: %s\n' "$bad" >"$D/want"
 cmp -s "$D/out" "$D/want" || fail "popup: '$(od -c <"$D/out" | head -3)'"
 
 $TMUX display -p alive >/dev/null 2>&1 || fail "the server exited"

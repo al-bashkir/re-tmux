@@ -58,6 +58,8 @@ $TMUX set -w -t names:0 automatic-rename on || fail "set automatic-rename failed
 $TMUX set -w -t names:0 @tmux_window_name_enabled 1 || fail "set mark 0 failed"
 $TMUX renamew -t names:1 "it's mine" || fail "rename-window 1 failed"
 $TMUX set -w -t names:1 @tmux_window_name_enabled 0 || fail "set mark 1 failed"
+# A backslash in a name does not grow from one restart to the next.
+$TMUX selectp -t names:1 -T 'a\b' || fail "selectp -T with a backslash"
 default=$(show names:0.1 '#{pane_title}')
 
 wait_until "the window names are not saved" 'grep -qs "it.s mine" "$D"/state/retmux/*/state.json'
@@ -70,6 +72,8 @@ $TMUX new -d -s probe || fail "the server does not start again"
 
 [ "$(show names:0.0 '#{pane_title}')" = "build #1" ] ||
 	fail "the title of names:0.0 is '$(show names:0.0 '#{pane_title}')'"
+[ "$(show names:1 '#{pane_title}')" = 'a\b' ] ||
+	fail "the title of names:1 is '$(show names:1 '#{pane_title}')'"
 [ "$(show names:0.1 '#{pane_title}')" = "$default" ] ||
 	fail "the title of names:0.1 is '$(show names:0.1 '#{pane_title}')'"
 

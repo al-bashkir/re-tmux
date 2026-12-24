@@ -66,7 +66,7 @@ fn cmd_select_pane_redraw(w: WindowId) {
                         && st
                             .windows
                             .with_any(w, |win| {
-                                cl.tty.sx.wrapping_sub(sidebar_width(cl)) < win.sx
+                                cl.tty.sx.wrapping_sub(status_window_taken(cl)) < win.sx
                                     || cl.tty.sy.wrapping_sub(status_line_size_in(st, cl)) < win.sy
                             })
                             .unwrap_or(false);
@@ -179,12 +179,6 @@ fn cmd_select_pane_marked_pane(self_: &cmd, s: SessionId, wl: WinlinkId, wp: Pan
     for pane in [lwp, mwp].into_iter().flatten() {
         cmd_select_pane_redraw_marked(pane);
     }
-    if layout_pane_is_floating(wp)
-        && let Some(w) = pane_window_id(wp)
-    {
-        window_redraw_active_switch_id(w, wp);
-        window_set_active_pane_id(w, wp, true);
-    }
     cmd_retval::CMD_RETURN_NORMAL
 }
 
@@ -199,7 +193,7 @@ fn cmd_select_pane_activate(item: CmdqItemId, wl: WinlinkId, w: WindowId, wp: Pa
     if !visible && window_push_zoom_id(w, false, zflag) {
         server_redraw_window_id(w);
     }
-    window_redraw_active_switch_id(w, wp);
+    window_redraw_active_switch_id(w, wp, true);
     if window_set_active_pane_id(w, wp, true) {
         cmdq_set_current_id(
             item,
@@ -254,7 +248,7 @@ fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             if !visible && window_push_zoom_id(w, false, zflag) {
                 server_redraw_window_id(w);
             }
-            window_redraw_active_switch_id(w, lastwp);
+            window_redraw_active_switch_id(w, lastwp, true);
             if window_set_active_pane_id(w, lastwp, true) {
                 cmdq_set_current_id(
                     item,
@@ -342,6 +336,7 @@ fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if window_active_id(w) == Some(wp) {
+        window_redraw_active_switch_id(w, wp, true);
         return cmd_retval::CMD_RETURN_NORMAL;
     }
     cmd_select_pane_activate(item, wl, w, wp, zflag);

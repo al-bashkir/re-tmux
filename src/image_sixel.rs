@@ -13,9 +13,33 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
+//! SIXEL (C: image-sixel.c).
+//!
+//! The parser builds rows of palette indexes. `sixel_to_image` makes the common RGBA image of
+//! them. For output, the image is converted at the cell size of the client: a palette from the
+//! visible colours, then dithering to palette indexes, which `sixel_print` encodes.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use crate::image_store::{
+    Image, ImageGeom, ImageRef, ImageType, Limits, image_create, image_get_pixel,
+    image_size_in_cells,
+};
+use crate::server_state::with_image_store_mut;
+
 pub const SIXEL_COLOUR_REGISTERS: u32 = 1024;
 const SIXEL_WIDTH_LIMIT: u32 = 10000;
 const SIXEL_HEIGHT_LIMIT: u32 = 10000;
+
+/// Number of colours in a generated palette.
+const SIXEL_PALETTE_SIZE: usize = 256;
+/// Number of histogram levels for each RGB component.
+const SIXEL_HGRAM_LEVELS: u32 = 32;
+/// Number of bins in the RGB histogram.
+const SIXEL_HGRAM_SIZE: usize = 32 * 32 * 32;
+/// Maximum number of bytes in the output cache.
+const SIXEL_CACHE_SIZE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// One pixel row of the image: the colour register plus one of each pixel (0 for none).
 #[derive(Default)]
@@ -45,6 +69,9 @@ pub struct sixel_image {
     dc: u32,
 
     lines: Vec<sixel_line>,
+    /// The bytes of the pixel rows, and the limit for them and for the RGBA image.
+    allocated: u64,
+    limit: u64,
 }
 
 impl sixel_image {
@@ -91,33 +118,37 @@ fn sixel_strtoul(buf: &[u8], start: usize) -> (u64, usize) {
     }
 }
 
-/// Make the image `y` pixel rows high. Returns true if `y` is over the limit.
+/// Make the image `y` pixel rows high. Returns true if it is then over a limit.
 fn sixel_parse_expand_lines(si: &mut sixel_image, y: u32) -> bool {
-    if y <= si.y() {
-        return false;
-    }
-    if y > SIXEL_HEIGHT_LIMIT {
+    let height = y.max(si.y());
+    if height > SIXEL_HEIGHT_LIMIT || u64::from(si.x) * u64::from(height) > si.limit / 4 {
         return true;
     }
-    si.lines.resize_with(y as usize, Default::default);
+    if y > si.y() {
+        si.lines.resize_with(y as usize, Default::default);
+    }
     false
 }
 
-/// Make the row `y` of the image `x` pixels wide. Returns true if `x` is over the limit.
+/// Make the row `y` of the image `x` pixels wide. Returns true if it is then over a limit.
 fn sixel_parse_expand_line(si: &mut sixel_image, y: usize, x: u32) -> bool {
+    let width = x.max(si.x);
+    if width > SIXEL_WIDTH_LIMIT || u64::from(width) * u64::from(si.y()) > si.limit / 4 {
+        return true;
+    }
     let Some(sl) = si.lines.get_mut(y) else {
         return false;
     };
     if x as usize <= sl.data.len() {
         return false;
     }
-    if x > SIXEL_WIDTH_LIMIT {
+    let added = (u64::from(width) - sl.data.len() as u64) * 2;
+    if added > (si.limit / 2).saturating_sub(si.allocated) {
         return true;
     }
-    if x > si.x {
-        si.x = x;
-    }
-    sl.data.resize(si.x as usize, 0);
+    si.x = width;
+    sl.data.resize(width as usize, 0);
+    si.allocated += added;
     false
 }
 
@@ -129,14 +160,15 @@ fn sixel_get_pixel(si: &sixel_image, x: u32, y: u32) -> u32 {
 }
 
 fn sixel_set_pixel(si: &mut sixel_image, x: u32, y: u32, c: u32) -> bool {
-    if sixel_parse_expand_lines(si, y.wrapping_add(1)) {
+    if x >= SIXEL_WIDTH_LIMIT || y >= SIXEL_HEIGHT_LIMIT {
         return true;
     }
-    if sixel_parse_expand_line(si, y as usize, x.wrapping_add(1)) {
+    if sixel_parse_expand_lines(si, y + 1) {
         return true;
     }
-    // C writes here without a check: x and y are inside the row after the two calls above,
-    // except where C u_int arithmetic wrapped.
+    if sixel_parse_expand_line(si, y as usize, x + 1) {
+        return true;
+    }
     if let Some(p) = si
         .lines
         .get_mut(y as usize)
@@ -166,6 +198,20 @@ fn sixel_parameters_end(buf: &[u8], cp: usize) -> usize {
     last
 }
 
+/// The number that starts at `start`, and the index where it ends; None with no digit there or
+/// for a number that does not fit in a `u32`.
+fn sixel_parse_number(buf: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut i = start;
+    let mut value: u32 = 0;
+    while sixel_byte(buf, i).is_ascii_digit() {
+        value = value
+            .checked_mul(10)?
+            .checked_add(u32::from(sixel_byte(buf, i) - b'0'))?;
+        i += 1;
+    }
+    (i != start).then_some((value, i))
+}
+
 /// Parse the raster attributes that start at `cp`. Returns the end of them, or None for an
 /// image to refuse.
 fn sixel_parse_attributes(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usize> {
@@ -184,8 +230,7 @@ fn sixel_parse_attributes(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option
         return None;
     }
 
-    let (x, end) = sixel_strtoul(buf, end + 1);
-    let x = x as u32;
+    let (x, end) = sixel_parse_number(buf, end + 1)?;
     if end == last || sixel_byte(buf, end) != b';' {
         // log_debug("%s: missing ;", __func__);
         return None;
@@ -194,8 +239,7 @@ fn sixel_parse_attributes(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option
         // log_debug("%s: image is too wide", __func__);
         return None;
     }
-    let (y, end) = sixel_strtoul(buf, end + 1);
-    let y = y as u32;
+    let (y, end) = sixel_parse_number(buf, end + 1)?;
     if end != last {
         // log_debug("%s: extra ;", __func__);
         return None;
@@ -206,7 +250,9 @@ fn sixel_parse_attributes(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option
     }
 
     si.x = x;
-    sixel_parse_expand_lines(si, y);
+    if sixel_parse_expand_lines(si, y) {
+        return None;
+    }
 
     si.set_ra = true;
     si.ra_x = x;
@@ -220,8 +266,7 @@ fn sixel_parse_attributes(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option
 fn sixel_parse_colour(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usize> {
     let last = sixel_parameters_end(buf, cp);
 
-    let (c, end) = sixel_strtoul(buf, cp);
-    let c = c as u32;
+    let (c, end) = sixel_parse_number(buf, cp)?;
     if c > SIXEL_COLOUR_REGISTERS {
         log_debug!("sixel_parse_colour: too many colours");
         return None;
@@ -234,26 +279,22 @@ fn sixel_parse_colour(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usi
         return Some(last);
     }
 
-    let (type_, end) = sixel_strtoul(buf, end + 1);
-    let type_ = type_ as u32;
+    let (type_, end) = sixel_parse_number(buf, end + 1)?;
     if end == last || sixel_byte(buf, end) != b';' {
         log_debug!("sixel_parse_colour: missing ;");
         return None;
     }
-    let (c1, end) = sixel_strtoul(buf, end + 1);
-    let c1 = c1 as u32;
+    let (c1, end) = sixel_parse_number(buf, end + 1)?;
     if end == last || sixel_byte(buf, end) != b';' {
         log_debug!("sixel_parse_colour: missing ;");
         return None;
     }
-    let (c2, end) = sixel_strtoul(buf, end + 1);
-    let c2 = c2 as u32;
+    let (c2, end) = sixel_parse_number(buf, end + 1)?;
     if end == last || sixel_byte(buf, end) != b';' {
         log_debug!("sixel_parse_colour: missing ;");
         return None;
     }
-    let (c3, end) = sixel_strtoul(buf, end + 1);
-    let c3 = c3 as u32;
+    let (c3, end) = sixel_parse_number(buf, end + 1)?;
     if end != last {
         log_debug!("sixel_parse_colour: missing ;");
         return None;
@@ -304,6 +345,12 @@ fn sixel_parse_repeat(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usi
         return None;
     };
 
+    // Also a repeat that sets no pixel stops at the width limit.
+    if si.dx > SIXEL_WIDTH_LIMIT || n > SIXEL_WIDTH_LIMIT - si.dx {
+        log_debug!("sixel_parse_repeat: width limit reached");
+        return None;
+    }
+
     // As C: `u_char` arithmetic wraps for a byte below '?', and sixel_parse_write reads only
     // the six low bits.
     let ch = buf[last].wrapping_sub(0x3f);
@@ -320,7 +367,13 @@ fn sixel_parse_repeat(si: &mut sixel_image, buf: &[u8], cp: usize) -> Option<usi
 }
 
 /// Parse the data of a sixel image from the `q` (the end of the slice reads as NUL).
-pub fn sixel_parse(buf: &[u8], p2: u32, xpixel: u32, ypixel: u32) -> Option<Box<sixel_image>> {
+pub fn sixel_parse(
+    buf: &[u8],
+    p2: u32,
+    xpixel: u32,
+    ypixel: u32,
+    limit: u64,
+) -> Option<Box<sixel_image>> {
     if buf.len() < 2 || buf[0] != b'q' {
         log_debug!("sixel_parse: empty image");
         return None;
@@ -331,6 +384,7 @@ pub fn sixel_parse(buf: &[u8], p2: u32, xpixel: u32, ypixel: u32) -> Option<Box<
         xpixel,
         ypixel,
         p2,
+        limit,
         ..Default::default()
     });
 
@@ -342,22 +396,23 @@ pub fn sixel_parse(buf: &[u8], p2: u32, xpixel: u32, ypixel: u32) -> Option<Box<
             b'#' => cp = sixel_parse_colour(&mut si, buf, cp)?,
             b'!' => cp = sixel_parse_repeat(&mut si, buf, cp)?,
             b'-' => {
+                // dy is at most the limit here, so the sum does not overflow.
+                if si.dy + 6 > SIXEL_HEIGHT_LIMIT {
+                    return None;
+                }
                 si.dx = 0;
-                si.dy = si.dy.wrapping_add(6);
+                si.dy += 6;
             }
             b'$' => si.dx = 0,
-            _ => {
-                if ch >= 0x20 {
-                    if !(0x3f..=0x7e).contains(&ch) {
-                        return None;
-                    }
-                    if sixel_parse_write(&mut si, (ch - 0x3f) as u32) {
-                        // log_debug("%s: width limit reached", __func__);
-                        return None;
-                    }
-                    si.dx = si.dx.wrapping_add(1);
+            // Any other byte outside the range of the data is ignored.
+            0x3f..=0x7e => {
+                if sixel_parse_write(&mut si, u32::from(ch - 0x3f)) {
+                    // log_debug("%s: size limit reached", __func__);
+                    return None;
                 }
+                si.dx = si.dx.wrapping_add(1);
             }
+            _ => (),
         }
     }
 
@@ -365,85 +420,6 @@ pub fn sixel_parse(buf: &[u8], p2: u32, xpixel: u32, ypixel: u32) -> Option<Box<
         return None;
     }
     Some(si)
-}
-
-pub fn sixel_size_in_cells(si: &sixel_image) -> (u32, u32) {
-    (si.x.div_ceil(si.xpixel), si.y().div_ceil(si.ypixel))
-}
-
-/// Scale the part of the image at `ox`,`oy` (in cells) that is `sx` by `sy` cells. None if the
-/// part starts outside the image.
-pub fn sixel_scale(
-    si: &sixel_image,
-    mut xpixel: u32,
-    mut ypixel: u32,
-    ox: u32,
-    oy: u32,
-    mut sx: u32,
-    mut sy: u32,
-    colours: i32,
-) -> Option<Box<sixel_image>> {
-    log_debug!("sixel_scale");
-
-    // We want to get the section of the image at ox,oy in image cells and
-    // map it onto the same size in terminal cells.
-
-    let (cx, cy) = sixel_size_in_cells(si);
-    if ox >= cx {
-        return None;
-    }
-    if oy >= cy {
-        return None;
-    }
-    if ox + sx >= cx {
-        sx = cx - ox;
-    }
-    if oy + sy >= cy {
-        sy = cy - oy;
-    }
-
-    if xpixel == 0 {
-        xpixel = si.xpixel;
-    }
-    if ypixel == 0 {
-        ypixel = si.ypixel;
-    }
-
-    let pox = ox * si.xpixel;
-    let poy = oy * si.ypixel;
-    let psx = sx * si.xpixel;
-    let psy = sy * si.ypixel;
-
-    let tsx = sx * xpixel;
-    let tsy = sy * ypixel;
-
-    let mut new = Box::new(sixel_image {
-        xpixel,
-        ypixel,
-        p2: si.p2,
-        used_colours: si.used_colours,
-        set_ra: si.set_ra,
-        ..Default::default()
-    });
-
-    // Subtract the slice origin, clamp to the slice size and resize.
-    let ra_x = si.ra_x.saturating_sub(pox).min(psx);
-    let ra_y = si.ra_y.saturating_sub(poy).min(psy);
-    new.ra_x = (ra_x as u64 * xpixel as u64 / si.xpixel as u64) as u32;
-    new.ra_y = (ra_y as u64 * ypixel as u64 / si.ypixel as u64) as u32;
-
-    for y in 0..tsy {
-        let py: u32 = poy + ((y as f64) * psy as f64 / tsy as f64) as u32;
-        for x in 0..tsx {
-            let px: u32 = pox + (x as f64 * psx as f64 / tsx as f64) as u32;
-            sixel_set_pixel(&mut new, x, y, sixel_get_pixel(si, px, py));
-        }
-    }
-
-    if colours != 0 {
-        new.colours.clone_from(&si.colours);
-    }
-    Some(new)
 }
 
 /// Append `ch` repeated `count` times, using the `!` repeat introducer for more than three.
@@ -607,6 +583,554 @@ pub(crate) fn sixel_print(si: &sixel_image, map: Option<&sixel_image>) -> Option
     ))
 }
 
+/// Convert one HLS component to RGB.
+fn sixel_hue(p: f64, q: f64, mut t: f64) -> f64 {
+    if t < 0.0 {
+        t += 1.0;
+    }
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        return p + (q - p) * 6.0 * t;
+    }
+    if t < 1.0 / 2.0 {
+        return q;
+    }
+    if t < 2.0 / 3.0 {
+        return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+    }
+    p
+}
+
+/// Convert a colour register to RGB.
+fn sixel_colour_to_rgb(c: u32) -> [u8; 3] {
+    let kind = c >> 25;
+    if kind == 2 {
+        return [(c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff].map(|v| ((v * 255 + 50) / 100) as u8);
+    }
+    if kind != 1 {
+        return [0; 3];
+    }
+
+    let h = f64::from((c >> 16) & 0x1ff) / 360.0;
+    let l = f64::from((c >> 8) & 0xff) / 100.0;
+    let s = f64::from(c & 0xff) / 100.0;
+    if s == 0.0 {
+        return [(l * 255.0 + 0.5) as u8; 3];
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+
+    // SIXEL HLS has blue at 0, red at 120 and green at 240 degrees.
+    [h, h - 1.0 / 3.0, h + 1.0 / 3.0].map(|t| (sixel_hue(p, q, t) * 255.0 + 0.5) as u8)
+}
+
+/// Convert a parsed image into the common RGBA image.
+pub(crate) fn sixel_to_image(si: &sixel_image, limits: &Limits) -> Option<ImageRef> {
+    if u64::from(si.x) * u64::from(si.y()) > limits.size / 4 {
+        return None;
+    }
+    let xpixel = if si.xpixel == 0 { 8 } else { si.xpixel };
+    let ypixel = if si.ypixel == 0 { 16 } else { si.ypixel };
+    let (sx, sy) = image_size_in_cells(si.x, si.y(), xpixel, ypixel);
+    let canvas_width = sx.checked_mul(xpixel)?;
+    let canvas_height = sy.checked_mul(ypixel)?;
+
+    let width = si.x as usize;
+    let size = width.checked_mul(si.y() as usize)?.checked_mul(4)?;
+    let mut pixels = vec![0u8; size];
+    for (y, row) in pixels.chunks_exact_mut((width * 4).max(1)).enumerate() {
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let c = sixel_get_pixel(si, x as u32, y as u32);
+            if c == 0 {
+                pixel[3] = if si.p2 == 1 { 0 } else { 255 };
+                continue;
+            }
+            let rgb = si
+                .colours
+                .get(c as usize - 1)
+                .map_or([0; 3], |&c| sixel_colour_to_rgb(c));
+            *pixel = [rgb[0], rgb[1], rgb[2], 255];
+        }
+    }
+
+    let geom = ImageGeom {
+        src_x: 0,
+        src_y: 0,
+        src_w: si.x,
+        src_h: si.y(),
+        canvas_width,
+        canvas_height,
+        canvas_xoff: 0,
+        canvas_yoff: 0,
+        scaled_width: f64::from(si.x),
+        scaled_height: f64::from(si.y()),
+        sx,
+        sy,
+    };
+    image_create(limits, ImageType::Sixel, geom, pixels.into())
+}
+
+/// RGB histogram entry.
+#[derive(Clone, Copy, Default)]
+struct sixel_hgram {
+    count: u32,
+    r: u64,
+    g: u64,
+    b: u64,
+}
+
+/// Bounds (red, green, blue) and population of one palette region.
+#[derive(Clone, Copy)]
+struct sixel_box {
+    min: [u32; 3],
+    max: [u32; 3],
+    count: u32,
+}
+
+impl sixel_box {
+    /// The histogram bins of the box, with their level of each component.
+    fn bins(&self) -> impl Iterator<Item = ([u32; 3], usize)> {
+        let [rmin, gmin, bmin] = self.min;
+        let [rmax, gmax, bmax] = self.max;
+        (rmin..=rmax).flat_map(move |r| {
+            (gmin..=gmax).flat_map(move |g| {
+                (bmin..=bmax).map(move |b| ([r, g, b], ((r << 10) | (g << 5) | b) as usize))
+            })
+        })
+    }
+
+    fn ranges(&self) -> [u32; 3] {
+        [0, 1, 2].map(|i| self.max[i] - self.min[i])
+    }
+
+    /// Update the occupied bounds and the pixel count.
+    fn update(&mut self, hg: &[sixel_hgram]) {
+        let mut min = [SIXEL_HGRAM_LEVELS; 3];
+        let mut max = [0; 3];
+        let mut count = 0;
+        for (level, index) in self.bins() {
+            let n = hg[index].count;
+            if n != 0 {
+                for i in 0..3 {
+                    min[i] = min[i].min(level[i]);
+                    max[i] = max[i].max(level[i]);
+                }
+                count += n;
+            }
+        }
+        self.count = count;
+        if count != 0 {
+            (self.min, self.max) = (min, max);
+        }
+    }
+
+    /// Split at the weighted median of the widest component. The upper part is returned.
+    fn split(&mut self, hg: &[sixel_hgram]) -> Option<sixel_box> {
+        let [rrange, grange, brange] = self.ranges();
+        if rrange == 0 && grange == 0 && brange == 0 {
+            return None;
+        }
+        let channel = if grange >= rrange && grange >= brange {
+            1
+        } else if rrange >= brange {
+            0
+        } else {
+            2
+        };
+        let mut levels = [0u32; SIXEL_HGRAM_LEVELS as usize];
+        for (level, index) in self.bins() {
+            levels[level[channel] as usize] += hg[index].count;
+        }
+        let (first, last) = (self.min[channel], self.max[channel]);
+
+        // Find the weighted median without emptying either resulting box.
+        let mut count = 0;
+        let mut level = first;
+        while level < last {
+            count += levels[level as usize];
+            if count >= self.count / 2 {
+                break;
+            }
+            level += 1;
+        }
+        // Keep the maximum occupied level in the new box. The range is not empty.
+        if level == last {
+            level -= 1;
+        }
+        let mut new = *self;
+        self.max[channel] = level;
+        new.min[channel] = level + 1;
+        self.update(hg);
+        new.update(hg);
+        (self.count != 0 && new.count != 0).then_some(new)
+    }
+}
+
+/// Build an adaptive palette from an RGB histogram.
+fn sixel_make_palette(hg: &[sixel_hgram]) -> Vec<[u8; 3]> {
+    let mut first = sixel_box {
+        min: [0; 3],
+        max: [SIXEL_HGRAM_LEVELS - 1; 3],
+        count: 0,
+    };
+    first.update(hg);
+    if first.count == 0 {
+        return Vec::new();
+    }
+    let mut boxes = vec![first];
+
+    // Repeatedly split the most populated and varied colour region.
+    while boxes.len() < SIXEL_PALETTE_SIZE {
+        let mut best = None;
+        let mut best_score = 0;
+        for (i, b) in boxes.iter().enumerate() {
+            let squares: u32 = b.ranges().iter().map(|r| r * r).sum();
+            let score = u64::from(b.count) * u64::from(squares);
+            if score > best_score {
+                best = Some(i);
+                best_score = score;
+            }
+        }
+        let Some(new) = best.and_then(|i| boxes[i].split(hg)) else {
+            break;
+        };
+        boxes.push(new);
+    }
+
+    // Average each region's colours into one palette entry.
+    boxes
+        .iter()
+        .map(|b| {
+            let (mut sum, mut count) = ([0u64; 3], 0u64);
+            for (_, index) in b.bins() {
+                let entry = &hg[index];
+                sum[0] += entry.r;
+                sum[1] += entry.g;
+                sum[2] += entry.b;
+                count += u64::from(entry.count);
+            }
+            sum.map(|v| ((v + count / 2) / count.max(1)) as u8)
+        })
+        .collect()
+}
+
+/// Find the closest palette entry for an RGB colour.
+fn sixel_nearest_colour(palette: &[[u8; 3]], cache: &mut [u16], rgb: [i32; 3]) -> usize {
+    let index = rgb.iter().fold(0, |n, &v| (n << 5) | (v as usize >> 3));
+    if cache[index] != u16::MAX {
+        return usize::from(cache[index]);
+    }
+    let mut best = 0;
+    let mut best_distance = u64::MAX;
+    for (i, p) in palette.iter().enumerate() {
+        let [dr, dg, db] = [0, 1, 2].map(|c| i64::from(rgb[c] - i32::from(p[c])));
+        let distance = (3 * dr * dr + 6 * dg * dg + db * db) as u64;
+        if distance < best_distance {
+            best = i;
+            best_distance = distance;
+        }
+    }
+    cache[index] = best as u16;
+    best
+}
+
+/// Choose an indexed colour for a pixel and diffuse the error to the current and the next row,
+/// at the position `at` of the pixel.
+fn sixel_dither_pixel(
+    palette: &[[u8; 3]],
+    cache: &mut [u16],
+    pixel: [u8; 4],
+    current: &mut [i32],
+    next: &mut [i32],
+    at: usize,
+) -> u32 {
+    // Dither alpha to SIXEL's binary transparency.
+    let alpha = (i32::from(pixel[3]) + current[at + 3] / 16).clamp(0, 255);
+    let alphaerr = if alpha >= 128 { alpha - 255 } else { alpha };
+    current[at + 7] += alphaerr * 7;
+    next[at - 1] += alphaerr * 3;
+    next[at + 3] += alphaerr * 5;
+    next[at + 7] += alphaerr;
+    if alpha < 128 {
+        return 0;
+    }
+
+    let rgb = [0, 1, 2].map(|c| (i32::from(pixel[c]) + current[at + c] / 16).clamp(0, 255));
+    let c = sixel_nearest_colour(palette, cache, rgb);
+
+    // Diffuse the colour error with the 7:3:5:1 kernel.
+    for i in 0..3 {
+        let err = rgb[i] - i32::from(palette[c][i]);
+        current[at + 4 + i] += err * 7;
+        next[at - 4 + i] += err * 3;
+        next[at + i] += err * 5;
+        next[at + 4 + i] += err;
+    }
+    c as u32 + 1
+}
+
+/// Make an indexed image from the cells `cx`,`cy` to `csx` by `csy` of an image, for cells of
+/// `cw` by `ch` pixels.
+fn sixel_make_image(
+    limits: &Limits,
+    im: &Image,
+    (cx, cy, csx, csy): (u32, u32, u32, u32),
+    (cw, ch): (u32, u32),
+) -> Option<sixel_image> {
+    let ig = &im.geom;
+
+    // Work out the requested cell crop in destination pixel coordinates.
+    let dst_w = ig.sx.checked_mul(cw)?;
+    let dst_h = ig.sy.checked_mul(ch)?;
+    let content = |off: u32, scaled: f64, dst: u32, canvas: u32| {
+        let n = (((f64::from(off) + scaled) * f64::from(dst)) / f64::from(canvas)).ceil();
+        (n as u64).min(u64::from(dst))
+    };
+    let content_width = content(ig.canvas_xoff, ig.scaled_width, dst_w, ig.canvas_width);
+    let content_height = content(ig.canvas_yoff, ig.scaled_height, dst_h, ig.canvas_height);
+
+    // Clip the requested cell rectangle to output pixel bounds.
+    let left = u64::from(cx) * u64::from(cw);
+    let top = u64::from(cy) * u64::from(ch);
+    let right = ((u64::from(cx) + u64::from(csx)) * u64::from(cw)).min(content_width);
+    let bottom = ((u64::from(cy) + u64::from(csy)) * u64::from(ch)).min(content_height);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let sx = (right - left) as u32;
+    let sy = (bottom - top) as u32;
+    if sx > SIXEL_WIDTH_LIMIT
+        || sy > SIXEL_HEIGHT_LIMIT
+        || u64::from(sx) * u64::from(sy) > limits.size / 4
+    {
+        return None;
+    }
+
+    // Map output pixels using their position in the full canvas.
+    let pixel = |x: u32, y: u32| image_get_pixel(im, left as u32 + x, top as u32 + y, dst_w, dst_h);
+
+    // Build an adaptive palette from the visible pixels.
+    let mut hg = vec![sixel_hgram::default(); SIXEL_HGRAM_SIZE];
+    for y in 0..sy {
+        for x in 0..sx {
+            let [r, g, b, a] = pixel(x, y);
+            if a == 0 {
+                continue;
+            }
+            let index =
+                (usize::from(r >> 3) << 10) | (usize::from(g >> 3) << 5) | usize::from(b >> 3);
+            let entry = &mut hg[index];
+            entry.count += 1;
+            entry.r += u64::from(r);
+            entry.g += u64::from(g);
+            entry.b += u64::from(b);
+        }
+    }
+    let palette = sixel_make_palette(&hg);
+    if palette.is_empty() {
+        return None;
+    }
+
+    let nc = palette.len() as u32;
+    let mut si = sixel_image {
+        p2: 1,
+        set_ra: true,
+        ra_x: sx,
+        ra_y: sy,
+        used_colours: nc,
+        limit: limits.size,
+        colours: palette
+            .iter()
+            .map(|p| {
+                let [r, g, b] = p.map(|v| (u32::from(v) * 100 + 127) / 255);
+                (2 << 25) | (r << 16) | (g << 8) | b
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    // Dither colour and alpha into the indexed image.
+    let mut cache = vec![u16::MAX; SIXEL_HGRAM_SIZE];
+    let width = (sx as usize + 2) * 4;
+    let (mut current, mut next) = (vec![0i32; width], vec![0i32; width]);
+    for y in 0..sy {
+        for x in 0..sx {
+            let c = sixel_dither_pixel(
+                &palette,
+                &mut cache,
+                pixel(x, y),
+                &mut current,
+                &mut next,
+                (x as usize + 1) * 4,
+            );
+            if c != 0 && sixel_set_pixel(&mut si, x, y, c) {
+                return None;
+            }
+        }
+        std::mem::swap(&mut current, &mut next);
+        next.fill(0);
+    }
+    Some(si)
+}
+
+/// The bytes of an indexed image, for the size of the cache.
+fn sixel_image_size(si: &sixel_image) -> usize {
+    size_of::<sixel_image>()
+        + si.lines.len() * size_of::<sixel_line>()
+        + si.allocated as usize
+        + si.colours.len() * size_of::<u32>()
+}
+
+/// The converted images, by image ID and cell size. The least recently used one goes first.
+pub(crate) struct SixelCache {
+    items: BTreeMap<(u32, u32, u32), SixelItem>,
+    size: usize,
+    clock: u64,
+}
+
+struct SixelItem {
+    image: Rc<sixel_image>,
+    size: usize,
+    used: u64,
+}
+
+impl SixelCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            items: BTreeMap::new(),
+            size: 0,
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: (u32, u32, u32)) -> Option<Rc<sixel_image>> {
+        self.clock += 1;
+        let item = self.items.get_mut(&key)?;
+        item.used = self.clock;
+        Some(Rc::clone(&item.image))
+    }
+
+    /// Store an image of at most `SIXEL_CACHE_SIZE_LIMIT` bytes. `live` says if an image ID still
+    /// has its image: the others are dropped before anything else.
+    fn insert(
+        &mut self,
+        key: (u32, u32, u32),
+        image: Rc<sixel_image>,
+        size: usize,
+        live: impl Fn(u32) -> bool,
+    ) {
+        let room = SIXEL_CACHE_SIZE_LIMIT.saturating_sub(size);
+        if self.size > room {
+            self.items.retain(|&(id, ..), item| {
+                let keep = live(id);
+                if !keep {
+                    self.size -= item.size;
+                }
+                keep
+            });
+        }
+        while self.size > room {
+            let Some((&oldest, _)) = self.items.iter().min_by_key(|(_, item)| item.used) else {
+                break;
+            };
+            if let Some(item) = self.items.remove(&oldest) {
+                self.size -= item.size;
+            }
+        }
+        self.clock += 1;
+        let item = SixelItem {
+            image,
+            size,
+            used: self.clock,
+        };
+        self.size += size;
+        if let Some(old) = self.items.insert(key, item) {
+            self.size -= old.size;
+        }
+    }
+}
+
+/// The whole image at the given cell size, from the cache.
+fn sixel_get_image(limits: &Limits, im: &Image, cw: u32, ch: u32) -> Option<Rc<sixel_image>> {
+    let key = (im.id, cw, ch);
+    if let Some(si) = with_image_store_mut(|st| st.sixel_cache().0.get(key)) {
+        return Some(si);
+    }
+    let si = sixel_make_image(limits, im, (0, 0, im.geom.sx, im.geom.sy), (cw, ch))?;
+    let size = sixel_image_size(&si);
+    if size > SIXEL_CACHE_SIZE_LIMIT {
+        return None;
+    }
+    let si = Rc::new(si);
+    with_image_store_mut(|st| {
+        let (cache, live) = st.sixel_cache();
+        cache.insert(key, Rc::clone(&si), size, live);
+    });
+    Some(si)
+}
+
+/// Copy a rectangle of cells from an indexed image.
+fn sixel_crop(
+    si: &sixel_image,
+    (cx, cy, csx, csy): (u32, u32, u32, u32),
+    (cw, ch): (u32, u32),
+) -> Option<sixel_image> {
+    let left = u64::from(cx) * u64::from(cw);
+    let top = u64::from(cy) * u64::from(ch);
+    let right = ((u64::from(cx) + u64::from(csx)) * u64::from(cw)).min(u64::from(si.ra_x));
+    let bottom = ((u64::from(cy) + u64::from(csy)) * u64::from(ch)).min(u64::from(si.ra_y));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let (x, y) = (left as usize, top as usize);
+    let (w, h) = ((right - left) as u32, (bottom - top) as u32);
+
+    let lines = (0..h as usize)
+        .map(|i| {
+            let row = si
+                .lines
+                .get(y + i)
+                .and_then(|src| src.data.get(x..))
+                .unwrap_or_default();
+            sixel_line {
+                data: row[..row.len().min(w as usize)].to_vec(),
+            }
+        })
+        .collect();
+    Some(sixel_image {
+        x: w,
+        p2: si.p2,
+        set_ra: true,
+        ra_x: w,
+        ra_y: h,
+        used_colours: si.used_colours,
+        colours: si.colours.clone(),
+        lines,
+        ..Default::default()
+    })
+}
+
+/// Encode the cells `area` of an image as SIXEL, for cells of `cell` pixels.
+pub(crate) fn sixel_from_image(
+    limits: &Limits,
+    im: &Image,
+    area: (u32, u32, u32, u32),
+    cell: (u32, u32),
+) -> Option<Vec<u8>> {
+    // Get a cached image, or convert just the requested cells.
+    let si = match sixel_get_image(limits, im, cell.0, cell.1) {
+        Some(cached) => sixel_crop(&cached, area, cell)?,
+        None => sixel_make_image(limits, im, area, cell)?,
+    };
+    sixel_print(&si, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,7 +1177,7 @@ mod tests {
 
     /// Parse `src` (the data after the DCS parameters, from the q) and free the image.
     fn parsed(src: &[u8]) -> Option<Parsed> {
-        let si = sixel_parse(src, 0, 1, 1)?;
+        let si = sixel_parse(src, 0, 1, 1, u64::MAX)?;
         Some(Parsed {
             size: (si.x, si.y()),
             used_colours: si.used_colours,
@@ -686,7 +1210,7 @@ mod tests {
         );
         // A register that is used and not defined makes no entry; the entries before
         // a defined register are 0.
-        assert_eq!(parsed(b"q#~"), one_column(1, &[], None));
+        assert_eq!(parsed(b"q#0~"), one_column(1, &[], None));
         assert_eq!(
             parsed(b"q#1;2;1;2;3#1~"),
             one_column(2, &[0, colour(2, 1, 2, 3)], None)
@@ -758,18 +1282,21 @@ mod tests {
             b"q#;~",
             b"q#0;2;1;2;3;4~",
             b"q#0;2;100;0;0;~",
-            // A space or a sign is not a digit: the number would stop at the end of
-            // the digits that the parser has found.
-            b"q#0 ;2;100;0;0~",
+            // A space or a sign is not a digit.
             b"q# 0;2;100;0;0~",
             b"q#0;2; 100;0;0~",
             b"q#0;+2;100;0;0~",
             b"q#0;2;+100;0;0~",
             b"q#+0;2;100;0;0~",
-            b"q#0;2;100;0;0 ~",
         ] {
             assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
         }
+        // A space ends the parameters, and the data ignores it and what follows the number.
+        assert_eq!(parsed(b"q#0 ;2;100;0;0~"), one_column(1, &[], None));
+        assert_eq!(
+            parsed(b"q#0;2;100;0;0 ~"),
+            one_column(1, &[colour(2, 100, 0, 0)], None)
+        );
     }
 
     #[test]
@@ -825,10 +1352,14 @@ mod tests {
             b"q\" 1;1;4;3~~~~",
             b"q\"1;1; 4;3~~~~",
             b"q\"+1;1;4;3~~~~",
-            b"q\"1;1;4;3 ~~~~",
         ] {
             assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
         }
+        // A space after the four numbers is data that is ignored.
+        assert_eq!(
+            parsed(b"q\"1;1;4;3 ~~~~").map(|p| p.raster),
+            Some(Some((4, 3)))
+        );
     }
 
     #[test]
@@ -974,7 +1505,7 @@ mod tests {
     #[test]
     fn parsed_image_counts_used_registers() {
         let src = b"q#0;2;100;0;0#3~~~";
-        let si = sixel_parse(src, 0, 1, 1).unwrap();
+        let si = sixel_parse(src, 0, 1, 1, u64::MAX).unwrap();
         assert_eq!((si.colours.len(), si.used_colours), (1, 4));
         let printed = sixel_print(&si, None).unwrap();
         assert!(printed.ends_with(b"#3~~~\x1b\\"));
@@ -985,7 +1516,7 @@ mod tests {
     #[test]
     fn repeat_takes_a_byte_below_the_data_range_with_its_low_bits() {
         let print = |src: &[u8]| {
-            let si = sixel_parse(src, 0, 1, 1).unwrap();
+            let si = sixel_parse(src, 0, 1, 1, u64::MAX).unwrap();
             sixel_print(&si, None).unwrap()
         };
         for byte in [b'-', b'#', b'$', b';', b' ', 0u8] {
@@ -1004,33 +1535,14 @@ mod tests {
     }
 
     #[test]
-    fn scaled_height_is_not_a_multiple_of_six() {
-        // 12 pixel rows of 4 pixel cells: one cell of 4 pixels, not (4 / 6) * 6 = 0.
-        let src = b"q\"1;1;3;12#0;2;100;0;0~~~-~~~";
-        let si = sixel_parse(src, 0, 1, 4).unwrap();
-        let new = sixel_scale(&si, 1, 4, 0, 0, 3, 1, 1).unwrap();
-        assert_eq!((new.x, new.y()), (3, 4));
-    }
-
-    #[test]
-    fn scaled_raster_size_is_offset_then_clamped() {
-        // 10 pixels wide, with a raster size of 10x12; a slice 4 wide from x 3.
-        let src = b"q\"1;1;10;12#0;2;100;0;0~~~~~~~~~~";
-        let si = sixel_parse(src, 0, 1, 1).unwrap();
-        let new = sixel_scale(&si, 1, 1, 3, 0, 4, 1, 1).unwrap();
-        // 10 - 3 = 7 left of the raster size, limited to the 4 of the slice.
-        assert_eq!((new.ra_x, new.ra_y), (4, 1));
-    }
-
-    #[test]
     fn print_then_parse_round_trips() {
         let src = b"q\"1;1;5;12#0;2;100;0;0#1;2;0;100;0#0@??@@$#1?AA-#1~~~~~";
-        let si = sixel_parse(src, 1, 1, 1).unwrap();
+        let si = sixel_parse(src, 1, 1, 1, u64::MAX).unwrap();
         let printed = sixel_print(&si, None).unwrap();
         assert!(printed.starts_with(b"\x1bP9;1q\"1;1;5;12") && printed.ends_with(b"\x1b\\"));
         // The parser takes the data after the DCS parameters, from the q.
         let body = &printed[printed.iter().position(|&b| b == b'q').unwrap()..printed.len() - 2];
-        let si2 = sixel_parse(body, 1, 1, 1).unwrap();
+        let si2 = sixel_parse(body, 1, 1, 1, u64::MAX).unwrap();
         assert_eq!((si.x, si.y()), (si2.x, si2.y()));
         assert_eq!((si2.set_ra, si2.ra_x, si2.ra_y), (true, 5, 12));
         for y in 0..si.y() {
@@ -1123,24 +1635,103 @@ mod tests {
     }
 
     #[test]
-    fn strtoul_cuts_the_value_to_the_width_of_a_u_int_like_c() {
-        // The parser takes `as u32` of the unsigned long.
-        let cut = |src: &[u8]| sixel_strtoul(src, 0).0 as u32;
-        assert_eq!(cut(b"4294967296"), 0);
-        assert_eq!(cut(b"4294967297"), 1);
-        assert_eq!(cut(b"-1"), u32::MAX);
-        assert_eq!(cut(b"99999999999999999999"), u32::MAX);
-        assert_eq!(cut(b"-99999999999999999999"), u32::MAX);
+    fn a_number_must_start_with_a_digit_and_fit_in_a_u_int() {
+        for src in [
+            // No number.
+            &b"q#~"[..],
+            b"q#"[..].as_ref(),
+            b"q#;~",
+            b"q#-1~",
+            b"q#0;~",
+            b"q#0;2;;0;0~",
+            b"q#0;2;0;0;~",
+            b"q\"1;1;;6~",
+            b"q\"1;1;4;~",
+            // 4294967296 does not fit: it is not cut to 0.
+            b"q#4294967296;2;1;2;3~",
+            b"q#0;4294967298;1;2;3~",
+            b"q#0;2;4294967296;2;3~",
+            b"q#0;2;1;2;99999999999999999999~",
+            b"q\"1;1;4294967297;6~",
+            b"q\"1;1;4;4294967297~",
+        ] {
+            assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
+        }
+        // Leading zeros are digits.
+        assert_eq!(
+            parsed(b"q#000000000000000000000000000001~"),
+            one_column(2, &[], None)
+        );
+        // The first two raster numbers are not used, so their value has no limit.
+        assert_eq!(parsed(b"q\"4294967296;;4;3~").map(|p| p.size), Some((4, 6)));
     }
 
     #[test]
-    fn a_register_number_is_cut_to_a_u_int_as_in_c() {
-        // 4294967296 is 0 as a u_int, so this defines register 0; -1 is 4294967295.
-        assert_eq!(
-            parsed(b"q#4294967296;2;1;2;3~"),
-            one_column(1, &[colour(2, 1, 2, 3)], None)
-        );
-        assert_eq!(parsed(b"q#-1;2;1;2;3~"), None);
+    fn repeats_and_bands_stop_at_the_limits() {
+        let image = |body: &[u8]| {
+            let mut src = b"q@".to_vec();
+            src.extend_from_slice(body);
+            parsed(&src).map(|p| p.size)
+        };
+        // The position is 1 after the "@": also a repeat that sets no pixel stops at 10000.
+        assert_eq!(image(b"!9999?"), Some((1, 1)));
+        assert_eq!(image(b"!10000?"), None);
+        // The position is past the width before the repeat.
+        assert_eq!(image(b"!9999??!1?"), None);
+        // Painted at x = 9999, not at x = 10000.
+        assert_eq!(image(b"!9998?@"), Some((10000, 1)));
+        assert_eq!(image(b"!9999?@"), None);
+        // The last band starts at y = 9996: a 1667th "-" is refused, painted or not.
+        let last = b"-".repeat(1666);
+        assert_eq!(image(&last), Some((1, 1)));
+        assert_eq!(image(&[&last[..], b"-"].concat()), None);
+        // Painted at y = 9999, not at y = 10000.
+        assert_eq!(image(&[&last[..], b"G"].concat()), Some((1, 10000)));
+        assert_eq!(image(&[&last[..], b"O"].concat()), None);
+    }
+
+    #[test]
+    fn no_input_stops_the_parser() {
+        const PIECES: [&[u8]; 20] = [
+            b"\"",
+            b"#",
+            b"!",
+            b"-",
+            b"$",
+            b";",
+            b"0",
+            b"1",
+            b"6",
+            b"9999",
+            b"10000",
+            b"4294967295",
+            b"4294967296",
+            b"?",
+            b"~",
+            b" ",
+            b"\0",
+            b"\x1b",
+            b"\xff",
+            b"1;1;",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let mut src = b"q".to_vec();
+            for _ in 0..next() % 24 {
+                src.extend_from_slice(PIECES[(next() % PIECES.len() as u64) as usize]);
+            }
+            // Cut anywhere.
+            src.truncate((next() % (src.len() as u64 + 1)) as usize);
+            if let Some(si) = sixel_parse(&src, 0, 1, 1, u64::MAX) {
+                assert!(si.x <= SIXEL_WIDTH_LIMIT && si.y() <= SIXEL_HEIGHT_LIMIT);
+            }
+        }
     }
 
     #[test]
@@ -1156,17 +1747,99 @@ mod tests {
         // A pixel that is not set still moves the position, and "$" returns to the start.
         assert_eq!(image(b"???~"), Some((4, 6)));
         assert_eq!(image(b"~~~$@"), Some((3, 6)));
-        // A byte below the space is ignored; the others outside "?" to "~" refuse the image.
-        assert_eq!(image(b"~\x01\x1f~"), Some((2, 6)));
-        assert_eq!(image(b"~ ~"), None);
-        assert_eq!(image(b"~\x7f"), None);
-        assert_eq!(image(b"~\xff"), None);
+        // A byte outside "?" to "~" is ignored.
+        assert_eq!(image(b"~\x01\x1f \x7f\x80\xff\0>~"), Some((2, 6)));
         // Each "-" is 6 rows; 10000 rows is the limit (1666 of them need 10002).
         let rows = |n: usize| image(&[b"-".repeat(n), b"~".to_vec()].concat());
         assert_eq!(rows(1665), Some((1, 9996)));
         assert_eq!(rows(1666), None);
-        // A NUL is below the space: it is ignored.
-        assert_eq!(image(b"~\0~"), Some((2, 6)));
+    }
+
+    const LIMITS: Limits = Limits {
+        size: 1 << 20,
+        count: 1000,
+        total: 1 << 24,
+    };
+
+    fn image(src: &[u8], p2: u32) -> ImageRef {
+        sixel_to_image(&sixel_parse(src, p2, 2, 4, u64::MAX).unwrap(), &LIMITS).unwrap()
+    }
+
+    #[test]
+    fn rgba_image_has_the_colours_and_the_background() {
+        // Red at x 0, nothing at x 1, a register with no definition at x 2.
+        let im = image(b"q#0;2;100;0;0#0~?#9~", 0);
+        assert_eq!(
+            (im.geom.src_w, im.geom.src_h, im.geom.sx, im.geom.sy),
+            (3, 6, 2, 2)
+        );
+        assert_eq!((im.geom.canvas_width, im.geom.canvas_height), (4, 8));
+        assert_eq!(
+            &im.pixels()[..12],
+            &[255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+        );
+        // P2 1 leaves a pixel with no colour transparent.
+        assert_eq!(&image(b"q#0;2;100;0;0#0~?~", 1).pixels()[4..8], &[0; 4]);
+    }
+
+    #[test]
+    fn hls_colours() {
+        for (c, rgb) in [
+            (colour(1, 0, 50, 100), [0, 0, 255]),
+            (colour(1, 120, 50, 100), [255, 0, 0]),
+            (colour(1, 240, 50, 100), [0, 255, 0]),
+            (colour(1, 77, 40, 0), [102, 102, 102]),
+            (colour(2, 0, 50, 100), [0, 128, 255]),
+            (0, [0, 0, 0]),
+        ] {
+            assert_eq!(sixel_colour_to_rgb(c), rgb, "{c:#x}");
+        }
+    }
+
+    #[test]
+    fn output_image_is_converted_cropped_and_cached() {
+        let im = image(b"q\"1;1;4;8#0;2;100;0;0!4~$-#1;2;0;0;100!4B", 1);
+        let area = (0, 0, im.geom.sx, im.geom.sy);
+        let whole = sixel_from_image(&LIMITS, &im, area, (2, 4)).unwrap();
+        assert!(
+            whole.starts_with(b"\x1bP9;1q\"1;1;4;8#0;2;"),
+            "{:?}",
+            String::from_utf8_lossy(&whole)
+        );
+        // One column of cells, the second row.
+        let part = sixel_from_image(&LIMITS, &im, (1, 1, 1, 1), (2, 4)).unwrap();
+        assert!(
+            part.starts_with(b"\x1bP9;1q\"1;1;2;4#"),
+            "{:?}",
+            String::from_utf8_lossy(&part)
+        );
+        assert!(with_image_store_mut(|st| st.sixel_cache().0.get((im.id, 2, 4))).is_some());
+        // Outside the image there is nothing.
+        assert!(sixel_from_image(&LIMITS, &im, (2, 0, 1, 1), (2, 4)).is_none());
+        // A transparent image has no palette.
+        let empty = image(b"q\"1;1;4;6?", 1);
+        assert!(sixel_from_image(&LIMITS, &empty, (0, 0, 2, 2), (2, 4)).is_none());
+        // The limit counts the pixels of the output.
+        let small = Limits { size: 64, ..LIMITS };
+        assert!(sixel_make_image(&small, &im, area, (2, 4)).is_none());
+    }
+
+    #[test]
+    fn cache_drops_dead_images_then_the_oldest() {
+        let mut cache = SixelCache::new();
+        let size = SIXEL_CACHE_SIZE_LIMIT / 3;
+        let si = Rc::new(sixel_image::default());
+        for id in 1..=3 {
+            cache.insert((id, 1, 1), Rc::clone(&si), size, |_| true);
+        }
+        assert!(cache.get((1, 1, 1)).is_some());
+        // 2 is the least recently used.
+        cache.insert((4, 1, 1), Rc::clone(&si), size, |_| true);
+        assert!(cache.get((2, 1, 1)).is_none() && cache.get((1, 1, 1)).is_some());
+        // 3 has no image any more: it goes before an older one.
+        cache.insert((5, 1, 1), Rc::clone(&si), size, |id| id != 3);
+        assert!(cache.get((3, 1, 1)).is_none());
+        assert_eq!(cache.items.len(), 3);
     }
 
     #[test]

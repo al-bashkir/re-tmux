@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 PATH=/bin:/usr/bin
 TERM=screen
 LC_ALL=C.UTF-8
@@ -7,7 +9,7 @@ LANG=C.UTF-8
 export TERM LC_ALL LANG
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-OUT=$(mktemp -d)
+OUT=$(test_tmpdir)
 TMUX_TMPDIR="$OUT"
 export TMUX_TMPDIR
 TMUX="$TEST_TMUX -LtestA$$ -f/dev/null"
@@ -16,33 +18,24 @@ TMUX2="$TEST_TMUX -LtestB$$ -f/dev/null"
 fail()
 {
 	echo "$*" >&2
-	$TMUX kill-server 2>/dev/null || true
-	$TMUX2 kill-server 2>/dev/null || true
+	stop_server $TMUX || exit 1
+	stop_server $TMUX2 || exit 1
 	rm -rf "$OUT"
 	exit 1
 }
 
 cleanup()
 {
-	$TMUX kill-server 2>/dev/null || true
-	$TMUX2 kill-server 2>/dev/null || true
+	stop_server $TMUX || exit 1
+	stop_server $TMUX2 || exit 1
 	rm -rf "$OUT"
 }
 trap cleanup EXIT
 
 wait_for()
 {
-	option=$1
-	expected=$2
-	i=0
-
-	while [ $i -lt 30 ]; do
-		value=$($TMUX show -gqv "$option" 2>/dev/null || true)
-		[ "$value" = "$expected" ] && return 0
-		i=$((i + 1))
-		sleep 0.2
-	done
-	fail "expected $option to be '$expected' but got '$value'"
+	wait_for_output "$2" $TMUX show -gqv "$1" ||
+		fail "expected $1 to be '$2'"
 }
 
 $TMUX new -d -s main || fail "new-session main failed"
@@ -503,16 +496,9 @@ $TMUX2 set-hook -g client-resized \
 	fail "set-hook client-resized failed"
 $TMUX neww -d -n resize-client "$TMUX2 attach -t resize" ||
 	fail "new outer window for client-resized failed"
-i=0
-client=
-while [ $i -lt 30 ]; do
-	client=$($TMUX2 list-clients -F '#{client_name}' 2>/dev/null |
-		awk 'NR == 1 { print; exit }')
-	[ -n "$client" ] && break
-	i=$((i + 1))
-	sleep 0.2
-done
-[ -n "$client" ] || fail "inner client did not attach"
+wait_for_clients 1 $TMUX2 || fail "inner client did not attach"
+client=$($TMUX2 list-clients -F '#{client_name}') ||
+	fail "get client name failed"
 old_size=$($TMUX2 list-clients -F '#{client_width},#{client_height}') ||
 	fail "display old client size failed"
 $TMUX resizew -t resize-client -x 70 -y 20 ||

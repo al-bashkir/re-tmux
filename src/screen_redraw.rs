@@ -19,7 +19,7 @@
 //! generation number of the window is increased; this is done at various points, such as when a
 //! pane is moved or resized. The scene only includes the part of the client used for the window:
 //! panes, pane status lines, borders, scrollbars, the menu of the window and any area outside the
-//! window. The client status line and popup are not included.
+//! window. The client status line is not included.
 //!
 //! A scene is made from spans. A span is a horizontal run of cells on one visible line that can be
 //! drawn in the same way. Each span has a type, for example: pane content or pane border cells or
@@ -47,6 +47,8 @@
 
 use std::cmp::{max, min};
 use std::ops::RangeInclusive;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::*;
 
@@ -81,7 +83,7 @@ const REDRAW_PANE_STATUS: i32 = 0x10;
 const REDRAW_PANE_SCROLLBAR: i32 = 0x20;
 const REDRAW_STATUS: i32 = 0x40;
 const REDRAW_MENU: i32 = 0x80;
-const REDRAW_OVERLAY: i32 = 0x100;
+const REDRAW_SIDE_STATUS: i32 = 0x100;
 const REDRAW_SIDEBAR: i32 = 0x200;
 
 // Draw everything.
@@ -221,6 +223,89 @@ pub struct redraw_scene {
     sy: u32,
     ox: u32,
     oy: u32,
+
+    /// The panes that have a cell in the scene, each one once. The scene counts in the
+    /// `visible_scenes` of each of them while it lives.
+    visible_panes: Vec<PaneId>,
+}
+
+impl Drop for redraw_scene {
+    fn drop(&mut self) {
+        // A pane that is gone has no count to change.
+        for &id in &self.visible_panes {
+            redraw_count_pane(id, -1);
+        }
+    }
+}
+
+/// Add `n` to the number of scenes that show a pane.
+fn redraw_count_pane(id: PaneId, n: i32) {
+    with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            p.visible_scenes = p.visible_scenes.wrapping_add_signed(n);
+        })
+    });
+}
+
+/// The panes of the lines of a scene that are not destroyed, each one once. They are counted as
+/// shown.
+fn redraw_scene_show_panes(lines: &[redraw_line]) -> Vec<PaneId> {
+    let mut panes = Vec::new();
+    for span in lines.iter().flat_map(|line| line.spans.iter().flatten()) {
+        if let redraw_span_data::Pane { wp, .. } = span.data
+            && !panes.contains(&wp)
+            && with_state(|st| {
+                st.panes.with_any(wp, |p| {
+                    !p.flags.intersects(window_pane_flags::PANE_DESTROYED)
+                })
+            }) == Some(true)
+        {
+            redraw_count_pane(wp, 1);
+            panes.push(wp);
+        }
+    }
+    panes
+}
+
+/// Can the client show a window?
+fn redraw_client_can_show(cid: ClientId) -> bool {
+    with_client(cid, |c| {
+        !c.flags
+            .intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)
+            && c.tty.flags.intersects(tty_flags::TTY_OPENED)
+    }) == Some(true)
+        && redraw_client_window(cid).is_some()
+}
+
+/// Drop the scene of a client, or make it again if it is stale, so that the visibility of the
+/// panes is up to date. A client that draws its window anew later makes its scene then.
+pub fn redraw_check_scene(cid: ClientId) {
+    if !redraw_client_can_show(cid) {
+        redraw_free_scene(cid);
+    } else if with_client(cid, |c| c.flags.intersects(client_flag::REDRAWWINDOW)) != Some(true) {
+        redraw_get_scene(cid);
+    }
+}
+
+/// Make the stale scenes of all clients again, so that the pane counts are current.
+pub fn redraw_update_scenes() {
+    for cid in all_client_ids() {
+        let window =
+            |c: ClientId| with_client(c, |c| c.redraw_scene.as_ref().map(|s| s.w)).flatten();
+        let old = window(cid);
+        let new = redraw_get_scene(cid).map(|s| s.w);
+        if new.is_some() && old.is_some() && old != new {
+            server_redraw_client_id(cid);
+        }
+    }
+}
+
+/// Free the scene of a client.
+fn redraw_free_scene(cid: ClientId) {
+    // The scene drops after the scope of the client.
+    drop(with_state(|st| {
+        st.clients.with_mut_any(cid, |c| c.redraw_scene.take())
+    }));
 }
 
 impl redraw_scene {
@@ -280,6 +365,8 @@ struct redraw_build_ctx {
     sy: u32,
 
     ind: i32,
+    /// Each tiled pane has its own borders.
+    separate: bool,
 
     cells: Vec<redraw_span_data>,
 }
@@ -293,39 +380,34 @@ struct redraw_draw_ctx<'a> {
     marked: Option<PaneId>,
 
     status_lines: u32,
-    /// The columns of the agents sidebar: the window area starts at this column of the tty.
-    sidebar: u32,
+    /// The columns left of the window area (a side status line at the left edge and the agents
+    /// sidebar): the window area starts at this column of the tty.
+    left: u32,
+    /// The column, the width and the rows of the side status line: none if it is off.
+    side: Option<(u32, u32, u32)>,
     pane_lines: pane_lines,
     default_gc: grid_cell,
+    default_dim: u32,
 
     default_set: bool,
     isolates: bool,
+    /// Only the border of the active pane is drawn (`pane-border-type separate-active`).
+    active_border_only: bool,
     status_top: bool,
 
-    /// The size of the tty, whether a message or a prompt is shown instead of the status line,
-    /// and the overlay, when the draw began.
+    /// The size of the tty and whether a message or a prompt is shown instead of the status line,
+    /// when the draw began.
     tty_size: (u32, u32),
     status_busy: bool,
-    overlay: Option<(&'static overlay_ops, PopupId)>,
 }
 
 /// The calls to the tty. The tty belongs to the client that is drawn, and each call runs on it in a
 /// short scope of the table of clients. The client stays in the table while the scene is drawn.
-/// The tty code that runs in a scope looks up no client (the overlay check reads the popup only).
+/// The tty code that runs in a scope looks up no client.
 impl redraw_draw_ctx<'_> {
     /// Run `f` on the tty of the client that is drawn.
     fn with_tty<R>(&self, f: impl FnOnce(&mut tty) -> R) -> Option<R> {
         with_state(|st| st.clients.with_mut_any(self.cid, |c| f(&mut c.tty)))
-    }
-
-    /// The parts of a range of the line that the overlay leaves visible (the overlay changes the
-    /// ranges when it is asked again, so they are copied).
-    fn overlay_ranges(&self, x: u32, y: u32, n: u32) -> Vec<visible_range> {
-        self.with_tty(|tty| {
-            let n = tty_check_overlay_range(tty, x, y, n);
-            tty.ranges()[..n].to_vec()
-        })
-        .unwrap_or_default()
     }
 
     /// Draw a line of a screen on the tty (`tty_draw_line`). The screen is in a scope of its own
@@ -351,23 +433,51 @@ impl redraw_draw_ctx<'_> {
     }
 
     /// Draw a line of the status screen of the client (the pushed screen of a message or a prompt,
-    /// or its own) on the part of the tty that the overlay leaves visible
-    /// (`tty_draw_line_visible`). The screen is a field of the client, as the tty is.
-    fn draw_status_line_visible(&self, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
+    /// or its own). The screen is a field of the client, as the tty is.
+    fn draw_status_line(&self, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
         with_state(|st| {
             st.clients.with_mut_any(self.cid, |c| {
                 let s = c.status.pushed.as_deref().unwrap_or(&c.status.screen);
-                tty_draw_line_visible(&mut c.tty, s, px, py, n, x, y, None);
+                tty_draw_line(&mut c.tty, s, px, py, n, x, y, None);
+            })
+        });
+    }
+
+    /// Draw a line of the screen of the side status line.
+    fn draw_side_status_line(&self, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
+        with_state(|st| {
+            st.clients.with_mut_any(self.cid, |c| {
+                tty_draw_line(&mut c.tty, c.side_status.screen(), px, py, n, x, y, None);
             })
         });
     }
 
     /// Begin the draw: start the synchronized update and hide the cursor.
     fn start(&self) {
-        self.with_tty(|tty| {
-            tty_sync_start(tty);
-            tty_update_mode(tty, tty.mode & !CURSOR_MODES, None);
-        });
+        self.with_tty(tty_sync_start);
+        self.hide_cursor();
+    }
+
+    fn hide_cursor(&self) {
+        self.with_tty(|tty| tty_update_mode(tty, tty.mode & !CURSOR_MODES, None));
+    }
+
+    /// Erase old image pixels from an area that is drawn again (`image_redraw_start`).
+    #[cfg(feature = "images")]
+    fn image_redraw_start(&self, x: u32, y: u32, sx: u32, sy: u32) {
+        self.with_tty(|tty| crate::image_draw::image_redraw_start(tty, x, y, sx, sy));
+    }
+
+    /// Send the image that is pending after the images of a draw (`image_draw_flush`).
+    #[cfg(feature = "images")]
+    fn image_draw_flush(&self) {
+        self.with_tty(crate::image_draw::image_draw_flush);
+    }
+
+    /// Send what the draw changed in the images of the terminal (`image_redraw_finish`).
+    #[cfg(feature = "images")]
+    fn image_redraw_finish(&self) {
+        self.with_tty(crate::image_draw::image_redraw_finish);
     }
 
     /// End the draw (`tty_reset`).
@@ -392,7 +502,7 @@ fn redraw_flags_to_string(flags: i32) -> String {
         (REDRAW_PANE_STATUS, "pane-status"),
         (REDRAW_PANE_SCROLLBAR, "scrollbar"),
         (REDRAW_MENU, "menu"),
-        (REDRAW_OVERLAY, "overlay"),
+        (REDRAW_SIDE_STATUS, "side-status"),
         (REDRAW_SIDEBAR, "sidebar"),
     ] {
         if flags & flag != 0 {
@@ -417,7 +527,7 @@ fn redraw_get_window_offset(cid: ClientId) -> Option<(u32, u32, u32, u32)> {
             let (ox, oy, sx, sy) = (tty.oox, tty.ooy, tty.osx, tty.osy);
 
             let lines = status_line_size_in(st, c);
-            let tty_sx = tty.sx - sidebar_width(c);
+            let tty_sx = tty.sx.saturating_sub(status_window_taken(c));
             let tty_sy = tty.sy.saturating_sub(lines);
             (ox, oy, max(sx, tty_sx), max(sy, tty_sy))
         })
@@ -454,6 +564,7 @@ fn redraw_set_context(cid: ClientId) -> Option<(redraw_build_ctx, Vec<PaneFacts>
         sx,
         sy,
         ind,
+        separate: window_border_type_is_separate_id(w),
         cells: Vec::new(),
     };
     Some((bctx, redraw_pane_facts(w)))
@@ -739,11 +850,12 @@ fn redraw_mark_border_cell(
     wx: i64,
     wy: i64,
     wp: &PaneFacts,
-    top_owner: bool,
-    bottom_owner: bool,
+    mut top_owner: bool,
+    mut bottom_owner: bool,
     mut mask: i32,
 ) {
     let (xoff, psx) = (wp.xoff, wp.sx);
+    let (yoff, psy) = (wp.yoff, wp.sy);
     let (pane_lines, floating) = (wp.pane_lines, wp.floating);
     let Some(bc) = bctx.get_window_cell(wx, wy) else {
         return;
@@ -762,6 +874,24 @@ fn redraw_mark_border_cell(
         _ => redraw_border::EMPTY,
     };
 
+    // A corner cell can be shared by four tiled panes, two on each side, and only one pane is
+    // kept for each side. So that none is lost whatever order panes are marked in, a pane keeps
+    // its corner only on the side clockwise from it: a pane above and to the left of the cell is
+    // the top pane, above and to the right is the right pane, and so on.
+    let mut side_owner = mask & (REDRAW_BORDER_U | REDRAW_BORDER_D) != 0;
+    if !floating
+        && matches!(
+            mask,
+            REDRAW_BORDER_L | REDRAW_BORDER_R | REDRAW_BORDER_U | REDRAW_BORDER_D
+        )
+    {
+        let above = wy >= yoff + psy;
+        let left = wx >= xoff + psx;
+        top_owner = above && left;
+        bottom_owner = !above && !left;
+        side_owner = above != left;
+    }
+
     if top_owner {
         b.top_wp = Some(wp.id);
         b.top_lines = pane_lines;
@@ -771,7 +901,7 @@ fn redraw_mark_border_cell(
         b.bottom_lines = pane_lines;
     }
 
-    if mask & (REDRAW_BORDER_U | REDRAW_BORDER_D) != 0 {
+    if side_owner {
         if wx < xoff {
             b.right_wp = Some(wp.id);
             b.right_lines = pane_lines;
@@ -870,7 +1000,12 @@ fn redraw_mark_pane_borders(bctx: &mut redraw_build_ctx, wp: &PaneFacts, sb_w: i
     if floating && pane_lines == pane_lines::PANE_LINES_NONE {
         return;
     }
-    let pane_status = wp.pane_status;
+    // With separate borders the top and the bottom border are both drawn.
+    let pane_status = if bctx.separate {
+        pane_status::PANE_STATUS_OFF as i32
+    } else {
+        wp.pane_status
+    };
     let (w_sx, w_sy) = (i64::from(bctx.w_sx), i64::from(bctx.w_sy));
 
     let mut left = wp.xoff - 1;
@@ -1157,7 +1292,7 @@ fn redraw_build_cells(bctx: &mut redraw_build_ctx, panes: &[PaneFacts]) -> bool 
 }
 
 /// Build and return a redraw scene for a client.
-fn redraw_make_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
+fn redraw_make_scene(cid: ClientId) -> Option<Rc<redraw_scene>> {
     if with_client(cid, |c| c.flags.intersects(client_flag::SUSPENDED))? {
         return None;
     }
@@ -1191,7 +1326,8 @@ fn redraw_make_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
             w.0
         );
     }
-    Some(Box::new(redraw_scene {
+    let visible_panes = redraw_scene_show_panes(&lines);
+    Some(Rc::new(redraw_scene {
         w: bctx.w,
         lines,
         generation,
@@ -1199,6 +1335,7 @@ fn redraw_make_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
         sy: bctx.sy,
         ox: bctx.ox,
         oy: bctx.oy,
+        visible_panes,
     }))
 }
 
@@ -1244,13 +1381,159 @@ fn redraw_scene_generation(w: WindowId) -> Option<u64> {
     with_state(|st| st.windows.with_any(w, |win| win.redraw_scene_generation))
 }
 
-/// Mark the cached redraw scenes of a window as out of date (nothing happens if it is gone).
+/// Mark the cached redraw scenes of a window as out of date. What is under the mouse may have
+/// changed too.
+pub(crate) fn redraw_invalidate_scene(w: &mut window) {
+    w.redraw_scene_generation = w.redraw_scene_generation.wrapping_add(1);
+    w.flags |= window_flag::UPDATEPOINTER;
+}
+
+/// `redraw_invalidate_scene` for the ID of a window (nothing happens if it is gone).
 pub fn redraw_invalidate_scene_id(w: WindowId) {
+    with_state(|st| st.windows.with_mut_any(w, redraw_invalidate_scene));
+}
+
+/// With more damaged rectangles than this, they become one.
+const REDRAW_DAMAGE_MAX: usize = 16;
+
+/// Add a rectangle to the damage of a window of the size `(wsx, wsy)`: cut to the window, joined
+/// with one that it touches if the result is not much larger, and all joined if there are too many.
+fn redraw_add_damage(damage: &mut Vec<redraw_damage>, (wsx, wsy): (u32, u32), r: redraw_damage) {
+    let redraw_damage { x, y, sx, sy, .. } = r;
+    if x >= wsx || y >= wsy {
+        return;
+    }
+    let (sx, sy) = (min(sx, wsx - x), min(sy, wsy - y));
+    if sx == 0 || sy == 0 {
+        return;
+    }
+    let join = |a: redraw_damage, b: redraw_damage| {
+        let (x, y) = (min(a.x, b.x), min(a.y, b.y));
+        redraw_damage {
+            x,
+            y,
+            sx: max(a.x + a.sx, b.x + b.sx) - x,
+            sy: max(a.y + a.sy, b.y + b.sy) - y,
+            #[cfg(feature = "images")]
+            scroll: a.scroll && b.scroll,
+        }
+    };
+    let r = redraw_damage { sx, sy, ..r };
+    let area = |r: redraw_damage| u64::from(r.sx) * u64::from(r.sy);
+
+    for rd in damage.iter_mut() {
+        if x > rd.x + rd.sx || rd.x > x + sx || y > rd.y + rd.sy || rd.y > y + sy {
+            continue;
+        }
+        let both = join(r, *rd);
+        if area(both) > 2 * (area(r) + area(*rd)) {
+            continue;
+        }
+        *rd = both;
+        return;
+    }
+
+    damage.push(r);
+    if damage.len() > REDRAW_DAMAGE_MAX
+        && let Some(all) = damage.iter().copied().reduce(join)
+    {
+        damage.clear();
+        damage.push(all);
+    }
+}
+
+/// Record that a rectangle of a window must be drawn again (nothing happens if it is gone).
+pub fn redraw_damage_window(w: WindowId, x: u32, y: u32, sx: u32, sy: u32) {
     with_state(|st| {
-        st.windows.with_mut_any(w, |w| {
-            w.redraw_scene_generation = w.redraw_scene_generation.wrapping_add(1);
+        st.windows.with_mut_any(w, |win| {
+            let size = (win.sx, win.sy);
+            let r = redraw_damage {
+                x,
+                y,
+                sx,
+                sy,
+                #[cfg(feature = "images")]
+                scroll: false,
+            };
+            redraw_add_damage(&mut win.damage, size, r);
         })
     });
+}
+
+/// Record damage of a scroll. A terminal that did the scroll itself and moves the images with its
+/// text does not draw it.
+#[cfg(feature = "images")]
+pub fn redraw_damage_scroll(w: WindowId, x: u32, y: u32, sx: u32, sy: u32) {
+    with_state(|st| {
+        st.windows.with_mut_any(w, |win| {
+            if !win.scroll_pending {
+                win.scroll_generation += 1;
+                win.scroll_pending = true;
+            }
+            let size = (win.sx, win.sy);
+            let scroll = true;
+            redraw_add_damage(
+                &mut win.damage,
+                size,
+                redraw_damage {
+                    x,
+                    y,
+                    sx,
+                    sy,
+                    scroll,
+                },
+            );
+        })
+    });
+}
+
+/// Keep whether the terminal did the scroll of the pane of a command itself (`failed`: it draws
+/// the lines again), for the damage of the scroll.
+#[cfg(feature = "images")]
+pub fn redraw_scroll_result(tty: &mut tty, ctx: &tty_ctx, failed: bool) {
+    let (TtyTarget::Pane(id) | TtyTarget::PanePending(id)) = ctx.target else {
+        return;
+    };
+    let pending = pane_window_id(id).and_then(|w| {
+        with_state(|st| {
+            st.windows.with_any(w, |win| {
+                win.scroll_pending.then_some((w, win.scroll_generation))
+            })
+        })
+        .flatten()
+    });
+    let Some((w, generation)) = pending else {
+        return;
+    };
+    if tty.scroll_window != Some(w) || tty.scroll_generation != generation {
+        tty.scroll_window = Some(w);
+        tty.scroll_generation = generation;
+        tty.scroll_failed = false;
+    }
+    tty.scroll_failed |= failed;
+}
+
+/// Did the terminal of the client do all the scrolls of the pending damage of the window itself,
+/// and do its images move with its text?
+#[cfg(feature = "images")]
+fn redraw_client_scrolled(cid: ClientId, w: WindowId) -> bool {
+    let Some(generation) = with_state(|st| st.windows.with_any(w, |win| win.scroll_generation))
+    else {
+        return false;
+    };
+    with_state(|st| {
+        st.clients.with_mut_any(cid, |c| {
+            crate::image_draw::image_backend_scrolls(&mut c.tty)
+                && c.tty.scroll_window == Some(w)
+                && c.tty.scroll_generation == generation
+                && !c.tty.scroll_failed
+        })
+    }) == Some(true)
+}
+
+/// Does the cached scene of a client show this window?
+pub fn redraw_client_has_window(cid: ClientId, w: WindowId) -> bool {
+    with_client(cid, |c| c.redraw_scene.as_ref().is_some_and(|s| s.w == w)) == Some(true)
 }
 
 /// Mark all cached redraw scenes as out of date.
@@ -1263,8 +1546,12 @@ pub fn redraw_invalidate_all_scenes() {
 /// Take the cached redraw scene out of the client, rebuilding it if needed. The caller puts it
 /// back when it has finished with it, so nothing in the client is borrowed while the scene is
 /// drawn.
-fn redraw_get_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
-    let scene = with_state(|st| st.clients.with_mut_any(cid, |c| c.redraw_scene.take())).flatten();
+fn redraw_get_scene(cid: ClientId) -> Option<Rc<redraw_scene>> {
+    if !redraw_client_can_show(cid) {
+        redraw_free_scene(cid);
+        return None;
+    }
+    let scene = with_client(cid, |c| c.redraw_scene.clone()).flatten();
     let w = redraw_client_window(cid)?;
     let (ox, oy, sx, sy) = redraw_get_window_offset(cid)?;
 
@@ -1284,7 +1571,13 @@ fn redraw_get_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
         );
     }
     drop(scene);
-    redraw_make_scene(cid)
+    redraw_free_scene(cid);
+    let scene = redraw_make_scene(cid);
+    with_state(|st| {
+        st.clients
+            .with_mut_any(cid, |c| c.redraw_scene.clone_from(&scene))
+    });
+    scene
 }
 
 /// Draw a pane span.
@@ -1336,7 +1629,9 @@ fn redraw_get_default_border_style(dctx: &mut redraw_draw_ctx, gc: &mut grid_cel
         let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
         ft.defaults(Some(dctx.cid), s, s.and_then(session_curw), None);
         dctx.default_gc = GRID_DEFAULT_CELL;
-        OptionsSource::Window(w).style_apply(&mut dctx.default_gc, c"pane-border-style", &mut ft);
+        dctx.default_dim = OptionsSource::Window(w)
+            .style_apply_dim(&mut dctx.default_gc, c"pane-border-style", &mut ft)
+            .unwrap_or(0);
         drop(ft);
         dctx.pane_lines = OptionsSource::Window(w)
             .number("pane-border-lines")
@@ -1410,11 +1705,13 @@ fn redraw_draw_border_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, x: u3
         _ => (None, cell_type::CELL_NONE),
     };
 
+    let dim;
     if let Some(wp) = wp {
-        window_pane_get_border_style(wp, dctx.cid, &mut gc);
+        dim = window_pane_get_border_style(wp, dctx.cid, &mut gc);
         window_pane_get_border_cell(wp, cell_type, &mut gc);
     } else {
         let mut pane_lines = redraw_get_default_border_style(dctx, &mut gc);
+        dim = dctx.default_dim;
         match span.data {
             redraw_span_data::Outside => window_get_fill_cell(w, false, &mut gc),
             redraw_span_data::Empty => window_get_fill_cell(w, true, &mut gc),
@@ -1428,10 +1725,15 @@ fn redraw_draw_border_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, x: u3
     }
 
     if let redraw_span_data::Border(b) = &span.data {
-        if dctx.marked.is_some_and(|marked| b.has_pane(marked)) {
-            gc.attr ^= grid_attr::GRID_ATTR_REVERSE;
+        if dctx.active_border_only && !dctx.active.is_some_and(|active| b.has_pane(active)) {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_set(&mut gc.data, b' ');
+        } else {
+            if dctx.marked.is_some_and(|marked| b.has_pane(marked)) {
+                gc.attr ^= grid_attr::GRID_ATTR_REVERSE;
+            }
+            redraw_draw_border_arrow(dctx, b, &mut gc);
         }
-        redraw_draw_border_arrow(dctx, b, &mut gc);
     }
 
     let isolates = cell_type == cell_type::CELL_UD && dctx.isolates;
@@ -1439,8 +1741,14 @@ fn redraw_draw_border_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, x: u3
     if isolates {
         dctx.puts(REDRAW_END_ISOLATE);
     }
+    let style_ctx = tty_style_ctx {
+        defaults: GRID_DEFAULT_CELL,
+        palette: None,
+        dim,
+        hyperlinks: None,
+    };
     for _ in 0..n {
-        dctx.cell(&gc);
+        dctx.with_tty(|tty| tty_cell(tty, &gc, Some(&style_ctx)));
     }
     if isolates {
         dctx.puts(REDRAW_START_ISOLATE);
@@ -1458,7 +1766,13 @@ fn redraw_draw_status_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y
             let s = &p.status_screen;
             let sx = s.size_x();
             if px < sx {
-                dctx.draw_line(s, (px, 0, min(n, sx - px)), (x, y), None);
+                let style_ctx = tty_style_ctx {
+                    defaults: GRID_DEFAULT_CELL,
+                    palette: None,
+                    dim: p.status_dim,
+                    hyperlinks: s.hyperlinks,
+                };
+                dctx.draw_line(s, (px, 0, min(n, sx - px)), (x, y), Some(&style_ctx));
             }
         })
     });
@@ -1567,11 +1881,35 @@ fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32
     }
 }
 
+/// Draw the images of a pane span, over its text. The span is as in the scene, not yet moved to
+/// the columns of the tty.
+#[cfg(feature = "images")]
+fn redraw_draw_image_span(dctx: &redraw_draw_ctx, span: &redraw_span, y: u32) {
+    let redraw_span_data::Pane { wp: id, px, py } = span.data else {
+        return;
+    };
+    let (x, n) = (span.x + dctx.left, span.width);
+    with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            let draw = |s: &screen| {
+                dctx.with_tty(|tty| {
+                    crate::image_draw::image_draw_line(tty, s, px, py, n, x, y);
+                });
+            };
+            if window_pane_with_shown_screen(wp, draw).is_none() {
+                draw(&wp.base);
+            }
+        })
+    });
+}
+
 /// Draw a menu span.
 fn redraw_draw_menu_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
     let redraw_span_data::Menu { md, px, py } = span.data else {
         return;
     };
+    #[cfg(feature = "images")]
+    dctx.image_redraw_start(x, y, n, 1);
     let px = px.wrapping_add(x.wrapping_sub(span.x));
     with_state(|st| {
         st.menus.with(md, |data| {
@@ -1593,31 +1931,23 @@ fn redraw_draw_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, y: u32) {
         return;
     }
 
-    // The scene is in columns of the window area; on the tty they start after the sidebar.
+    // The scene is in columns of the window area; on the tty they start after what is left of it.
     let shifted = redraw_span {
-        x: span.x + dctx.sidebar,
+        x: span.x + dctx.left,
         width: span.width,
         data: span.data,
     };
     let span = &shifted;
 
-    for rr in dctx.overlay_ranges(span.x, y, span.width) {
-        if rr.nx == 0 {
-            continue;
+    let (x, n) = (span.x, span.width);
+    match span.data {
+        redraw_span_data::Pane { .. } => redraw_draw_pane_span(dctx, span, x, y, n),
+        redraw_span_data::Border(_) | redraw_span_data::Empty | redraw_span_data::Outside => {
+            redraw_draw_border_span(dctx, span, x, y, n);
         }
-        let (x, n) = (rr.px, rr.nx);
-
-        match span.data {
-            redraw_span_data::Pane { .. } => redraw_draw_pane_span(dctx, span, x, y, n),
-            redraw_span_data::Border(_) | redraw_span_data::Empty | redraw_span_data::Outside => {
-                redraw_draw_border_span(dctx, span, x, y, n);
-            }
-            redraw_span_data::Status { .. } => redraw_draw_status_span(dctx, span, x, y, n),
-            redraw_span_data::Scrollbar { .. } => {
-                redraw_draw_scrollbar_span(dctx, span, x, y, n);
-            }
-            redraw_span_data::Menu { .. } => redraw_draw_menu_span(dctx, span, x, y, n),
-        }
+        redraw_span_data::Status { .. } => redraw_draw_status_span(dctx, span, x, y, n),
+        redraw_span_data::Scrollbar { .. } => redraw_draw_scrollbar_span(dctx, span, x, y, n),
+        redraw_span_data::Menu { .. } => redraw_draw_menu_span(dctx, span, x, y, n),
     }
 }
 
@@ -1645,6 +1975,30 @@ fn redraw_draw_pane_lines(dctx: &mut redraw_draw_ctx, wp: PaneId, flags: i32) {
     let top = max(yoff - oy, 0);
     let bottom = (yoff + psy - oy).clamp(0, i64::from(scene.sy));
 
+    // The spans of the pane in the lines it covers.
+    #[cfg(feature = "images")]
+    let pane_spans = || {
+        (top..bottom)
+            .filter_map(|y| Some((y as usize, scene.lines.get(y as usize)?)))
+            .flat_map(|(y, line)| {
+                line.spans[REDRAW_SPAN_PANE]
+                    .iter()
+                    .filter(|span| {
+                        matches!(span.data, redraw_span_data::Pane { wp: swp, .. } if swp == wp)
+                    })
+                    .map(move |span| (y, span))
+            })
+    };
+
+    // Erase only the spans of the pane, so that panes over it stay.
+    #[cfg(feature = "images")]
+    if flags & REDRAW_PANE != 0 {
+        for (y, span) in pane_spans() {
+            let cy = redraw_client_line(dctx, y);
+            dctx.image_redraw_start(span.x + dctx.left, cy, span.width, 1);
+        }
+    }
+
     for y in top..bottom {
         let Some(line) = scene.lines.get(y as usize) else {
             break;
@@ -1669,6 +2023,17 @@ fn redraw_draw_pane_lines(dctx: &mut redraw_draw_ctx, wp: PaneId, flags: i32) {
             }
         }
     }
+
+    // The images go over the text of all lines.
+    #[cfg(feature = "images")]
+    {
+        if flags & REDRAW_PANE != 0 {
+            for (y, span) in pane_spans() {
+                redraw_draw_image_span(dctx, span, redraw_client_line(dctx, y));
+            }
+        }
+        dctx.image_draw_flush();
+    }
 }
 
 /// Draw lines.
@@ -1685,6 +2050,20 @@ fn redraw_draw_lines(dctx: &mut redraw_draw_ctx, flags: i32) {
                 redraw_draw_span(dctx, span, cy);
             }
         }
+    }
+
+    // The images go over the text of all lines.
+    #[cfg(feature = "images")]
+    {
+        if flags == REDRAW_ALL || flags & REDRAW_SPAN_OPERATION[REDRAW_SPAN_PANE] != 0 {
+            for (y, line) in scene.lines.iter().enumerate() {
+                let cy = redraw_client_line(dctx, y);
+                for span in &line.spans[REDRAW_SPAN_PANE] {
+                    redraw_draw_image_span(dctx, span, cy);
+                }
+            }
+        }
+        dctx.image_draw_flush();
     }
 }
 
@@ -1753,15 +2132,18 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         .then_some(mark.wp)
         .flatten();
 
-    let (status_lines, sidebar, isolates, tty_size, status_busy, overlay) = with_state(|st| {
+    let (status_lines, left, side, isolates, tty_size, status_busy) = with_state(|st| {
         st.clients.with_any(cid, |c| {
+            let side = u32::try_from(status_side_at_column(c))
+                .ok()
+                .map(|x| (x, status_side_size(c), status_side_rows(c)));
             (
                 status_line_size_in(st, c),
-                sidebar_width(c),
+                status_window_left(c),
+                side,
                 c.flags.intersects(client_flag::UTF8) && c.tty.term().has(tty_code_code::TTYC_BIDI),
                 (c.tty.sx, c.tty.sy),
                 c.message_string.is_some() || c.prompt_id.is_some(),
-                c.tty.overlay,
             )
         })
     })?;
@@ -1772,15 +2154,17 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         active: window_active_id(w),
         marked,
         status_lines,
-        sidebar,
+        left,
+        side,
         pane_lines: pane_lines::PANE_LINES_SINGLE,
         default_gc: grid_cell::ZERO,
+        default_dim: 0,
         default_set: false,
         isolates,
+        active_border_only: window_border_type_id(w) == PANE_BORDER_TYPE_SEPARATE_ACTIVE,
         status_top: OptionsSource::Session(s).number("status-position") == Some(0),
         tty_size,
         status_busy,
-        overlay,
     })
 }
 
@@ -1819,6 +2203,13 @@ fn redraw_draw(cid: ClientId, wp: Option<PaneId>, mut flags: i32) {
         }
     }
 
+    if flags & REDRAW_SIDE_STATUS != 0 && !status_side_redraw(cid) && flags != REDRAW_ALL {
+        flags &= !REDRAW_SIDE_STATUS;
+        if flags == 0 {
+            return;
+        }
+    }
+
     if log_get_level() != 0 {
         log_debug!(
             "{}: starting @{} redraw ({})",
@@ -1832,11 +2223,30 @@ fn redraw_draw(cid: ClientId, wp: Option<PaneId>, mut flags: i32) {
         return;
     };
     redraw_draw_scene(cid, wp, flags, &scene);
-    // The scene is put back after the draw.
+}
+
+/// The size and place of a pane that has a prompt and is not empty.
+fn redraw_pane_prompt_place(id: PaneId) -> Option<(u32, u32, i32, i32)> {
     with_state(|st| {
-        st.clients
-            .with_mut_any(cid, |c| c.redraw_scene = Some(scene))
-    });
+        st.panes.with_any(id, |p| {
+            (p.prompt_id.is_some() && p.sx != 0 && p.sy != 0)
+                .then_some((p.sx, p.sy, p.xoff, p.yoff))
+        })
+    })
+    .flatten()
+}
+
+/// Build the screen of the prompt of a pane, one line of the width of the pane.
+fn redraw_make_pane_prompt(id: PaneId) -> Option<screen> {
+    let (prompt, psx, mut cursor) =
+        with_state(|st| st.panes.with_any(id, |p| (p.prompt_id, p.sx, p.prompt_cx)))?;
+    let prompt = prompt?;
+    let mut screen = screen_new(psx, 1, 0);
+    // The writer is stopped before the screen is drawn. The prompt code expands formats, so the
+    // pane is not held while it draws; the column of the cursor is stored after.
+    ScreenWriter::start(&mut screen).prompt(prompt, &mut cursor, 0, psx, 0);
+    with_state(|st| st.panes.with_mut_any(id, |p| p.prompt_cx = cursor));
+    Some(screen)
 }
 
 /// Draw the prompt of a pane over its content: on the last row of the pane, or the first one when
@@ -1844,20 +2254,9 @@ fn redraw_draw(cid: ClientId, wp: Option<PaneId>, mut flags: i32) {
 /// part of the window that the client shows.
 fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
     let scene = dctx.scene;
-    let Some((prompt, psx, psy, pxoff, pyoff, mut cursor)) = with_state(|st| {
-        st.panes.with_any(id, |p| {
-            (p.prompt_id, p.sx, p.sy, p.xoff, p.yoff, p.prompt_cx)
-        })
-    }) else {
+    let Some((psx, psy, pxoff, pyoff)) = redraw_pane_prompt_place(id) else {
         return;
     };
-
-    let Some(prompt) = prompt else {
-        return;
-    };
-    if psx == 0 || psy == 0 {
-        return;
-    }
     let (ox, oy) = (scene.ox as i64, scene.oy as i64);
     let (sx, sy) = (scene.sx as i64, scene.sy as i64);
     let (xoff, wsx) = (pxoff as i64, psx as i64);
@@ -1890,27 +2289,195 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
         width = sx - px;
     }
 
-    let mut screen = screen_new(psx, 1, 0);
-    // The writer is stopped before the screen is drawn. The prompt code expands formats, so the
-    // pane is not held while it draws; the column of the cursor is stored after.
-    ScreenWriter::start(&mut screen).prompt(prompt, &mut cursor, 0, psx, 0);
-    with_state(|st| st.panes.with_mut_any(id, |p| p.prompt_cx = cursor));
+    let Some(mut screen) = redraw_make_pane_prompt(id) else {
+        return;
+    };
+
+    #[cfg(feature = "images")]
+    dctx.image_redraw_start(px as u32 + dctx.left, cy as u32, width as u32, 1);
 
     // The first cell of the screen to draw, the line, the width, then where on the tty.
     dctx.draw_line(
         &screen,
         (offset as u32, 0, width as u32),
-        (px as u32 + dctx.sidebar, cy as u32),
+        (px as u32 + dctx.left, cy as u32),
         None,
     );
     screen_free(&mut screen);
+}
+
+/// Make the status screen of a pane again for a draw of damage, once for the draw `generation`.
+fn redraw_damage_refresh_status(dctx: &redraw_draw_ctx, wp: PaneId, generation: u32) {
+    let done = with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            p.flags.intersects(window_pane_flags::PANE_NEWSTATUS)
+                && p.status_generation == generation
+        })
+    });
+    if done != Some(false) {
+        return;
+    }
+    let (width, spans) = redraw_pane_status_width(dctx.scene, wp);
+    if width != 0 {
+        window_make_pane_status(wp, dctx.cid, width, spans);
+        with_state(|st| {
+            st.panes.with_mut_any(wp, |p| {
+                p.flags |= window_pane_flags::PANE_NEWSTATUS;
+                p.status_generation = generation;
+            })
+        });
+    }
+}
+
+/// Draw the prompt of a pane over a damaged span of the pane.
+fn redraw_damage_draw_pane_prompt(dctx: &redraw_draw_ctx, span: &redraw_span, y: u32) {
+    let redraw_span_data::Pane { wp, px, py } = span.data else {
+        return;
+    };
+    let Some((psx, psy, ..)) = redraw_pane_prompt_place(wp) else {
+        return;
+    };
+    let prompt_y = if dctx.status_top { 0 } else { psy - 1 };
+    if py != prompt_y {
+        return;
+    }
+    let Some(mut screen) = redraw_make_pane_prompt(wp) else {
+        return;
+    };
+    if px < psx {
+        let (x, width) = (span.x + dctx.left, min(span.width, psx - px));
+        #[cfg(feature = "images")]
+        dctx.image_redraw_start(x, y, width, 1);
+        dctx.draw_line(&screen, (px, 0, width), (x, y), None);
+    }
+    screen_free(&mut screen);
+}
+
+/// Draw the spans that a damaged rectangle of the scene (x, y, sx, sy) touches, each in full.
+fn redraw_draw_damage_rectangle(
+    dctx: &mut redraw_draw_ctx,
+    (x, y, sx, sy): (u32, u32, u32, u32),
+    generation: u32,
+) {
+    let scene = dctx.scene;
+    let hit = |span: &&redraw_span| span.x < x + sx && span.x + span.width > x;
+    let lines = || {
+        scene
+            .lines
+            .iter()
+            .enumerate()
+            .skip(y as usize)
+            .take(sy as usize)
+    };
+
+    // Clear old image pixels on all damaged spans.
+    #[cfg(feature = "images")]
+    for (yy, line) in lines() {
+        let cy = redraw_client_line(dctx, yy);
+        for (type_, spans) in line.spans.iter().enumerate() {
+            if type_ == REDRAW_SPAN_STATUS {
+                continue;
+            }
+            for span in spans.iter().filter(hit) {
+                dctx.image_redraw_start(span.x + dctx.left, cy, span.width, 1);
+            }
+        }
+    }
+
+    for (yy, line) in lines() {
+        let cy = redraw_client_line(dctx, yy);
+        for (type_, spans) in line.spans.iter().enumerate() {
+            if type_ == REDRAW_SPAN_STATUS {
+                continue;
+            }
+            for span in spans.iter().filter(hit) {
+                redraw_draw_span(dctx, span, cy);
+            }
+        }
+    }
+
+    #[cfg(feature = "images")]
+    {
+        for (yy, line) in lines() {
+            let cy = redraw_client_line(dctx, yy);
+            for span in line.spans[REDRAW_SPAN_PANE].iter().filter(hit) {
+                redraw_draw_image_span(dctx, span, cy);
+            }
+        }
+        dctx.image_draw_flush();
+    }
+
+    // Prompts and pane status lines last.
+    for (yy, line) in lines() {
+        let cy = redraw_client_line(dctx, yy);
+        for span in line.spans[REDRAW_SPAN_PANE].iter().filter(hit) {
+            redraw_damage_draw_pane_prompt(dctx, span, cy);
+        }
+        for span in line.spans[REDRAW_SPAN_STATUS].iter().filter(hit) {
+            if let redraw_span_data::Status { wp, .. } = span.data {
+                redraw_damage_refresh_status(dctx, wp, generation);
+                redraw_draw_span(dctx, span, cy);
+            }
+        }
+    }
+    #[cfg(feature = "images")]
+    dctx.image_redraw_finish();
+}
+
+/// Draw the damage of the window of a client (nothing happens if there is none).
+pub fn redraw_client_damage(cid: ClientId) {
+    static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+    let Some(w) = redraw_client_window(cid) else {
+        return;
+    };
+    // The draw runs server code, so it works on a copy.
+    let Some(damage) = with_state(|st| {
+        st.windows.with_any(w, |win| {
+            (!win.damage.is_empty()).then(|| win.damage.clone())
+        })
+    })
+    .flatten() else {
+        return;
+    };
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+
+    let Some(scene) = redraw_get_scene(cid) else {
+        return;
+    };
+    if let Some(mut dctx) = redraw_set_draw_context(cid, &scene)
+        && let Some((ox, oy, sx, sy)) = redraw_get_window_offset(cid)
+    {
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            with_state(|st| {
+                st.panes.with_mut_any(wp, |p| {
+                    p.border_gc_set = 0;
+                    p.active_border_gc_set = 0;
+                })
+            });
+        }
+        dctx.start();
+        for rd in &damage {
+            #[cfg(feature = "images")]
+            if rd.scroll && redraw_client_scrolled(cid, w) {
+                continue;
+            }
+            let (x0, y0) = (max(rd.x, ox), max(rd.y, oy));
+            let x1 = min(rd.x + rd.sx, ox.saturating_add(sx));
+            let y1 = min(rd.y + rd.sy, oy.saturating_add(sy));
+            if x0 < x1 && y0 < y1 {
+                let r = (x0 - ox, y0 - oy, x1 - x0, y1 - y0);
+                redraw_draw_damage_rectangle(&mut dctx, r, generation);
+            }
+        }
+    }
 }
 
 /// End the synchronized update of a pane and clear what is dirty in it.
 fn redraw_pane_clean(id: PaneId) {
     // The stop does nothing for a pane that is not in sync mode.
     screen_write_stop_sync_id(id);
-    screen_write_clear_dirty(id);
+    screen_write_clear_pending(id);
 }
 
 /// Draw a scene to client.
@@ -1983,7 +2550,14 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
             }
         }
     }
-    dctx.start(); // ends in server_client_reset_state
+    // The synchronized update ends in server_client_reset_state.
+    dctx.with_tty(tty_sync_start);
+    #[cfg(feature = "images")]
+    if wp.is_none() && flags & REDRAW_PANE != 0 {
+        let top = redraw_client_line(&dctx, 0);
+        dctx.image_redraw_start(dctx.left, top, scene.sx, scene.sy);
+    }
+    dctx.hide_cursor();
 
     if let Some(wp) = wp {
         redraw_draw_pane_lines(&mut dctx, wp, flags);
@@ -2007,6 +2581,13 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
     }
 
     let (tty_sx, tty_sy) = dctx.tty_size;
+    if flags & REDRAW_SIDE_STATUS != 0
+        && let Some((x, width, rows)) = dctx.side
+    {
+        for i in 0..rows {
+            dctx.draw_side_status_line((0, i, width), (x, redraw_client_line(&dctx, i as usize)));
+        }
+    }
     if flags & REDRAW_SIDEBAR != 0 {
         let rows = tty_sy.saturating_sub(dctx.status_lines);
         agent_sidebar_draw(cid, redraw_client_line(&dctx, 0), rows);
@@ -2023,33 +2604,13 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
             tty_sy.saturating_sub(lines)
         };
         for i in 0..lines {
-            dctx.draw_status_line_visible((0, i, tty_sx), (0, y.saturating_add(i)));
+            dctx.draw_status_line((0, i, tty_sx), (0, y.saturating_add(i)));
         }
     }
-    if let Some((ops, id)) = dctx.overlay
-        && flags & REDRAW_OVERLAY != 0
-    {
-        (ops.draw)(cid, id);
-    }
 
+    #[cfg(feature = "images")]
+    dctx.image_redraw_finish();
     dctx.reset();
-
-    // Images are part of the content of a pane, and only of a pane that is shown.
-    #[cfg(feature = "sixel")]
-    if flags & REDRAW_PANE != 0 {
-        let draw_images = |id: PaneId| {
-            if window_pane_is_visible_id(id) {
-                tty_draw_images(cid, id);
-            }
-        };
-        if let Some(wp) = wp {
-            draw_images(wp);
-        } else {
-            for &pane in &panes {
-                draw_images(pane);
-            }
-        }
-    }
 
     if log_get_level() != 0 {
         log_debug!(
@@ -2103,8 +2664,9 @@ pub fn redraw_get_status_border_cell_type(
 /// Draw the screen of a client (nothing happens if the client is gone).
 pub fn redraw_screen_id(id: ClientId) {
     // The values of the client that decide what to draw, copied once.
-    let Some((client_flags, sidebar)) = with_client(id, |c| (c.flags, sidebar_width(c) != 0))
-    else {
+    let Some((client_flags, sidebar, side)) = with_client(id, |c| {
+        (c.flags, sidebar_width(c) != 0, status_side_size(c) != 0)
+    }) else {
         return;
     };
     let Some(menu) = redraw_window_has_menu(id) else {
@@ -2113,12 +2675,7 @@ pub fn redraw_screen_id(id: ClientId) {
     let mut flags = 0;
 
     if client_flags.intersects(client_flag::REDRAWWINDOW) {
-        let overlay = if client_flags.intersects(client_flag::REDRAWOVERLAY) {
-            REDRAW_ALL
-        } else {
-            REDRAW_ALL & !REDRAW_OVERLAY
-        };
-        redraw_draw(id, None, overlay);
+        redraw_draw(id, None, REDRAW_ALL);
         return;
     }
 
@@ -2127,13 +2684,13 @@ pub fn redraw_screen_id(id: ClientId) {
     }
     if client_flags.intersects(client_flag::REDRAWSTATUS) {
         flags |= REDRAW_STATUS | REDRAW_PANE_STATUS;
+        if side {
+            flags |= REDRAW_SIDE_STATUS;
+        }
         // Only with a sidebar: else nothing is drawn when the status line is the same.
         if sidebar {
             flags |= REDRAW_SIDEBAR;
         }
-    }
-    if client_flags.intersects(client_flag::REDRAWOVERLAY) {
-        flags |= REDRAW_OVERLAY;
     }
     if client_flags.intersects(client_flag::REDRAWMENU) || menu {
         flags |= REDRAW_MENU;
@@ -2448,6 +3005,7 @@ mod tests {
             sy: 23,
             ox: 5,
             oy: 6,
+            visible_panes: Vec::new(),
         }
     }
 
@@ -2489,6 +3047,44 @@ mod tests {
         );
     }
 
+    fn rect(x: u32, y: u32, sx: u32, sy: u32) -> redraw_damage {
+        redraw_damage {
+            x,
+            y,
+            sx,
+            sy,
+            #[cfg(feature = "images")]
+            scroll: false,
+        }
+    }
+
+    #[test]
+    fn damage_is_cut_joined_and_limited() {
+        let size = (80, 24);
+        let mut d = Vec::new();
+
+        redraw_add_damage(&mut d, size, rect(80, 0, 1, 1));
+        redraw_add_damage(&mut d, size, rect(0, 0, 0, 1));
+        assert!(d.is_empty());
+        redraw_add_damage(&mut d, size, rect(70, 20, 20, 10));
+        assert_eq!(d, [rect(70, 20, 10, 4)]);
+
+        // Rectangles that touch become one, unless it is more than twice their size.
+        d.clear();
+        redraw_add_damage(&mut d, size, rect(0, 0, 10, 2));
+        redraw_add_damage(&mut d, size, rect(10, 0, 10, 2));
+        assert_eq!(d, [rect(0, 0, 20, 2)]);
+        redraw_add_damage(&mut d, size, rect(0, 2, 1, 20));
+        assert_eq!(d, [rect(0, 0, 20, 2), rect(0, 2, 1, 20)]);
+
+        // The 17th separate rectangle makes one of all.
+        d.clear();
+        for i in 0..17 {
+            redraw_add_damage(&mut d, size, rect(i * 3, i, 1, 1));
+        }
+        assert_eq!(d, [rect(0, 0, 49, 17)]);
+    }
+
     #[test]
     fn redraw_flags_are_named() {
         assert_eq!(redraw_flags_to_string(0), "");
@@ -2497,8 +3093,8 @@ mod tests {
             "status border pane-status"
         );
         assert_eq!(
-            redraw_flags_to_string(REDRAW_MENU | REDRAW_OVERLAY),
-            "menu overlay"
+            redraw_flags_to_string(REDRAW_MENU | REDRAW_SIDEBAR),
+            "menu sidebar"
         );
         assert!(redraw_flags_to_string(REDRAW_ALL).ends_with("all"));
     }

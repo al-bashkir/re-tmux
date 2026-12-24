@@ -27,7 +27,9 @@ use crate::*;
 /// is this, the oldest link of any set is deleted.
 const MAX_HYPERLINKS: usize = 5000;
 /// The longest URI of a hyperlink, as stored (after `utf8_stravis`), in bytes.
-const MAX_HYPERLINK_URI: usize = 1024;
+pub const MAX_HYPERLINK_URI: usize = 4096;
+/// The most bytes of an internal ID, as stored.
+const MAX_HYPERLINK_ID: usize = 4096;
 
 /// A set of hyperlinks, which a screen or the styles hold. A screen that is copied shares its
 /// set (see `hyperlinks_copy`). `Option<HyperlinksId>` is null when it is all zero bytes, so a
@@ -51,7 +53,6 @@ struct StoredLink {
 }
 
 struct LinkSet {
-    next_inner: u32,
     by_inner: BTreeMap<u32, StoredLink>,
     /// The number of a link by its internal ID and its URI. A link with no internal ID is never
     /// found, so it is not here: each anonymous URI is a link of its own.
@@ -67,7 +68,8 @@ pub struct HyperlinkStore {
     /// All the links of all the sets, the oldest first, by `seq`: the number of the adding.
     all: BTreeMap<u64, (HyperlinksId, u32)>,
     next_seq: u64,
-    next_external_id: u64,
+    /// The number of the next link: one for all sets, not used again (0: none is left).
+    next_inner: u32,
 }
 
 fn escape(bytes: &[u8]) -> Vec<u8> {
@@ -88,7 +90,7 @@ impl HyperlinkStore {
             next_set: 1,
             all: BTreeMap::new(),
             next_seq: 0,
-            next_external_id: 1,
+            next_inner: 1,
         }
     }
 
@@ -99,7 +101,6 @@ impl HyperlinkStore {
         self.sets.insert(
             id,
             LinkSet {
-                next_inner: 1,
                 by_inner: BTreeMap::new(),
                 by_uri: BTreeMap::new(),
                 references: 1,
@@ -152,14 +153,18 @@ impl HyperlinkStore {
         ));
     }
 
-    /// Add a link to a set and give its number, or 0 if the URI is too long (as stored). A link
-    /// with an internal ID that the set has with the same URI is not added again.
+    /// Add a link to a set and give its number, or 0 if the URI or the internal ID is too long
+    /// (as stored). A link with an internal ID that the set has with the same URI is not added
+    /// again.
     fn put(&mut self, id: HyperlinksId, uri: &[u8], internal_id: Option<&[u8]>) -> u32 {
         let uri = escape(uri);
         if uri.len() > MAX_HYPERLINK_URI {
             return 0;
         }
         let internal_id = escape(internal_id.unwrap_or_default());
+        if internal_id.len() > MAX_HYPERLINK_ID {
+            return 0;
+        }
 
         let Some(set) = self.sets.get_mut(&id) else {
             return 0;
@@ -171,11 +176,12 @@ impl HyperlinkStore {
             return inner;
         }
 
-        let external_id = format!("tmux{:X}", self.next_external_id);
-        self.next_external_id = self.next_external_id.wrapping_add(1);
-
-        let inner = set.next_inner;
-        set.next_inner = inner.wrapping_add(1);
+        let inner = self.next_inner;
+        if inner == 0 {
+            return 0;
+        }
+        self.next_inner = inner.wrapping_add(1);
+        let external_id = format!("tmux{inner:X}");
         let seq = self.next_seq;
         self.next_seq = seq.wrapping_add(1);
         let (internal_id, uri) = key;
@@ -281,7 +287,7 @@ mod tests {
 
     // One test: the list of all hyperlinks is a global that is not made for threads.
     #[test]
-    fn a_uri_of_1024_bytes_is_kept_and_a_longer_one_is_not() {
+    fn a_uri_of_4096_bytes_is_kept_and_a_longer_one_is_not() {
         assert_ne!(put(&vec![b'a'; MAX_HYPERLINK_URI]), 0);
         assert_eq!(put(&vec![b'a'; MAX_HYPERLINK_URI + 1]), 0);
         assert_eq!(put(&vec![b'a'; 100_000]), 0);
@@ -317,13 +323,13 @@ mod tests {
     }
 
     #[test]
-    fn two_sets_have_their_own_numbers_and_external_ids_go_up() {
+    fn the_numbers_of_two_sets_are_of_one_count() {
         let a = hyperlinks_init();
         let b = hyperlinks_init();
         assert_eq!(hyperlinks_put(a, b"x", Some(b"1")), 1);
-        assert_eq!(hyperlinks_put(b, b"x", Some(b"1")), 1);
-        assert_eq!(hyperlinks_put(a, b"y", Some(b"2")), 2);
-        let ids: Vec<CString> = [(a, 1), (b, 1), (a, 2)]
+        assert_eq!(hyperlinks_put(b, b"x", Some(b"1")), 2);
+        assert_eq!(hyperlinks_put(a, b"y", Some(b"2")), 3);
+        let ids: Vec<CString> = [(a, 1), (b, 2), (a, 3)]
             .iter()
             .map(|&(set, inner)| hyperlinks_get(set, inner).unwrap().external_id.clone())
             .collect();
@@ -383,7 +389,7 @@ mod tests {
             let uri = format!("b{i}");
             assert_eq!(
                 hyperlinks_put(b, uri.as_bytes(), Some(uri.as_bytes())),
-                i as u32 + 1
+                i as u32 + 2
             );
         }
         assert!(uri_of(a, 1).is_some());
@@ -392,15 +398,15 @@ mod tests {
         let last = format!("b{}", MAX_HYPERLINKS - 2);
         hyperlinks_put(b, last.as_bytes(), Some(last.as_bytes()));
         assert!(uri_of(a, 1).is_none());
-        assert_eq!(uri_of(b, 1), Some(b"b0".to_vec()));
+        assert_eq!(uri_of(b, 2), Some(b"b0".to_vec()));
         with_hyperlinks(|store| assert_eq!(store.all.len(), MAX_HYPERLINKS - 1));
         // The next one removes the oldest of b.
         hyperlinks_put(b, b"more", Some(b"more"));
-        assert!(uri_of(b, 1).is_none());
-        assert_eq!(uri_of(b, 2), Some(b"b1".to_vec()));
+        assert!(uri_of(b, 2).is_none());
+        assert_eq!(uri_of(b, 3), Some(b"b1".to_vec()));
         // The link that went is not found by its URI any more: it is added again.
         let again = hyperlinks_put(a, b"first", Some(b"a"));
-        assert_eq!(again, 2);
+        assert_eq!(again, MAX_HYPERLINKS as u32 + 2);
         hyperlinks_free(a);
         hyperlinks_free(b);
         with_hyperlinks(|store| assert!(store.all.is_empty()));

@@ -36,7 +36,7 @@ impl ModeEditor {
         text: &[u8],
         done: impl FnOnce(Option<Vec<u8>>) + 'static,
     ) -> Option<Self> {
-        let pane = spawn_editor(client?, text, Box::new(done))?;
+        let pane = spawn_editor(client?, text, None, Box::new(done))?;
         Some(Self { pane })
     }
 

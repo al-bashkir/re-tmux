@@ -13,8 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The bytes that a key sends to a program. `input_key_bytes` makes them from the mode of a screen
 //! and the options, and has no side effect; the functions of a pane find its mode by ID and write
-//! the bytes with `window_pane_write_id`. `input_key` is for the code that holds a screen and a
-//! buffer event (`job_.rs`).
+//! the bytes with `window_pane_write_id`.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -277,17 +276,6 @@ pub fn input_key_id(id: PaneId, key: key_code) -> i32 {
     if out.sent { 0 } else { -1 }
 }
 
-/// Translate a key code into an output key sequence and write it to a buffer event. The result is
-/// 0, or -1 if the key cannot be sent.
-pub fn input_key(s: &screen, bev: &BufferEvent, key: key_code) -> i32 {
-    let out = input_key_bytes(s.mode, key, &input_key_options());
-    if !out.bytes.is_empty() {
-        log_debug!("input_key_write input_key: {}", _b(&out.bytes));
-        bev.write(&out.bytes);
-    }
-    if out.sent { 0 } else { -1 }
-}
-
 /// Add the extended form of a key (modifyOtherKeys or CSI u). False if the key cannot be sent in
 /// it.
 fn input_key_extended(out: &mut Vec<u8>, mut key: key_code, format: i64) -> bool {
@@ -462,6 +450,9 @@ fn input_key_encode(
     mut key: key_code,
     options: &KeyOptions,
 ) -> bool {
+    // Keys from send-keys are like any other key here.
+    key &= !KEYC_SENT;
+
     // Mouse keys need a pane.
     if KEYC_IS_MOUSE(key) {
         return true;
@@ -507,7 +498,7 @@ fn input_key_encode(
             key = '\x09' as u64 | (key & !KEYC_MASK_KEY) | KEYC_SHIFT;
         } else {
             // Otherwise clear modifiers.
-            key &= !KEYC_MASK_MODIFIERS;
+            key &= !(KEYC_MASK_MODIFIERS | KEYC_IMPLIED_META);
         }
     }
 
@@ -946,6 +937,10 @@ mod tests {
         // Back tab: the modifiers go, or it is shift and tab in the extended mode.
         let btab = keyc::KEYC_BTAB as u64;
         assert_eq!(bytes(none, btab), (b"\x1b[Z".to_vec(), true));
+        assert_eq!(
+            bytes(none, btab | KEYC_META | KEYC_IMPLIED_META),
+            (b"\x1b[Z".to_vec(), true)
+        );
         assert_eq!(
             bytes(mode_flag::MODE_KEYS_EXTENDED_2, btab),
             (b"\x1b[9;2u".to_vec(), true)

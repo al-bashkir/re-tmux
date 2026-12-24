@@ -188,7 +188,7 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
             };
             set.set_string(&name, false, &command);
         });
-        options_changed(&name);
+        options_changed(&name, owner);
     }
 
     let s = if owner.is_global() { None } else { target.s };
@@ -295,15 +295,36 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         }
     }
 
+    // A user option and monitor-silence act only when their effective value changes: a redraw,
+    // and a new start of the silence timers, are not free.
+    let user = is_user_option_name(&name);
+    let silence = name.as_slice() == b"monitor-silence";
+    let effective = |owner: OptionsOwner| {
+        options_read(&[owner], |sets| options_get_user(sets[0], &name)).flatten()
+    };
+    let silence_of = |owner: OptionsOwner| {
+        silence
+            .then(|| options_read(&[owner], |sets| sets[0].number(&name)))
+            .flatten()
+    };
+    let old_value = user.then(|| effective(owner)).flatten();
+    let old_silence = silence_of(owner);
+    let mut pane_changed = false;
+
     // Change the option. Each write ends the options that it removed.
     if args.has(b'U')
         && scope == OPTIONS_TABLE_WINDOW
         && let Some(w) = target.w
     {
+        let inherited = user.then(|| effective(OptionsOwner::Window(w))).flatten();
         for wp in window_pane_ids_of(w, PaneList::Panes) {
             let removed = options_write(OptionsOwner::Pane(wp), |po| {
-                po.is_set(&name)
-                    .then(|| options_remove_or_default_name(po, &name, array_key))
+                po.is_set(&name).then(|| {
+                    if user {
+                        pane_changed |= options_get_user(po, &name) != inherited;
+                    }
+                    options_remove_or_default_name(po, &name, array_key)
+                })
             })
             .flatten();
             if let Some(Err(cause)) = removed {
@@ -313,13 +334,15 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         }
     }
     if args.has(b'u') || args.has(b'U') {
-        if !is_set {
+        if !is_set && !pane_changed {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         // A default that is a command is parsed before the write (it reads the aliases).
-        let command = options_default_command(&name);
-        let removed = options_write(owner, |set| {
-            options_remove_or_default_parsed(set, &name, array_key, command)
+        let command = is_set.then(|| options_default_command(&name));
+        let removed = command.and_then(|command| {
+            options_write(owner, |set| {
+                options_remove_or_default_parsed(set, &name, array_key, command)
+            })
         });
         if let Some(Err(cause)) = removed {
             cmdq_error_bytes_id(item, &cause);
@@ -354,6 +377,17 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         }
     }
 
-    options_changed(&name);
+    let changed = if user {
+        effective(owner) != old_value
+    } else if silence {
+        silence_of(owner) != old_silence
+    } else {
+        true
+    };
+    if changed || pane_changed {
+        options_changed(&name, owner);
+    } else {
+        options_release_removed();
+    }
     cmd_retval::CMD_RETURN_NORMAL
 }

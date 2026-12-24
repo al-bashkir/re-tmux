@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 PATH=/bin:/usr/bin
 TERM=screen
 LC_ALL=C.UTF-8
@@ -7,7 +9,7 @@ LANG=C.UTF-8
 export TERM LC_ALL LANG
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-OUT=$(mktemp -d)
+OUT=$(test_tmpdir)
 TMUX_TMPDIR="$OUT"
 export TMUX_TMPDIR
 TMUX="$TEST_TMUX -LtestA$$ -f/dev/null"
@@ -15,31 +17,22 @@ TMUX="$TEST_TMUX -LtestA$$ -f/dev/null"
 fail()
 {
 	echo "$*" >&2
-	$TMUX kill-server 2>/dev/null || true
+	stop_server $TMUX || exit 1
 	rm -rf "$OUT"
 	exit 1
 }
 
 cleanup()
 {
-	$TMUX kill-server 2>/dev/null || true
+	stop_server $TMUX || exit 1
 	rm -rf "$OUT"
 }
 trap cleanup EXIT
 
 wait_for()
 {
-	option=$1
-	expected=$2
-	i=0
-
-	while [ $i -lt 30 ]; do
-		value=$($TMUX show -gqv "$option" 2>/dev/null || true)
-		[ "$value" = "$expected" ] && return 0
-		i=$((i + 1))
-		sleep 0.2
-	done
-	fail "expected $option to be '$expected' but got '$value'"
+	wait_for_output "$2" $TMUX show -gqv "$1" ||
+		fail "expected $1 to be '$2'"
 }
 
 assert_unchanged()

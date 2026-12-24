@@ -24,11 +24,15 @@ const WINDOW_TREE_DEFAULT_FORMAT: &str = concat!(
     "#{pane_current_command}#[fg=themelightgrey]#{pane_flags}",
     "#{?#{&&:#{pane_title},#{!=:#{pane_title},#{host_short}}},: ",
     "\"#{pane_title}\",}",
+    "#{?pane_program_state, [#{q/e:pane_program_name} #{pane_program_state}",
+    "#{?pane_program_kind, (#{q/e:pane_program_kind}),}],}",
     ",window_format,",
     "#{?window_marked_flag,#[fg=thememagenta],}",
     "#{window_name}#[fg=themelightgrey]#{window_flags}",
     "#{?#{&&:#{==:#{window_panes},1},#{&&:#{pane_title},#{!=:#{pane_title},#{",
     "host_short}}}},: \"#{pane_title}\",}",
+    "#{?pane_program_state, [#{q/e:pane_program_name} #{pane_program_state}",
+    "#{?pane_program_kind, (#{q/e:pane_program_kind}),}],}",
     ",",
     "#[fg=themelightgrey]#{session_windows} windows",
     "#{?session_grouped, ",
@@ -133,6 +137,18 @@ pub struct TreeMode {
     start: u32,
     end: u32,
     each: u32,
+
+    /// The sessions and windows that s and w make now.
+    creations: Vec<Creation>,
+}
+
+/// A session or window that s or w make, until its command has run.
+struct Creation {
+    /// The item of the command: the hooks name it, so a session or window that a hook makes is
+    /// not taken for the result.
+    command: CmdqItemId,
+    window: bool,
+    made: Option<(SessionId, Option<WindowId>)>,
 }
 
 /// Run a function on the data of a tree mode. It gets no call if the mode is gone. The scope of the
@@ -782,6 +798,14 @@ static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
         "Command      ",
         "#{pane_current_command} #[fg=themelightgrey](PID #{pane_pid})#[default]"
     ),
+    window_tree_info_row!(
+        "Program      ",
+        "#{?pane_program_state,",
+        "#{?pane_program_name,#{q/e:pane_program_name} ,}",
+        "[#{pane_program_state}#{?pane_program_kind, (#{q/e:pane_program_kind}),}]",
+        "#{?pane_program_message,: #{q/e:pane_program_message},}",
+        ",not set}"
+    ),
     window_tree_info_row!("Path         ", "#{pane_current_path}"),
     window_tree_info_row!("TTY          ", "#{pane_tty}"),
     window_tree_info_row!(
@@ -789,6 +813,20 @@ static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
         "#{pane_x},#{pane_y} #{pane_width}x#{pane_height}"
     ),
     window_tree_info_row!("Mode         ", "#{?pane_in_mode,#{pane_mode},none}"),
+    window_tree_info_row!(
+        "Command Line ",
+        "#{?#{!=:#{pane_command_line},},#{q/e:pane_command_line},not set}"
+    ),
+    window_tree_info_row!(
+        "Command Start",
+        "#{?#{t:pane_command_start_time},#{t:pane_command_start_time},never}"
+    ),
+    window_tree_info_row!(
+        "Command End  ",
+        "#{?#{t:pane_command_end_time},#{t:pane_command_end_time},never}",
+        "#{?#{!=:#{pane_command_status},}, ",
+        "#[fg=themelightgrey](status #{pane_command_status})#[default],}"
+    ),
     window_tree_info_row!(
         "Flags        ",
         window_tree_flag!("active", "pane_active"),
@@ -801,7 +839,9 @@ static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
         " ",
         window_tree_flag!("dead", "pane_dead"),
         " ",
-        window_tree_flag!("piped", "pane_pipe")
+        window_tree_flag!("piped", "pane_pipe"),
+        " ",
+        window_tree_flag!("running", "pane_command_running")
     ),
 ];
 
@@ -1071,7 +1111,10 @@ fn window_tree_swap(
     true
 }
 
-const WINDOW_TREE_HELP_LINES: [&str; 13] = [
+const WINDOW_TREE_HELP_LINES: [&str; 16] = [
+    "#[fg=themelightgrey]          s #[#{E:tree-mode-border-style},acs]x#[default] Create a new session",
+    "#[fg=themelightgrey]          w #[#{E:tree-mode-border-style},acs]x#[default] Create a new window",
+    "#[fg=themelightgrey]          R #[#{E:tree-mode-border-style},acs]x#[default] Rename selected item or pane title",
     "#[fg=themelightgrey]      Enter #[#{E:tree-mode-border-style},acs]x#[default] Choose selected item",
     "#[fg=themelightgrey]       S-Up #[#{E:tree-mode-border-style},acs]x#[default] Swap current and previous window",
     "#[fg=themelightgrey]     S-Down #[#{E:tree-mode-border-style},acs]x#[default] Swap current and next window",
@@ -1185,7 +1228,7 @@ fn window_tree_init(
         command,
         squash_groups: !has(b'G'),
         hide_preview_this_pane: has(b'h'),
-        preview_is_info: false,
+        preview_is_info: has(b'i'),
         prompt_flags: if has(b'y') {
             prompt_flags::PROMPT_ACCEPT
         } else {
@@ -1200,6 +1243,7 @@ fn window_tree_init(
         start: 0,
         end: 0,
         each: 0,
+        creations: Vec::new(),
     };
     with_state(|st| {
         st.modes.with_mut_any(mode, |wme| {
@@ -1217,7 +1261,7 @@ fn window_tree_init(
         return false;
     }
     mode_tree_zoom_id(mode, args);
-    mode_tree_view_name_id(mode, "preview");
+    mode_tree_view_name_id(mode, if has(b'i') { "info" } else { "preview" });
 
     mode_tree_build_id(mode);
     mode_tree_draw_id(mode);
@@ -1257,15 +1301,16 @@ fn window_tree_update(mode: ModeId) {
 fn window_tree_get_target(item: &TreeItem) -> Option<(Vec<u8>, cmd_find_state)> {
     let p = window_tree_pull_item(item);
 
+    // The session ID, not the name: a name can be empty or have a ':' or a '.'.
     let target = match item.type_ {
         TreeType::None => None,
-        TreeType::Session => p.s.and_then(session_name).map(|s| format!("={s}:")),
-        TreeType::Window => match (p.s.and_then(session_name), p.wl.and_then(winlink_idx)) {
-            (Some(s), Some(idx)) => Some(format!("={s}:{idx}.")),
+        TreeType::Session => p.s.map(|s| format!("${}:", s.0)),
+        TreeType::Window => match (p.s, p.wl.and_then(winlink_idx)) {
+            (Some(s), Some(idx)) => Some(format!("${}:{idx}.", s.0)),
             _ => None,
         },
-        TreeType::Pane => match (p.s.and_then(session_name), p.wl.and_then(winlink_idx), p.wp) {
-            (Some(s), Some(idx), Some(wp)) => Some(format!("={s}:{idx}.%{}", wp.0)),
+        TreeType::Pane => match (p.s, p.wl.and_then(winlink_idx), p.wp) {
+            (Some(s), Some(idx), Some(wp)) => Some(format!("${}:{idx}.%{}", s.0, wp.0)),
             _ => None,
         },
     }?;
@@ -1277,23 +1322,28 @@ fn window_tree_get_target(item: &TreeItem) -> Option<(Vec<u8>, cmd_find_state)> 
     Some((target.into_bytes(), fs))
 }
 
-/// Run the command that was typed for the item.
+/// Run the command that was typed for the item, behind the commands of the items before it
+/// (`after` is the last of them).
 fn window_tree_command_each(
     mode: ModeId,
     item: ItemData,
     client: Option<ClientId>,
     entered: &[u8],
+    after: &mut Option<CmdqItemId>,
 ) {
     let Some(item) = item_of(mode, item) else {
         return;
     };
-    if let Some((name, fs)) = window_tree_get_target(&item) {
-        mode_tree_run_command_bytes(client, Some(&fs), entered, Some(&name));
+    if let Some((name, fs)) = window_tree_get_target(&item)
+        && let Some(last) = mode_tree_run_command_after(client, Some(&fs), entered, &name, *after)
+    {
+        *after = Some(last);
     }
 }
 
-/// Build the tree again after the queued commands have run, if the mode is still there.
-fn window_tree_queue_done(client: Option<ClientId>, mode: ModeId) {
+/// Build the tree again after the queued commands have run, if the mode is still there. The
+/// callback goes behind `after`, or at the end of the queue of the client.
+fn window_tree_queue_done(client: Option<ClientId>, mode: ModeId, after: Option<CmdqItemId>) {
     let item = cmdq_new_callback("window_tree_command_done", move |_| {
         if let Some(pane) = with_data(mode, |data| data.pane) {
             mode_tree_build_id(mode);
@@ -1302,7 +1352,112 @@ fn window_tree_queue_done(client: Option<ClientId>, mode: ModeId) {
         }
         cmd_retval::CMD_RETURN_NORMAL
     });
-    cmdq_append_id(client, item);
+    match after {
+        Some(after) => cmdq_insert_after_id(after, item),
+        None => cmdq_append_id(client, item),
+    };
+}
+
+/// s and w: make a session, or a window after the window of the item, and select it. The command
+/// goes right after the running item of the queue, so it is done before the next key.
+fn window_tree_create(mode: ModeId, client: Option<ClientId>, item: &TreeItem, window: bool) {
+    let (command, fs, event) = if window {
+        let p = window_tree_pull_item(item);
+        let (Some(s), Some(wl), Some(wp)) = (p.s, p.wl, p.wp) else {
+            return;
+        };
+        let Some(idx) = winlink_idx(wl) else {
+            return;
+        };
+        let fs = cmd_find_state::from_winlink_pane(wl, wp, cmd_find_flags::empty());
+        let command = format!("new-window -ad -t ${}:{idx}", s.0);
+        (command, Some(fs), "after-new-window")
+    } else {
+        ("new-session -d".to_string(), None, "after-new-session")
+    };
+    // The text has only numbers, so it parses.
+    let Ok(cmdlist) = cmd_parse_bytes(command.as_bytes(), None) else {
+        return;
+    };
+    let state = cmdq_state::new(fs.as_ref(), None, cmdq_state_flags::empty());
+    let command = cmdq_new_commands(&cmdlist, Some(&Rc::new(state)));
+
+    let sink = events_add_sink(event, window_tree_created, id_bits(mode));
+    with_data(mode, |data| {
+        data.creations.push(Creation {
+            command,
+            window,
+            made: None,
+        });
+    });
+
+    let last = match cmdq_running_in(client) {
+        Some(running) => cmdq_insert_after_id(running, command),
+        None => cmdq_append_id(client, command),
+    };
+    // A callback of its own, so that it runs also if the command fails.
+    let done = cmdq_new_callback("window_tree_create_done", move |_| {
+        events_remove_sink(sink);
+        window_tree_create_done(mode, command);
+        cmd_retval::CMD_RETURN_NORMAL
+    });
+    if let Some(last) = last {
+        cmdq_insert_after_id(last, done);
+    }
+}
+
+/// The hook of new-session or new-window: keep what the command of a creation made.
+fn window_tree_created(_name: &str, ep: &event_payload, data: *mut c_void) {
+    let mode: ModeId = id_from_bits(data);
+    let Some(item) = event_payload_get_cmdq_item_id(ep, "_cmdq_item") else {
+        return;
+    };
+    let Some(fs) = event_payload_get_target(ep, cmd_find_flags::empty()) else {
+        return;
+    };
+    let Some(s) = fs.s else {
+        return;
+    };
+    with_data(mode, |data| {
+        if let Some(c) = data.creations.iter_mut().find(|c| c.command == item) {
+            c.made = Some((s, fs.w.filter(|_| c.window)));
+        }
+    });
+}
+
+/// The command of a creation has run: build the tree again and select what it made, closed. A
+/// mode that is gone does nothing.
+fn window_tree_create_done(mode: ModeId, command: CmdqItemId) {
+    let Some((pane, creation)) = with_data(mode, |data| {
+        let i = data.creations.iter().position(|c| c.command == command);
+        (data.pane, i.map(|i| data.creations.remove(i)))
+    }) else {
+        return;
+    };
+    mode_tree_build_id(mode);
+    if let Some(creation) = creation
+        && let Some((s, w)) = creation.made
+        && session_exists(s)
+    {
+        if !creation.window {
+            if mode_tree_set_current_id(mode, session_tag(s)) {
+                mode_tree_collapse_current_id(mode);
+            }
+        } else {
+            mode_tree_expand_id(mode, session_tag(s));
+            mode_tree_set_current_id(mode, session_tag(s));
+            let wl = w
+                .and_then(|w| cmd_find_state::from_session_window(s, w, cmd_find_flags::empty()))
+                .and_then(|fs| fs.wl);
+            if let Some(wl) = wl
+                && mode_tree_set_current_id(mode, window_tag(wl))
+            {
+                mode_tree_collapse_current_id(mode);
+            }
+        }
+    }
+    mode_tree_draw_id(mode);
+    mode_tree_redraw_pane(pane);
 }
 
 /// The prompt that asks for a command to run for each tagged item.
@@ -1324,13 +1479,109 @@ impl PromptHandler for CommandPrompt {
             return prompt_result::PROMPT_CLOSE;
         }
 
+        let mut after = None;
         mode_tree_each_tagged_id(self.mode, true, |item| {
-            window_tree_command_each(self.mode, item, client, text);
+            window_tree_command_each(self.mode, item, client, text, &mut after);
         });
-        window_tree_queue_done(client, self.mode);
+        window_tree_queue_done(client, self.mode, after);
 
         prompt_result::PROMPT_CLOSE
     }
+}
+
+/// The prompt that asks for the new name of a session or window, or the new title of a pane.
+struct RenamePrompt {
+    mode: ModeId,
+    /// The command without its last argument, which is the text of the prompt.
+    command: String,
+    /// A title can be empty, a name cannot.
+    accept_empty: bool,
+}
+
+impl PromptHandler for RenamePrompt {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let Some(text) = text.filter(|text| self.accept_empty || !text.is_empty()) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if with_data(self.mode, |_| ()).is_none() {
+            return prompt_result::PROMPT_CLOSE;
+        }
+
+        let mut line = format!("{} ", self.command).into_bytes();
+        line.extend_from_slice(&args_escape_bytes(text));
+        // The text is one escaped argument, so the line always parses.
+        let mut after = None;
+        if let Ok(cmdlist) = cmd_parse_bytes(&line, None) {
+            let state = cmdq_state::new(None, None, cmdq_state_flags::empty());
+            after = cmdq_append_list(client, &cmdlist, &Rc::new(state));
+        }
+        window_tree_queue_done(client, self.mode, after);
+
+        prompt_result::PROMPT_CLOSE
+    }
+}
+
+/// Open the prompt that renames the item. It is not opened if the item names nothing now.
+fn window_tree_rename(mode: ModeId, client: Option<ClientId>, item: &TreeItem) {
+    let p = window_tree_pull_item(item);
+    let Some(wp) = p.wp else {
+        return;
+    };
+    let (prompt, input, command) = match item.type_ {
+        TreeType::None => return,
+        TreeType::Session => {
+            let Some((s, name)) = p.s.and_then(|s| Some((s, session_name(s)?))) else {
+                return;
+            };
+            (
+                "(session name) ",
+                name.into_bytes(),
+                format!("rename-session -nt ${} --", s.0),
+            )
+        }
+        TreeType::Window => {
+            let Some((w, name)) = p.wl.and_then(winlink_window).and_then(|w| {
+                let name = with_state(|st| st.windows.with_any(w, |w| w.name_bytes().to_vec()))?;
+                Some((w, name))
+            }) else {
+                return;
+            };
+            (
+                "(window name) ",
+                name,
+                format!("rename-window -nt @{} --", w.0),
+            )
+        }
+        TreeType::Pane => {
+            let Some(title) = with_state(|st| st.panes.with_any(wp, |p| p.base.title().to_vec()))
+            else {
+                return;
+            };
+            (
+                "(pane title) ",
+                title,
+                format!("select-pane -nt %{} -T", wp.0),
+            )
+        }
+    };
+    mode_tree_set_prompt_id(
+        mode,
+        client,
+        prompt.as_bytes(),
+        &input,
+        prompt_type::PROMPT_TYPE_COMMAND,
+        prompt_flags::PROMPT_NOFORMAT,
+        Rc::new(RenamePrompt {
+            mode,
+            command,
+            accept_empty: item.type_ == TreeType::Pane,
+        }),
+    );
 }
 
 /// Kill the object of an item.
@@ -1388,7 +1639,7 @@ impl PromptHandler for KillPrompt {
         }
         server_renumber_all();
 
-        window_tree_queue_done(client, self.mode);
+        window_tree_queue_done(client, self.mode, None);
 
         prompt_result::PROMPT_CLOSE
     }
@@ -1620,6 +1871,16 @@ fn window_tree_key(
                 });
                 if let Some(info) = info {
                     mode_tree_view_name_id(mode, if info { "info" } else { "preview" });
+                }
+            }
+            Some(key @ (b's' | b'w')) => {
+                if let Some(current) = current.as_ref() {
+                    window_tree_create(mode, client, current, key == b'w');
+                }
+            }
+            Some(b'R') => {
+                if let Some(current) = current.as_ref() {
+                    window_tree_rename(mode, client, current);
                 }
             }
             Some(b'x') => {

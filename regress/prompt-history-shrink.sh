@@ -1,79 +1,92 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: its server ends.
 
-# The history of the prompts is shared by the clients. When it shrinks under a
-# prompt that has walked back in it (the history is cleared and another client
-# adds one line), Up and Down must not read outside the list.
-# Fails on tmux 3.8 on purpose: C reads outside the list (the index wraps) and
-# the server stops.
+. ./regress-common.inc
+
+# The prompt history can shrink under an open prompt when another client
+# clears it. Moving up or down the history afterwards must not index past the
+# end of the history.
 
 PATH=/bin:/usr/bin
 TERM=screen
+LC_ALL=C.UTF-8
+export PATH TERM LC_ALL
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-TMUX="$TEST_TMUX -f/dev/null -Ltest"
-TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
-TMUX3="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest3"
-$TMUX kill-server 2>/dev/null
-$TMUX2 kill-server 2>/dev/null
-$TMUX3 kill-server 2>/dev/null
+DIR=$(test_tmpdir) || exit 1
+TMUX_TMPDIR=$DIR
+export TMUX_TMPDIR
+INNER="$TEST_TMUX -LtestI$$ -f/dev/null"
+OUTER="$TEST_TMUX -LtestO$$ -f/dev/null"
 
-fail() {
-	echo "$1"
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
-	$TMUX3 kill-server 2>/dev/null
+fail()
+{
+	echo "$*" >&2
 	exit 1
 }
-# The prompt is the last line of the outer screen.
-line() { $TMUX2 capture-pane -p | tail -1; }
 
-$TMUX new -d -x70 -y10 cat || exit 1
-$TMUX set -s escape-time 0 || exit 1
-# The width tells the two clients apart.
-$TMUX2 new -d -x70 -y10 "env TERM=xterm-256color $TMUX attach" || exit 1
-$TMUX3 new -d -x60 -y10 "env TERM=xterm-256color $TMUX attach" || exit 1
-i=0
-while [ "$($TMUX list-clients 2>/dev/null | wc -l)" != 2 ] && [ $i -lt 50 ]; do
-	sleep 0.2
-	i=$((i + 1))
-done
-c1=$($TMUX list-clients -F '#{client_name} #{client_width}' | while read n w; do [ "$w" = 70 ] && echo "$n"; done)
-c2=$($TMUX list-clients -F '#{client_name} #{client_width}' | while read n w; do [ "$w" = 60 ] && echo "$n"; done)
-[ -n "$c1" ] && [ -n "$c2" ] || fail "clients: '$c1' '$c2'"
+cleanup()
+{
+	stop_server $OUTER || exit 1
+	stop_server $INNER || exit 1
+	rm -rf "$DIR"
+}
+trap cleanup 0 1 15
 
-# Three lines of history from the first client.
-for w in a b c; do
-	$TMUX command-prompt -b -t "$c1" -p '>' || fail "command-prompt"
-	sleep 0.3
-	$TMUX2 send-keys -l "$w"
-	$TMUX2 send-keys Enter
-	sleep 0.3
-done
+# Enter a line at a command prompt on client B, adding it to the history.
+add_history()
+{
+	$INNER command-prompt -b -t "$B" 'set-option -g @b "%%"' || exit 1
+	$INNER send-keys -K -c "$B" -l "$1" || exit 1
+	$INNER send-keys -K -c "$B" Enter || exit 1
+	wait_for_output "$1" $INNER show-option -gqv @b || \
+		fail "history line $1 not entered"
+}
 
-# Walk back to the first line, then shrink the history under the prompt.
-$TMUX command-prompt -b -t "$c1" -p '>' || fail "command-prompt"
-sleep 0.3
-$TMUX2 send-keys Up Up Up
-sleep 0.3
-[ "$(line)" = "> a" ] || fail "after three Up: '$(line)'"
-$TMUX clear-prompt-history || fail "clear-prompt-history"
-$TMUX command-prompt -b -t "$c2" -p '>' || fail "command-prompt"
-sleep 0.3
-$TMUX3 send-keys -l x
-$TMUX3 send-keys Enter
-sleep 0.3
+# Open a prompt on client A and move three lines up the history, then clear
+# the history and add a single new line from client B.
+shrink_under_prompt()
+{
+	$INNER clear-prompt-history -T command || exit 1
+	add_history one
+	add_history two
+	add_history three
+	$INNER command-prompt -b -t "$A" 'set-option -g @a "%%"' || exit 1
+	$INNER send-keys -K -c "$A" Up Up Up || exit 1
+	$INNER clear-prompt-history -T command || exit 1
+	add_history new
+}
 
-$TMUX2 send-keys Up
-sleep 0.3
-$TMUX display -p alive >/dev/null 2>&1 || fail "server stopped by Up"
-$TMUX2 send-keys Down
-sleep 0.3
-$TMUX display -p alive >/dev/null 2>&1 || fail "server stopped by Down"
-[ "$(line)" = ">" ] || fail "after Down: '$(line)', want '>'"
-$TMUX2 send-keys Escape
-sleep 0.3
+# Accept the prompt on client A and check what it ran with.
+check_accepted()
+{
+	$INNER send-keys -K -c "$A" Enter || exit 1
+	wait_for_output "$1" $INNER show-option -gqv @a || \
+		fail "prompt accepted '$($INNER show-option -gqv @a)', not '$1'"
+	$INNER has-session -t test || fail "server died"
+}
 
-$TMUX kill-server 2>/dev/null
-$TMUX2 kill-server 2>/dev/null
-$TMUX3 kill-server 2>/dev/null
+$INNER new-session -d -s test -x80 -y24 'exec sleep 100' || exit 1
+$INNER set-option -g status on || exit 1
+$OUTER new-session -d -s outer -x80 -y24 "$INNER attach -t test" || exit 1
+$OUTER split-window -t outer:0 "$INNER attach -t test" || exit 1
+$OUTER set-option -g status off || exit 1
+wait_for_clients 2 $INNER || fail "inner clients did not attach"
+A=$($INNER list-clients -F '#{client_name}' | sed -n 1p)
+B=$($INNER list-clients -F '#{client_name}' | sed -n 2p)
+
+# Up past the end of the shrunken history stays on the oldest line.
+shrink_under_prompt
+$INNER send-keys -K -c "$A" Up || exit 1
+$INNER has-session -t test || fail "server died moving up"
+$INNER send-keys -K -c "$A" C-u Down Up || exit 1
+check_accepted new
+
+# Down from past the end of the shrunken history moves towards the input.
+shrink_under_prompt
+$INNER send-keys -K -c "$A" Down || exit 1
+$INNER has-session -t test || fail "server died moving down"
+$INNER send-keys -K -c "$A" Up || exit 1
+check_accepted new
+
 exit 0

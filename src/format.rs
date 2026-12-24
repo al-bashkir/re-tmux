@@ -640,8 +640,8 @@ fn format_job_complete(key: &FormatJobKey, job: JobId) {
 }
 
 /// The text of a job for `#(command)`: its last output, expanded. The job starts when the command
-/// is new, when it changed after the expansion, or when the tree has `FORMAT_FORCE`, and at most once
-/// a second. A command ends at its first NUL byte.
+/// is new, when it changed after the expansion, or when the tree has `FORMAT_FORCE` and no job
+/// runs, and at most once a second. A command ends at its first NUL byte.
 fn format_job_get(es: &mut format_expand_state, cmd: &[u8]) -> Vec<u8> {
     let ft = es.ft;
     let cmd = until_nul(cmd);
@@ -670,7 +670,8 @@ fn format_job_get(es: &mut format_expand_state, cmd: &[u8]) -> Vec<u8> {
             fj.expanded = Some(expanded.clone());
             true
         } else {
-            forced
+            // A forced redraw does not stop a job that runs the same command.
+            forced && fj.job.is_none()
         };
 
         if force || (fj.job.is_none() && fj.last != t) {
@@ -1264,10 +1265,10 @@ pub fn format_cb_current_path(ft: &format_tree) -> format_table_type {
     cwd.map_or_default(format_table_type::Bytes)
 }
 
-/// The size of a grid line in tmux 3.8. A line of retmux has more bytes, but the formats
-/// `history_bytes` and `history_all_bytes` count the size of C, so that their numbers stay the
-/// same.
-const C_GRID_LINE_SIZE: usize = 40;
+/// The size of a grid line in tmux (with images, one pointer more). A line of retmux has more bytes, but the
+/// formats `history_bytes` and `history_all_bytes` count the size of C, so that their numbers
+/// stay the same.
+const C_GRID_LINE_SIZE: usize = if cfg!(feature = "images") { 56 } else { 48 };
 
 /// Callback for `history_bytes`.
 pub fn format_cb_history_bytes(ft: &format_tree) -> format_table_type {
@@ -1278,7 +1279,7 @@ pub fn format_cb_history_bytes(ft: &format_tree) -> format_table_type {
         for i in 0..(gd.hsize + gd.sy) {
             let gl = grid_get_line(gd, i);
             size += gl.cellsize as usize * std::mem::size_of::<grid_cell_entry>();
-            size += gl.extdsize() as usize * std::mem::size_of::<grid_extd_entry>();
+            size += gl.extdalloc() as usize * std::mem::size_of::<grid_extd_entry>();
         }
         size += (gd.hsize + gd.sy) as usize * C_GRID_LINE_SIZE;
 
@@ -1298,7 +1299,7 @@ pub fn format_cb_history_all_bytes(ft: &format_tree) -> format_table_type {
         for i in 0..lines {
             let gl = grid_get_line(gd, i);
             cells += gl.cellsize as u32;
-            extended_cells += gl.extdsize();
+            extended_cells += gl.extdalloc();
         }
 
         format!(
@@ -1344,8 +1345,13 @@ pub fn format_cb_pane_flags(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_floating_flag`.
 pub fn format_cb_pane_floating_flag(ft: &format_tree) -> format_table_type {
-    ft.with_pane(|wp| PaneId(wp.id))
-        .map_or_default(|wp| format_flag(layout_pane_is_floating(wp)))
+    // A zoomed pane is what it was before the zoom.
+    ft.with_pane(|wp| PaneId(wp.id)).map_or_default(|wp| {
+        let floating = layout_pane_unzoomed_cell(wp)
+            .and_then(|(w, lc, _)| layout_cell_flags(w, lc))
+            .is_some_and(|flags| flags & LAYOUT_CELL_FLOATING != 0);
+        format_flag(floating)
+    })
 }
 
 /// Callback for `pane_modal_flag`.
@@ -1408,7 +1414,9 @@ pub fn format_cb_pane_at_top(ft: &format_tree) -> format_table_type {
         return format_table_type::None;
     };
     let status = i64::from(window_pane_get_pane_status_id(id));
-    format_flag(if status == pane_status::PANE_STATUS_TOP as i64 {
+    format_flag(if format_pane_is_separate(id) {
+        yoff <= 1
+    } else if status == pane_status::PANE_STATUS_TOP as i64 {
         yoff == 1
     } else {
         yoff == 0
@@ -1428,7 +1436,9 @@ pub fn format_cb_pane_at_bottom(ft: &format_tree) -> format_table_type {
     };
     let status = i64::from(window_pane_get_pane_status_id(id));
     let bottom = yoff as i64 + sy as i64;
-    format_flag(if status == pane_status::PANE_STATUS_BOTTOM as i64 {
+    format_flag(if format_pane_is_separate(id) {
+        bottom >= wsy as i64 - 1
+    } else if status == pane_status::PANE_STATUS_BOTTOM as i64 {
         bottom == wsy as i64 - 1
     } else {
         bottom == wsy as i64
@@ -1517,17 +1527,34 @@ pub fn format_cb_mouse_line(ft: &format_tree) -> format_table_type {
     .unwrap_or_default()
 }
 
+/// The place of the mouse event of a tree on the status line or on the side status line of its
+/// client: on the side one or not, and the column and the row in it. None if it is on neither.
+fn format_mouse_status_at(ft: &format_tree) -> Option<(bool, u32, u32)> {
+    let m = &ft.m;
+    if !m.valid || ft.with_started_tty(|_| ()).is_none() {
+        return None;
+    }
+    if m.statusat == 0 && m.y < m.statuslines {
+        return Some((false, m.x, m.y));
+    }
+    if m.statusat > 0 && m.y >= m.statusat as u32 {
+        return Some((false, m.x, m.y - m.statusat as u32));
+    }
+    let at = u32::try_from(m.sideat).ok()?;
+    if m.x < at || m.x >= at + m.sidewidth {
+        return None;
+    }
+    let y = if m.statusat == 0 {
+        m.y.wrapping_sub(m.statuslines)
+    } else {
+        m.y
+    };
+    Some((true, m.x - at, y))
+}
+
 /// Callback for `mouse_status_line`.
 pub fn format_cb_mouse_status_line(ft: &format_tree) -> format_table_type {
-    if !ft.m.valid || ft.with_started_tty(|_| ()).is_none() {
-        return format_table_type::None;
-    }
-
-    let y = if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
-        ft.m.y
-    } else if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
-        ft.m.y - ft.m.statusat as u32
-    } else {
+    let Some((_, _, y)) = format_mouse_status_at(ft) else {
         return format_table_type::None;
     };
 
@@ -1536,21 +1563,16 @@ pub fn format_cb_mouse_status_line(ft: &format_tree) -> format_table_type {
 
 /// Callback for `mouse_status_range`.
 pub fn format_cb_mouse_status_range(ft: &format_tree) -> format_table_type {
-    if !ft.m.valid || ft.with_started_tty(|_| ()).is_none() {
-        return format_table_type::None;
-    }
-
-    let (x, y) = if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
-        (ft.m.x, ft.m.y)
-    } else if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
-        (ft.m.x, ft.m.y - ft.m.statusat as u32)
-    } else {
+    let Some((side, x, y)) = format_mouse_status_at(ft) else {
         return format_table_type::None;
     };
 
-    let sr = ft
-        .with_client(|c| style_ranges_get_range(&c.status.entries.get(y as usize)?.ranges, x))
-        .flatten();
+    let sr = if side {
+        ft.c.and_then(|c| status_side_get_range(c, x, y))
+    } else {
+        ft.with_client(|c| style_ranges_get_range(&c.status.entries.get(y as usize)?.ranges, x))
+            .flatten()
+    };
     let Some(sr) = sr else {
         return format_table_type::None;
     };
@@ -1572,6 +1594,20 @@ pub fn format_cb_mouse_status_range(ft: &format_tree) -> format_table_type {
 pub fn format_cb_alternate_on(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| format_flag(wp.base.saved_grid.is_some()))
         .unwrap_or_default()
+}
+
+/// Callback for `alternate_saved_height`: empty when the pane is on the main screen.
+pub fn format_cb_alternate_saved_height(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| wp.base.saved_grid.as_ref().map(|gd| format!("{}", gd.sy)))
+        .flatten()
+        .map_or_default(Into::into)
+}
+
+/// Callback for `alternate_saved_width`: empty when the pane is on the main screen.
+pub fn format_cb_alternate_saved_width(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| wp.base.saved_grid.as_ref().map(|gd| format!("{}", gd.sx)))
+        .flatten()
+        .map_or_default(Into::into)
 }
 
 pub fn format_cb_alternate_saved_x(ft: &format_tree) -> format_table_type {
@@ -1671,6 +1707,17 @@ pub fn format_cb_client_name(ft: &format_tree) -> format_table_type {
         .map_or_default(|name| format!("{}", _b(&name)).into())
 }
 
+pub fn format_cb_client_pending(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| {
+        c.tty
+            .flags
+            .intersects(tty_flags::TTY_OPENED)
+            .then(|| format!("{}", c.tty.out_len()))
+    })
+    .flatten()
+    .map_or_default(Into::into)
+}
+
 pub fn format_cb_client_pid(ft: &format_tree) -> format_table_type {
     ft.with_client(|c| format!("{}", c.pid as c_long).into())
         .unwrap_or_default()
@@ -1720,6 +1767,16 @@ pub fn format_cb_client_termtype(ft: &format_tree) -> format_table_type {
         Some(None) => "".into(),
         Some(Some(term_type)) => format_table_type::from_text(term_type),
     }
+}
+
+/// Callback for `client_active_theme`.
+pub fn format_cb_client_active_theme(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| match c.tty.active_theme {
+        client_theme::THEME_DARK => "dark".into(),
+        client_theme::THEME_LIGHT => "light".into(),
+        client_theme::THEME_UNKNOWN => format_table_type::None,
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `client_theme`.
@@ -1876,6 +1933,12 @@ pub fn format_cb_history_limit(ft: &format_tree) -> format_table_type {
         .unwrap_or_default()
 }
 
+/// Callback for `history_scrolled`.
+pub fn format_cb_history_scrolled(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.grid().hscrolled).into())
+        .unwrap_or_default()
+}
+
 /// Callback for `history_size`.
 pub fn format_cb_history_size(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| format!("{}", wp.base.grid().hsize).into())
@@ -1935,21 +1998,32 @@ pub fn format_cb_mouse_utf8_flag(ft: &format_tree) -> format_table_type {
     format_base_mode_flag(ft, mode_flag::MODE_MOUSE_UTF8)
 }
 
+/// Callback for `mouse_absolute_x`.
+pub fn format_cb_mouse_absolute_x(ft: &format_tree) -> format_table_type {
+    if !ft.m.valid {
+        return format_table_type::None;
+    }
+    format!("{}", ft.m.x).into()
+}
+
+/// Callback for `mouse_absolute_y`.
+pub fn format_cb_mouse_absolute_y(ft: &format_tree) -> format_table_type {
+    if !ft.m.valid {
+        return format_table_type::None;
+    }
+    format!("{}", ft.m.y).into()
+}
+
 /// Callback for `mouse_x`.
 pub fn format_cb_mouse_x(ft: &format_tree) -> format_table_type {
     if !ft.m.valid {
         return format_table_type::None;
     }
-    if let Some((x, _)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+    if let Some((_, x, _)) = format_mouse_status_at(ft) {
         return format!("{x}").into();
     }
-    if ft.with_started_tty(|_| ()).is_some() {
-        if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
-            return format!("{}", ft.m.x).into();
-        }
-        if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
-            return format!("{}", ft.m.x).into();
-        }
+    if let Some((x, _)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+        return format!("{x}").into();
     }
     format_table_type::None
 }
@@ -1959,16 +2033,11 @@ pub fn format_cb_mouse_y(ft: &format_tree) -> format_table_type {
     if !ft.m.valid {
         return format_table_type::None;
     }
-    if let Some((_, y)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+    if let Some((_, _, y)) = format_mouse_status_at(ft) {
         return format!("{y}").into();
     }
-    if ft.with_started_tty(|_| ()).is_some() {
-        if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
-            return format!("{}", ft.m.y).into();
-        }
-        if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
-            return format!("{}", ft.m.y - ft.m.statusat as u32).into();
-        }
+    if let Some((_, y)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+        return format!("{y}").into();
     }
     format_table_type::None
 }
@@ -2068,13 +2137,38 @@ pub fn format_cb_window_agent_state(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_at_left`.
 pub fn format_cb_pane_at_left(ft: &format_tree) -> format_table_type {
-    ft.with_pane(|wp| format_flag(wp.xoff == 0))
-        .unwrap_or_default()
+    let Some((id, mut xoff, sb_w)) = ft.with_pane(|wp| {
+        let sb_w = wp.scrollbar_style.width + wp.scrollbar_style.pad;
+        (PaneId(wp.id), wp.xoff, sb_w)
+    }) else {
+        return format_table_type::None;
+    };
+    // A scrollbar that takes space at the side is part of the pane.
+    if format_scrollbar_at(id, PANE_SCROLLBARS_LEFT) {
+        xoff -= sb_w;
+    }
+    format_flag(xoff == 0 || (xoff == 1 && format_pane_is_separate(id)))
+}
+
+/// Is this a tiled pane with separate borders?
+fn format_pane_is_separate(wp: PaneId) -> bool {
+    !layout_pane_is_floating(wp)
+        && pane_window_id(wp).is_some_and(window_border_type_is_separate_id)
+}
+
+/// Does the pane have a scrollbar that takes space at this side?
+fn format_scrollbar_at(wp: PaneId, side: i32) -> bool {
+    let sb_pos =
+        pane_window_id(wp).and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.sb_pos)));
+    sb_pos == Some(side) && window_pane_scrollbar_reserve_id(wp)
 }
 
 /// Callback for `pane_at_right`.
 pub fn format_cb_pane_at_right(ft: &format_tree) -> format_table_type {
-    let Some((id, xoff, sx)) = ft.with_pane(|wp| (PaneId(wp.id), wp.xoff, wp.sx)) else {
+    let Some((id, xoff, sx, sb_w)) = ft.with_pane(|wp| {
+        let sb_w = wp.scrollbar_style.width + wp.scrollbar_style.pad;
+        (PaneId(wp.id), wp.xoff, wp.sx, sb_w)
+    }) else {
         return format_table_type::None;
     };
     let Some(wsx) =
@@ -2082,7 +2176,13 @@ pub fn format_cb_pane_at_right(ft: &format_tree) -> format_table_type {
     else {
         return format_table_type::None;
     };
-    format_flag(xoff as i64 + sx as i64 == wsx as i64)
+    let mut right = i64::from(xoff) + i64::from(sx);
+    if format_scrollbar_at(id, PANE_SCROLLBARS_RIGHT) {
+        right += i64::from(sb_w);
+    }
+    format_flag(
+        right == i64::from(wsx) || (right == i64::from(wsx) - 1 && format_pane_is_separate(id)),
+    )
 }
 
 /// Callback for `pane_bottom`.
@@ -2174,6 +2274,16 @@ pub fn format_cb_pane_command_start_time(ft: &format_tree) -> format_table_type 
 pub fn format_cb_pane_command_end_time(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| format_pane_time(wp.cmd_end_time))
         .unwrap_or_default()
+}
+
+/// Callback for `pane_command_line`.
+pub fn format_cb_pane_command_line(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        wp.cmd_line.clone().map_or(format_table_type::None, |line| {
+            format_table_type::String(line.into())
+        })
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_command_running`.
@@ -2341,6 +2451,36 @@ pub fn format_cb_pane_pb_state(ft: &format_tree) -> format_table_type {
     .unwrap_or_default()
 }
 
+/// A field of the program status of the pane, or none without one.
+fn format_pane_program(
+    ft: &format_tree,
+    field: impl FnOnce(&program_status) -> Option<String>,
+) -> format_table_type {
+    ft.with_pane(|wp| wp.program.as_deref().and_then(field))
+        .flatten()
+        .map_or(format_table_type::None, Into::into)
+}
+
+/// Callback for `pane_program_kind`.
+pub fn format_cb_pane_program_kind(ft: &format_tree) -> format_table_type {
+    format_pane_program(ft, |p| p.kind.clone())
+}
+
+/// Callback for `pane_program_message`.
+pub fn format_cb_pane_program_message(ft: &format_tree) -> format_table_type {
+    format_pane_program(ft, |p| p.message.clone())
+}
+
+/// Callback for `pane_program_name`.
+pub fn format_cb_pane_program_name(ft: &format_tree) -> format_table_type {
+    format_pane_program(ft, |p| p.name.clone())
+}
+
+/// Callback for `pane_program_state`.
+pub fn format_cb_pane_program_state(ft: &format_tree) -> format_table_type {
+    format_pane_program(ft, |p| Some(p.state.to_string()))
+}
+
 /// Callback for `pane_pid`.
 pub fn format_cb_pane_pid(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
@@ -2417,68 +2557,38 @@ pub fn format_cb_pane_tty(ft: &format_tree) -> format_table_type {
         .unwrap_or_default()
 }
 
-/// Callback for `pane_unzoomed_height`.
-pub fn format_cb_pane_unzoomed_height(ft: &format_tree) -> format_table_type {
-    let Some(wpid) = ft.with_pane(|wp| PaneId(wp.id)) else {
-        return format_table_type::None;
-    };
-
-    let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(wpid) else {
-        return format_table_type::None;
-    };
-    let (Some(g), Some(flags)) = (layout_cell_geometry(cw, lc), layout_cell_flags(cw, lc)) else {
-        return format_table_type::None;
-    };
-    let mut sy = g.sy;
-    let floating = flags & LAYOUT_CELL_FLOATING != 0;
-
-    let root = layout_unzoomed_root(cw);
-    let status = match pane_window_id(wpid) {
-        Some(w) if saved && !floating => window_get_pane_status_id(w),
-        _ => window_pane_get_pane_status_id(wpid),
-    };
-    let status: pane_status = pane_status::try_from(status).unwrap();
-    if !floating && root.is_some() && layout_add_horizontal_border(cw, root, lc, status) && sy > 1 {
-        sy -= 1;
-    }
-
-    format!("{sy}").into()
+/// The size of a pane in the layout that a zoom saved.
+fn format_unzoomed_geometry(ft: &format_tree) -> Option<layout_geometry> {
+    let wp = ft.with_pane(|wp| PaneId(wp.id))?;
+    layout_get_pane_geometry(wp, true)
 }
 
-/// Callback for `pane_unzoomed_width`.
-pub fn format_cb_pane_unzoomed_width(ft: &format_tree) -> format_table_type {
-    let Some((wpid, alternate, sb_w, sb_pad)) = ft.with_pane(|wp| {
+/// Callback for `pane_unzoomed_height`.
+pub fn format_cb_pane_unzoomed_height(ft: &format_tree) -> format_table_type {
+    format_unzoomed_geometry(ft).map_or(format_table_type::None, |g| g.sy.to_string().into())
+}
+
+/// Callback for `pane_visible`.
+pub fn format_cb_pane_visible(ft: &format_tree) -> format_table_type {
+    let Some((id, destroyed)) = ft.with_pane(|wp| {
         (
             PaneId(wp.id),
-            wp.base.saved_grid.is_some(),
-            wp.scrollbar_style.width.max(1),
-            wp.scrollbar_style.pad.max(0),
+            wp.flags.intersects(window_pane_flags::PANE_DESTROYED),
         )
     }) else {
         return format_table_type::None;
     };
-
-    let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(wpid) else {
-        return format_table_type::None;
-    };
-    let Some(g) = layout_cell_geometry(cw, lc) else {
-        return format_table_type::None;
-    };
-    let mut sx = g.sx;
-
-    let always = || {
-        pane_window_id(wpid).and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.sb)))
-            == Some(PANE_SCROLLBARS_ALWAYS)
-    };
-    if (saved && !alternate && always()) || (!saved && window_pane_scrollbar_reserve_id(wpid)) {
-        if i64::from(sx) - i64::from(sb_w) - i64::from(sb_pad) < i64::from(PANE_MINIMUM) {
-            sx = PANE_MINIMUM;
-        } else {
-            sx -= (sb_w + sb_pad) as u32;
-        }
+    if destroyed {
+        return format_table_type::String("0".into());
     }
+    redraw_update_scenes();
+    let scenes = with_state(|st| st.panes.with_any(id, |p| p.visible_scenes));
+    format_table_type::String(if scenes.unwrap_or(0) != 0 { "1" } else { "0" }.into())
+}
 
-    format!("{sx}").into()
+/// Callback for `pane_unzoomed_width`.
+pub fn format_cb_pane_unzoomed_width(ft: &format_tree) -> format_table_type {
+    format_unzoomed_geometry(ft).map_or(format_table_type::None, |g| g.sx.to_string().into())
 }
 
 /// Callback for `pane_width`.
@@ -2674,9 +2784,9 @@ pub fn format_cb_retmux_version(_ft: &format_tree) -> format_table_type {
     env!("CARGO_PKG_VERSION").into()
 }
 
-/// Callback for `sixel_support`.
-pub fn format_cb_sixel_support(_ft: &format_tree) -> format_table_type {
-    if cfg!(feature = "sixel") { "1" } else { "0" }.into()
+/// Callback for `image_support` and `sixel_support`, its old name.
+pub fn format_cb_image_support(_ft: &format_tree) -> format_table_type {
+    if cfg!(feature = "images") { "1" } else { "0" }.into()
 }
 
 /// Callback for `active_window_index`.
@@ -3081,6 +3191,8 @@ impl format_table_entry {
 static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("active_window_index", format_cb_active_window_index),
     format_table_entry::safe("alternate_on", format_cb_alternate_on),
+    format_table_entry::safe("alternate_saved_height", format_cb_alternate_saved_height),
+    format_table_entry::safe("alternate_saved_width", format_cb_alternate_saved_width),
     format_table_entry::safe("alternate_saved_x", format_cb_alternate_saved_x),
     format_table_entry::safe("alternate_saved_y", format_cb_alternate_saved_y),
     format_table_entry::safe("bracket_paste_flag", format_cb_bracket_paste_flag),
@@ -3090,6 +3202,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("buffer_name", format_cb_buffer_name),
     format_table_entry::safe("buffer_sample", format_cb_buffer_sample),
     format_table_entry::safe("buffer_size", format_cb_buffer_size),
+    format_table_entry::safe("client_active_theme", format_cb_client_active_theme),
     format_table_entry::safe("client_activity", format_cb_client_activity),
     format_table_entry::safe("client_cell_height", format_cb_client_cell_height),
     format_table_entry::safe("client_cell_width", format_cb_client_cell_width),
@@ -3103,6 +3216,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("client_last_session", format_cb_client_last_session),
     format_table_entry::safe("client_mode_format", format_cb_client_mode_format),
     format_table_entry::safe("client_name", format_cb_client_name),
+    format_table_entry::safe("client_pending", format_cb_client_pending),
     format_table_entry::safe("client_pid", format_cb_client_pid),
     format_table_entry::safe("client_prefix", format_cb_client_prefix),
     format_table_entry::safe("client_readonly", format_cb_client_readonly),
@@ -3132,13 +3246,17 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("history_collected", format_cb_history_collected),
     format_table_entry::safe("history_generation", format_cb_history_generation),
     format_table_entry::safe("history_limit", format_cb_history_limit),
+    format_table_entry::safe("history_scrolled", format_cb_history_scrolled),
     format_table_entry::safe("history_size", format_cb_history_size),
     format_table_entry::safe("host", format_cb_host),
     format_table_entry::safe("host_short", format_cb_host_short),
+    format_table_entry::safe("image_support", format_cb_image_support),
     format_table_entry::safe("insert_flag", format_cb_insert_flag),
     format_table_entry::safe("keypad_cursor_flag", format_cb_keypad_cursor_flag),
     format_table_entry::safe("keypad_flag", format_cb_keypad_flag),
     format_table_entry::safe("last_window_index", format_cb_last_window_index),
+    format_table_entry::safe("mouse_absolute_x", format_cb_mouse_absolute_x),
+    format_table_entry::safe("mouse_absolute_y", format_cb_mouse_absolute_y),
     format_table_entry::safe("mouse_all_flag", format_cb_mouse_all_flag),
     format_table_entry::safe("mouse_any_flag", format_cb_mouse_any_flag),
     format_table_entry::safe("mouse_button_flag", format_cb_mouse_button_flag),
@@ -3166,6 +3284,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_bottom", format_cb_pane_bottom),
     format_table_entry::safe("pane_command_duration", format_cb_pane_command_duration),
     format_table_entry::safe("pane_command_end_time", format_cb_pane_command_end_time),
+    format_table_entry::safe("pane_command_line", format_cb_pane_command_line),
     format_table_entry::safe("pane_command_running", format_cb_pane_command_running),
     format_table_entry::safe("pane_command_start_time", format_cb_pane_command_start_time),
     format_table_entry::safe("pane_command_status", format_cb_pane_command_status),
@@ -3201,6 +3320,10 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_pipe", format_cb_pane_pipe),
     format_table_entry::safe("pane_pipe_pid", format_cb_pane_pipe_pid),
     format_table_entry::safe("pane_private_modes", format_cb_pane_private_modes),
+    format_table_entry::safe("pane_program_kind", format_cb_pane_program_kind),
+    format_table_entry::safe("pane_program_message", format_cb_pane_program_message),
+    format_table_entry::safe("pane_program_name", format_cb_pane_program_name),
+    format_table_entry::safe("pane_program_state", format_cb_pane_program_state),
     format_table_entry::safe("pane_right", format_cb_pane_right),
     format_table_entry::safe("pane_search_string", format_cb_pane_search_string),
     format_table_entry::safe("pane_start_command", format_cb_start_command),
@@ -3214,6 +3337,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_unseen_changes", format_cb_pane_unseen_changes),
     format_table_entry::safe("pane_unzoomed_height", format_cb_pane_unzoomed_height),
     format_table_entry::safe("pane_unzoomed_width", format_cb_pane_unzoomed_width),
+    format_table_entry::safe("pane_visible", format_cb_pane_visible),
     format_table_entry::safe("pane_width", format_cb_pane_width),
     format_table_entry::safe("pane_x", format_cb_pane_x),
     format_table_entry::safe("pane_y", format_cb_pane_y),
@@ -3256,7 +3380,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("session_silence_flag", format_cb_session_silence_flag),
     format_table_entry::safe("session_stack", format_cb_session_stack),
     format_table_entry::safe("session_windows", format_cb_session_windows),
-    format_table_entry::safe("sixel_support", format_cb_sixel_support),
+    format_table_entry::safe("sixel_support", format_cb_image_support),
     format_table_entry::safe("socket_path", format_cb_socket_path),
     format_table_entry::safe("start_time", format_cb_start_time),
     format_table_entry::safe(
@@ -3527,8 +3651,8 @@ pub(crate) fn pretty_time(t: time_t, seconds: bool) -> Vec<u8> {
         // Older than that.
         b"%h%y"
     };
-    // The buffer of C has 9 bytes.
-    strftime_bytes(format, &tm, 9).unwrap_or_default()
+    // The buffer of C has 64 bytes: month names can be long.
+    strftime_bytes(format, &tm, 64).unwrap_or_default()
 }
 
 /// The text for a time `t` seen from `now`: at most two units (days and hours, hours and minutes,
@@ -3630,19 +3754,27 @@ impl OptionsSource {
     /// Set `gc` to the default cell with the style option `name` of these options on it
     /// (`style_apply`), and give `true`. The style expands its formats with `ft`. It gives `false`
     /// and leaves `gc` as it is if the object is not in its table.
+    pub(crate) fn style_apply(self, gc: &mut grid_cell, name: &CStr, ft: &mut FormatTree) -> bool {
+        self.style_apply_dim(gc, name, ft).is_some()
+    }
+
+    /// `style_apply` that also gives the dim percentage of the style.
     #[expect(
         clippy::needless_pass_by_ref_mut,
         reason = "the callers in other files hold the tree mutably"
     )]
-    pub(crate) fn style_apply(self, gc: &mut grid_cell, name: &CStr, ft: &mut FormatTree) -> bool {
+    pub(crate) fn style_apply_dim(
+        self,
+        gc: &mut grid_cell,
+        name: &CStr,
+        ft: &mut FormatTree,
+    ) -> Option<u32> {
         let name = name.to_string_lossy();
         // The options are read first, and the style is expanded after the read.
-        let Some(sy) = options_style(self.owner(), &name, Some(ft.tree())) else {
-            return false;
-        };
+        let sy = options_style(self.owner(), &name, Some(ft.tree()))?.unwrap_or(STYLE_DEFAULT);
         *gc = GRID_DEFAULT_CELL;
-        style_add_style(gc, &sy.unwrap_or(STYLE_DEFAULT));
-        true
+        style_add_style(gc, &sy);
+        Some(sy.dim as u32)
     }
 }
 
@@ -4722,9 +4854,14 @@ fn format_build_modifiers(
 /// Match using the fuzzy matcher: "1" or "0", or with positions the comma separated columns of the
 /// matched characters ("" for no match).
 fn format_match_fuzzy(pattern: &[u8], text: &[u8], positions: bool) -> Vec<u8> {
-    // Bytes that are not UTF-8 are not drawn and have no width.
-    let drawn: String = text.utf8_chunks().map(|chunk| chunk.valid()).collect();
-    let width = format_width(drawn.as_bytes()).max(1);
+    // The width matters for the positions only.
+    let width = if positions {
+        // Bytes that are not UTF-8 are not drawn and have no width.
+        let drawn: String = text.utf8_chunks().map(|chunk| chunk.valid()).collect();
+        format_width(drawn.as_bytes()).max(1)
+    } else {
+        1
+    };
 
     let value = match fuzzy_match(pattern, text, width) {
         None if positions => String::new(),
@@ -5282,6 +5419,12 @@ where
 /// the operator, the flags (`f` for floating point numbers) and the number of digits after the
 /// point. The text is the two numbers with a `,` between them. None if the text or an argument is
 /// not valid.
+/// Truncate a value to an integer: none if it is NaN or does not fit in an i64.
+fn format_truncate_integer(v: f64) -> Option<f64> {
+    // i64::MAX as f64 is 2^63, which does not fit; -2^63 does.
+    (v >= i64::MIN as f64 && v < i64::MAX as f64).then_some((v as i64) as f64)
+}
+
 fn format_replace_expression(
     mexp: &FormatModifier,
     es: &mut format_expand_state,
@@ -5379,8 +5522,18 @@ fn format_replace_expression(
     }
 
     if !use_fp {
-        mleft = (mleft as c_longlong) as f64;
-        mright = (mright as c_longlong) as f64;
+        let (Some(left), Some(right)) = (
+            format_truncate_integer(mleft),
+            format_truncate_integer(mright),
+        ) else {
+            format_log!(
+                es,
+                "format_replace_expression",
+                "expression side is out of range"
+            );
+            return None;
+        };
+        (mleft, mright) = (left, right);
     }
     // Like printf, a negative precision means the default of 6 digits.
     let prec = if prec < 0 { 6 } else { prec as usize };
@@ -5413,11 +5566,19 @@ fn format_replace_expression(
         Operator::LessThanEqual => (mleft <= mright) as i32 as f64,
     };
 
-    let value = if use_fp {
-        format!("{result:.prec$}")
+    let result = if use_fp {
+        result
+    } else if let Some(result) = format_truncate_integer(result) {
+        result
     } else {
-        format!("{:.*}", prec, (result as c_longlong) as f64)
+        format_log!(
+            es,
+            "format_replace_expression",
+            "expression result is out of range"
+        );
+        return None;
     };
+    let value = format!("{result:.prec$}");
     format_log!(
         es,
         "format_replace_expression",

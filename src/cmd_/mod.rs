@@ -276,7 +276,8 @@ pub static CMD_TABLE: [&cmd_entry; 96] = [
 pub struct cmd {
     pub entry: &'static cmd_entry,
     pub args: args,
-    pub group: u32,
+    /// The first command of a sequence of its list: an error skips the rest of one sequence.
+    pub starts_sequence: bool,
     /// The name of the file the command was read from.
     pub file: Option<Rc<[u8]>>,
     pub line: u32,
@@ -306,7 +307,7 @@ impl cmd {
         cmd {
             entry: self.entry,
             args,
-            group: 0,
+            starts_sequence: self.starts_sequence,
             file: self.file.clone(),
             line: self.line,
             parse_flags: cmd_parse_input_flags::empty(),
@@ -317,12 +318,8 @@ impl cmd {
 /// List of commands. A list is built as an owned value, then shared as an `Rc` that holds the
 /// references; nobody changes it after it is shared.
 pub struct cmd_list {
-    pub group: u32,
     pub cmds: Vec<cmd>,
 }
-
-/// Next group number for new command list.
-static CMD_LIST_NEXT_GROUP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// An argument vector that does not pack or unpack.
 #[derive(Debug, Eq, PartialEq)]
@@ -496,7 +493,7 @@ pub fn cmd_parse(
     Ok(cmd {
         entry,
         args,
-        group: 0,
+        starts_sequence: false,
         file: file.map(Rc::from),
         line,
         parse_flags,
@@ -504,43 +501,38 @@ pub fn cmd_parse(
 }
 
 pub fn cmd_list_new() -> cmd_list {
-    let group = CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-    cmd_list {
-        group,
-        cmds: Vec::new(),
-    }
+    cmd_list { cmds: Vec::new() }
 }
 
 pub const CMD_LIST_PRINT_ESCAPED: c_int = 0x1;
-pub const CMD_LIST_PRINT_NO_GROUPS: c_int = 0x2;
+pub const CMD_LIST_PRINT_ONESEQUENCE: c_int = 0x2;
 
 impl cmd_list {
-    /// Add a command at the end, in the group of the list.
-    pub fn append(&mut self, mut cmd: cmd) {
-        cmd.group = self.group;
+    /// Add a command at the end.
+    pub fn append(&mut self, cmd: cmd) {
         self.cmds.push(cmd);
     }
 
-    /// Move all the commands of `from` to the end, in the group of the list.
+    /// Move all the commands of `from` to the end, into the sequence that is there.
     pub fn append_all(&mut self, from: &mut cmd_list) {
         for cmd in &mut from.cmds {
-            cmd.group = self.group;
+            cmd.starts_sequence = false;
         }
         self.cmds.append(&mut from.cmds);
     }
 
-    /// Move all the commands of `from` to the end (they keep their groups), then start a new
-    /// group.
+    /// Move all the commands of `from` to the end, as a sequence of their own.
     pub fn move_from(&mut self, from: &mut cmd_list) {
+        if let Some(first) = from.cmds.first_mut() {
+            first.starts_sequence = true;
+        }
         self.cmds.append(&mut from.cmds);
-        self.group = CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The text of the list: the commands, one group after the other.
+    /// The text of the list: the commands, one sequence after the other.
     pub fn print(&self, flags: c_int) -> Vec<u8> {
         let escaped = flags & CMD_LIST_PRINT_ESCAPED;
-        let no_groups = flags & CMD_LIST_PRINT_NO_GROUPS;
+        let one_sequence = flags & CMD_LIST_PRINT_ONESEQUENCE;
 
         let single_separator: &[u8] = if escaped != 0 { b" \\; " } else { b" ; " };
         let double_separator: &[u8] = if escaped != 0 { b" \\;\\; " } else { b" ;; " };
@@ -550,7 +542,7 @@ impl cmd_list {
             buf.extend_from_slice(&cmd.print());
 
             if let Some(next) = self.cmds.get(i + 1) {
-                buf.extend_from_slice(if no_groups == 0 && cmd.group != next.group {
+                buf.extend_from_slice(if one_sequence == 0 && next.starts_sequence {
                     double_separator
                 } else {
                     single_separator
@@ -573,18 +565,11 @@ impl cmd_list {
 
 /// Copy a list, and put the arguments of the command in the strings of its commands.
 pub fn cmd_list_copy(cmdlist: &cmd_list, argv: &[&[u8]]) -> cmd_list {
-    let mut group: u32 = cmdlist.group;
     log_debug!("{}: {}", "cmd_list_copy", _b(&cmdlist.print(0)));
 
     let mut new_cmdlist = cmd_list_new();
     for cmd in &cmdlist.cmds {
-        if cmd.group != group {
-            new_cmdlist.group =
-                CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            group = cmd.group;
-        }
-        let new_cmd = cmd.copy(argv);
-        new_cmdlist.append(new_cmd);
+        new_cmdlist.append(cmd.copy(argv));
     }
 
     log_debug!("{}: {}", "cmd_list_copy", _b(&new_cmdlist.print(0)));
@@ -594,15 +579,15 @@ pub fn cmd_list_copy(cmdlist: &cmd_list, argv: &[&[u8]]) -> cmd_list {
 
 /// The place of a mouse event in a pane that has the offsets `xoff` and `yoff` and the size `sx`
 /// and `sy`: the column and the line in the pane, or none if the event is not in the pane. The
-/// last event is the one before it (`last`). The window area starts after the sidebar; a drag that
-/// goes into it stays at the left edge.
+/// last event is the one before it (`last`). The window area starts after a side status line at
+/// the left edge and after the sidebar; a drag that goes into the sidebar stays at the left edge.
 fn mouse_at_in(
     (xoff, yoff, sx, sy): (i32, i32, u32, u32),
     m: &mouse_event,
     last: bool,
 ) -> Option<(u32, u32)> {
     // C `u_int` sums, which wrap.
-    let x = if last { m.lx } else { m.x }
+    let mut x = if last { m.lx } else { m.x }
         .saturating_sub(m.sidebar)
         .wrapping_add(m.ox);
     let mut y = if last { m.ly } else { m.y }.wrapping_add(m.oy);
@@ -616,6 +601,9 @@ fn mouse_at_in(
 
     if m.statusat == 0 && y >= m.statuslines {
         y -= m.statuslines;
+    }
+    if m.sideat == 0 && x >= m.sidewidth {
+        x -= m.sidewidth;
     }
 
     // The offsets are signed and may be negative; the positions are not.
@@ -1045,6 +1033,8 @@ mod test {
             statusat,
             statuslines: 1,
             sidebar: 0,
+            sideat: -1,
+            sidewidth: 0,
             x,
             y,
             b: 0,

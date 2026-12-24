@@ -29,7 +29,10 @@ pub struct screen_sel {
     pub ex: u32,
     pub ey: u32,
 
+    /// The first column of the screen that can be selected (the line numbers are left of it).
     pub clipx: u32,
+    /// The column of the selection that is shown at `clipx`.
+    pub offx: u32,
 
     pub cell: grid_cell,
 }
@@ -113,11 +116,6 @@ pub fn screen_new(sx: u32, sy: u32, hlimit: u32) -> screen {
         tabs: None,
         sel: None,
 
-        #[cfg(feature = "sixel")]
-        images: None,
-        #[cfg(feature = "sixel")]
-        saved_images: None,
-
         write_list: None,
 
         hyperlinks: None,
@@ -159,10 +157,6 @@ impl Default for screen {
             saved_flags: 0,
             tabs: None,
             sel: None,
-            #[cfg(feature = "sixel")]
-            images: None,
-            #[cfg(feature = "sixel")]
-            saved_images: None,
             write_list: None,
             hyperlinks: None,
             progress_bar: progress_bar {
@@ -196,14 +190,14 @@ pub fn screen_reinit(s: &mut screen) {
     screen_reset_tabs(s);
 
     let (hsize, sy) = (s.grid().hsize, s.grid().sy);
+    // A clear keeps the Kitty images; a reset does not.
+    #[cfg(feature = "images")]
+    grid_free_images(s.grid_mut(), hsize as usize..(hsize + sy) as usize);
     grid_clear_lines(s.grid_mut(), hsize, sy, 8);
 
     screen_clear_selection(s);
     s.titles = None;
     screen_set_progress_bar(s, progress_bar_state::PROGRESS_BAR_HIDDEN, 0);
-
-    #[cfg(feature = "sixel")]
-    crate::image_::image_free_all(&mut s.images);
 
     screen_reset_hyperlinks(s);
 }
@@ -237,14 +231,6 @@ pub fn screen_free(s: &mut screen) {
         hyperlinks_free(hl);
     }
     s.titles = None;
-
-    // Images saved when entering the alternate screen stay in the store: move them back so
-    // they are freed here.
-    #[cfg(feature = "sixel")]
-    {
-        crate::image_::image_concat(&mut s.images, &mut s.saved_images);
-        crate::image_::image_free_all(&mut s.images);
-    }
 }
 
 /// Reset tabs to default, eight spaces apart.
@@ -304,6 +290,31 @@ pub fn screen_set_default_cursor(s: &mut screen, owner: OptionsOwner) {
     if let Some(cursor) = screen_default_cursor(owner) {
         screen_apply_default_cursor(s, cursor);
     }
+}
+
+/// The cursor of copy mode and view mode: the default cursor of the global window options, then
+/// `copy-mode-cursor-colour` and `copy-mode-cursor-style` of the window. None if the window is gone.
+pub fn screen_copy_cursor(window: WindowId) -> Option<DefaultCursor> {
+    let mut cursor = screen_default_cursor(OptionsOwner::GlobalWindow)?;
+    let owner = OptionsOwner::Window(window);
+    let (colour, style) = options_read(&[owner], |sets| {
+        (
+            !sets[0].string("copy-mode-cursor-colour").is_empty(),
+            options_get_number___::<i32>(sets[0], "copy-mode-cursor-style"),
+        )
+    })?;
+    if colour {
+        let ft = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
+        let sy = options_style(owner, "copy-mode-cursor-colour", Some(ft.tree()))?;
+        let mut gc = GRID_DEFAULT_CELL;
+        style_add_style(&mut gc, &sy.unwrap_or(STYLE_DEFAULT));
+        cursor.colour = gc.fg;
+    }
+    // The first choice is "inherit": the others are those of cursor-style.
+    if style != 0 {
+        cursor.style = style - 1;
+    }
+    Some(cursor)
 }
 
 /// Set screen cursor style and mode.
@@ -435,6 +446,10 @@ pub fn screen_resize_cursor(
     let sx = if sx < 1 { 1 } else { sx };
     let sy = if sy < 1 { 1 } else { sy };
 
+    if sx != s.grid().sx || sy != s.grid().sy {
+        let gd = s.grid_mut();
+        gd.resize_generation = gd.resize_generation.wrapping_add(1);
+    }
     if sx != s.grid().sx {
         s.grid_mut().sx = sx;
         screen_reset_tabs(s);
@@ -445,9 +460,6 @@ pub fn screen_resize_cursor(
     if sy != s.grid().sy {
         screen_resize_y(s, sy, eat_empty, &mut cy);
     }
-
-    #[cfg(feature = "sixel")]
-    crate::image_::image_free_all(&mut s.images);
 
     if reflow {
         screen_reflow(s, sx, &mut cx, &mut cy, cursor);
@@ -509,6 +521,11 @@ fn screen_resize_y(s: &mut screen, sy: u32, eat_empty: bool, cy: &mut u32) {
                 if available > needed {
                     available = needed;
                 }
+                // All images of the lines that go, also those that a clear keeps.
+                #[cfg(feature = "images")]
+                for i in oldy - available..oldy {
+                    crate::image_grid::image_grid_free_line(gd, gd.hsize + i);
+                }
                 grid_view_delete_lines(gd, oldy - available, available, 8);
             }
             needed -= available;
@@ -521,6 +538,7 @@ fn screen_resize_y(s: &mut screen, sy: u32, eat_empty: bool, cy: &mut u32) {
         if gd.flags & GRID_HISTORY != 0 {
             gd.hscrolled += needed;
             gd.hsize += needed;
+            grid_compact_history(gd, needed);
         } else if needed > 0 && available > 0 {
             if available > needed {
                 available = needed;
@@ -575,10 +593,10 @@ pub fn screen_set_selection(
     ex: u32,
     ey: u32,
     rectangle: u32,
-    clipx: u32,
     modekeys: modekey,
     gc: &grid_cell,
 ) {
+    let (clipx, offx) = s.sel.as_deref().map_or((0, 0), |sel| (sel.clipx, sel.offx));
     let new = screen_sel {
         hidden: 0,
         rectangle: rectangle as i32,
@@ -588,11 +606,20 @@ pub fn screen_set_selection(
         ex,
         ey,
         clipx,
+        offx,
         cell: *gc,
     };
     match s.sel.as_deref_mut() {
         Some(sel) => *sel = new,
         None => s.sel = Some(Box::new(new)),
+    }
+}
+
+/// Say where the selection is shown: its column `offx` is at the column `clipx` of the screen.
+pub fn screen_set_selection_offset(s: &mut screen, clipx: u32, offx: u32) {
+    if let Some(sel) = s.sel.as_deref_mut() {
+        sel.clipx = clipx;
+        sel.offx = offx;
     }
 }
 
@@ -621,6 +648,7 @@ pub fn screen_check_selection(s: &screen, px: u32, py: u32) -> bool {
     if px < sel.clipx {
         return false;
     }
+    let px = px - sel.clipx + sel.offx;
 
     if sel.rectangle != 0 {
         match sel.sy.cmp(&sel.ey) {
@@ -817,9 +845,9 @@ pub fn screen_alternate_on(s: &mut screen, gc: &grid_cell, cursor: bool) -> bool
     }
     s.saved_cell = *gc;
 
-    #[cfg(feature = "sixel")]
-    crate::image_::image_concat(&mut s.saved_images, &mut s.images);
-
+    // The images are on the saved grid; a clear would keep the Kitty ones here too.
+    #[cfg(feature = "images")]
+    grid_free_images(s.grid_mut(), hsize as usize..(hsize + sy) as usize);
     grid_view_clear(s.grid_mut(), 0, 0, sx, sy, 8);
 
     s.saved_flags = s.grid().flags;
@@ -863,6 +891,9 @@ pub fn screen_alternate_off(s: &mut screen, gc: Option<&mut grid_cell>, cursor: 
         return false;
     }
 
+    // Clamp the cursor to the current screen size.
+    s.cy = s.cy.min(s.grid().sy - 1);
+
     // Restore the saved grid.
     let hsize = s.grid().hsize;
     // The screen is in the alternate screen here, so it has a saved grid.
@@ -880,12 +911,6 @@ pub fn screen_alternate_off(s: &mut screen, gc: Option<&mut grid_cell>, cursor: 
 
     if let Some(saved) = s.saved_grid.take() {
         grid_destroy(saved);
-    }
-
-    #[cfg(feature = "sixel")]
-    {
-        crate::image_::image_free_all(&mut s.images);
-        crate::image_::image_concat(&mut s.images, &mut s.saved_images);
     }
 
     if s.cx > s.grid().sx - 1 {
@@ -1015,12 +1040,12 @@ mod tests {
         assert!(screen_set_path(&mut s, b"/p", false));
         screen_push_title(&mut s);
         let gc = GRID_DEFAULT_CELL;
-        screen_set_selection(&mut s, 1, 2, 3, 4, 1, 0, modekey::MODEKEY_VI, &gc);
+        screen_set_selection(&mut s, 1, 2, 3, 4, 1, modekey::MODEKEY_VI, &gc);
         assert!(s.sel.is_some());
         screen_hide_selection(&mut s);
         assert_eq!(s.sel.as_ref().map(|sel| sel.hidden), Some(1));
         // A new selection shows the selection again.
-        screen_set_selection(&mut s, 5, 6, 7, 8, 0, 0, modekey::MODEKEY_VI, &gc);
+        screen_set_selection(&mut s, 5, 6, 7, 8, 0, modekey::MODEKEY_VI, &gc);
         let sel = s.sel.as_ref().unwrap();
         assert_eq!(
             (sel.hidden, sel.rectangle, sel.sx, sel.sy, sel.ex, sel.ey),
@@ -1065,10 +1090,10 @@ mod tests {
             ex,
             ey,
             rectangle,
-            clipx,
             modekeys,
             &GRID_DEFAULT_CELL,
         );
+        screen_set_selection_offset(&mut s, clipx, 0);
         s
     }
 
@@ -1129,6 +1154,10 @@ mod tests {
         // The cells before clipx are out, and a hidden selection has no cell.
         let mut s = selection_screen(0, 1, 9, 1, 0, 4, VI);
         assert_eq!(selected_columns(&s, 1), "....xxxxxx");
+        // The column offx of the selection is at clipx.
+        screen_set_selection(&mut s, 8, 1, 9, 1, 0, VI, &GRID_DEFAULT_CELL);
+        screen_set_selection_offset(&mut s, 4, 6);
+        assert_eq!(selected_columns(&s, 1), "......xx..");
         screen_hide_selection(&mut s);
         assert_eq!(selected_columns(&s, 1), "..........");
         screen_clear_selection(&mut s);
@@ -1173,10 +1202,10 @@ mod tests {
         assert_eq!(s.title(), b"a#(b)");
 
         assert!(screen_set_path(&mut s, b"/tmp/a\\b\0c", false));
-        assert_eq!(s.path(), Some(&b"/tmp/a\\\\b"[..]));
+        assert_eq!(s.path(), Some(&b"/tmp/a\\b"[..]));
         assert!(!screen_set_path(&mut s, b"\xff", false));
-        assert_eq!(s.path(), Some(&b"/tmp/a\\\\b"[..]));
-        assert_eq!(s.path().unwrap_or_default(), b"/tmp/a\\\\b");
+        assert_eq!(s.path(), Some(&b"/tmp/a\\b"[..]));
+        assert_eq!(s.path().unwrap_or_default(), b"/tmp/a\\b");
     }
 
     // The stack gives the titles back newest first, keeps ten, and a pop on an empty stack does

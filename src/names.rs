@@ -278,8 +278,8 @@ mod tests {
         assert_eq!(parse_window_name(b"trail~~"), "trail~~");
         // The two bytes of the last character go, and the name is what is left.
         assert_eq!(parse_window_name("caf\u{e9}".as_bytes()), "caf");
-        // The first byte stays, and clean_name gives no name for a tab.
-        assert_eq!(parse_window_name(b"\t"), "");
+        // The first byte stays, and clean_name escapes a tab.
+        assert_eq!(parse_window_name(b"\t"), "\\t");
     }
 
     #[test]

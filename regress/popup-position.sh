@@ -1,6 +1,9 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: display-popup is a pane after tmux 3.8, so it is placed and sized in the window, not on the client.
+#
 # display-popup: the place and size of the popup on the screen of the client.
+# The window has 23 lines: the status line is not part of it.
 # -x and -y are a number, a percentage or a format, or one of C (the centre),
 # R (the right), P (the pane), M (the mouse), W (the window) and S (the status
 # line); a popup that does not fit in the client is moved in, and -y is the
@@ -133,10 +136,10 @@ pop "row=0 col=10 width=20 height=5" -x 10 -y 0 -w 20 -h 5
 pop "row=0 col=10 width=20 height=5" -x 10 -y 2 -w 20 -h 5
 pop "row=5 col=10 width=20 height=5" -x 10 -y 10 -w 20 -h 5
 pop "row=14 col=10 width=20 height=5" -x 10 -y 19 -w 20 -h 5
-pop "row=19 col=10 width=20 height=5" -x 10 -y 24 -w 20 -h 5
-pop "row=19 col=10 width=20 height=5" -x 10 -y 100 -w 20 -h 5
+pop "row=18 col=10 width=20 height=5" -x 10 -y 24 -w 20 -h 5
+pop "row=18 col=10 width=20 height=5" -x 10 -y 100 -w 20 -h 5
 pop "row=0 col=10 width=20 height=5" -x 10 -y -1 -w 20 -h 5
-pop "row=19 col=10 width=20 height=5" -x 10 -y 50% -w 20 -h 5
+pop "row=18 col=10 width=20 height=5" -x 10 -y 50% -w 20 -h 5
 pop "row=7 col=10 width=20 height=5" -x 10 -y '#{pane_top}' -w 20 -h 5
 pop "row=0 col=10 width=20 height=5" -x 10 -y abc -w 20 -h 5
 
@@ -156,15 +159,15 @@ pop "none" -x 5 -y 3 -w 20 -h 1
 pop "none" -x 5 -y 3 -w 20 -h 2
 pop "row=0 col=5 width=20 height=3" -x 5 -y 3 -w 20 -h 3
 pop "row=0 col=5 width=20 height=10" -x 5 -y 3 -w 20 -h 10
-pop "row=0 col=5 width=20 height=12" -x 5 -y 3 -w 20 -h 50%
-pop "row=0 col=5 width=20 height=24" -x 5 -y 3 -w 20 -h 100%
+pop "row=0 col=5 width=20 height=11" -x 5 -y 3 -w 20 -h 50%
+pop "row=0 col=5 width=20 height=23" -x 5 -y 3 -w 20 -h 100%
 pop "error: height too large" -x 5 -y 3 -w 20 -h 200
 pop "error: height too small" -x 5 -y 3 -w 20 -h 0
 pop "error: height too small" -x 5 -y 3 -w 20 -h -5
 pop "error: height invalid" -x 5 -y 3 -w 20 -h abc
 
 # The defaults, and the forms together.
-pop "row=5 col=19 width=40 height=12"
+pop "row=5 col=19 width=40 height=11"
 pop "row=7 col=24 width=30 height=8" -w 30 -h 8
 pop "row=7 col=24 width=30 height=8" -x C -y C -w 30 -h 8
 pop "row=15 col=50 width=30 height=8" -x R -y S -w 30 -h 8

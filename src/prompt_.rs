@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::rc::Rc;
 
@@ -81,6 +82,7 @@ mod code {
     pub const X_UPPER: u64 = 'X' as u64;
 
     pub const TAB: u64 = b'\x09' as u64;
+    pub const KEYC_BTAB: u64 = keyc::KEYC_BTAB as u64;
     pub const KEYC_HOME: u64 = keyc::KEYC_HOME as u64;
     pub const KEYC_END: u64 = keyc::KEYC_END as u64;
     pub const KEYC_UP: u64 = keyc::KEYC_UP as u64;
@@ -131,6 +133,9 @@ mod code {
 
 /// What to create a prompt from. The strings end at their first NUL byte, as C strings do.
 pub struct prompt_create_data {
+    /// The client of a prompt of the status line, for its formats. A prompt of a pane or of a
+    /// mode is shared: it has none.
+    pub client: Option<ClientId>,
     /// The target of the prompt (none: no target).
     pub fs: Option<cmd_find_state>,
     pub prompt: Vec<u8>,
@@ -149,6 +154,7 @@ pub struct prompt_create_data {
     pub cmode: mode_flag,
     pub command_cmode: mode_flag,
     pub message_format: Vec<u8>,
+    pub completion_format: Vec<u8>,
     pub keys: modekey,
     pub word_separators: Vec<u8>,
 
@@ -160,6 +166,7 @@ pub struct prompt_create_data {
 impl prompt_create_data {
     pub fn new() -> Self {
         Self {
+            client: None,
             fs: None,
             prompt: Vec::new(),
             input: Vec::new(),
@@ -176,6 +183,7 @@ impl prompt_create_data {
             cmode: mode_flag::empty(),
             command_cmode: mode_flag::empty(),
             message_format: Vec::new(),
+            completion_format: Vec::new(),
             keys: modekey::MODEKEY_EMACS,
             word_separators: Vec::new(),
             handler: None,
@@ -200,8 +208,6 @@ pub trait PromptHandler {
 /// Where a prompt draws to: a writer that has a screen and a cursor (`ScreenWriter`, or a context
 /// that a caller holds as a pointer).
 pub trait PromptCanvas {
-    /// The column of the cursor of the screen.
-    fn cursor_x(&self) -> u32;
     /// Set the cursor style, the mode flags and the cursor colour that the screen has by default.
     fn set_default_cursor(&mut self, cstyle: screen_cursor_style, mode: mode_flag, ccolour: i32);
     /// Move the cursor to a column and a line of the screen.
@@ -216,6 +222,8 @@ pub trait PromptCanvas {
 
 #[derive(Clone)]
 pub struct prompt {
+    /// The client of the formats (see `prompt_create_data`); it can be gone.
+    client: Option<ClientId>,
     string: CString,
     buffer: Vec<utf8_data>,
     state: cmd_find_state,
@@ -247,8 +255,20 @@ pub struct prompt {
     hindex: [u32; PROMPT_NTYPES as usize],
     copied: Option<Vec<utf8_data>>,
 
-    complete_list: Vec<Vec<u8>>,
-    complete_display: Option<Vec<u8>>,
+    completion_format: CString,
+    complete_list: Vec<Completion>,
+    /// The item of the buffer where the word of the matches starts.
+    complete_offset: usize,
+    /// The selected match, one more than its place in the list, or 0 for none.
+    complete_index: u32,
+}
+
+/// A match of a completion, and how it is shown.
+#[derive(Clone)]
+struct Completion {
+    word: Vec<u8>,
+    /// The word as `prompt-completion-format` shows it, and its width: not selected, selected.
+    labels: [(Vec<u8>, u32); 2],
 }
 
 /// Get prompt flags as a string.
@@ -308,7 +328,16 @@ fn buffer_bytes(buffer: &[utf8_data]) -> Vec<u8> {
 
 /// The width of the first `n` items.
 fn buffer_width(buffer: &[utf8_data], n: usize) -> u32 {
-    buffer.iter().take(n).map(|ud| u32::from(ud.width)).sum()
+    let mut rest = &buffer[..n.min(buffer.len())];
+    let mut width = 0;
+    loop {
+        let (used, cell) = utf8_cellwidth(rest);
+        if used == 0 {
+            return width;
+        }
+        width += cell;
+        rest = &rest[used..];
+    }
 }
 
 /// The text and the width of an item. The C code reads the item after the end of the buffer (the
@@ -387,18 +416,24 @@ fn parse_paste(data: &[u8]) -> Vec<utf8_data> {
     out
 }
 
-/// Find the longest prefix of the names.
-fn complete_prefix(list: &[Vec<u8>]) -> Vec<u8> {
+/// Find the longest prefix of the names, which all start with the word of `len` bytes. It ends
+/// at a whole UTF-8 character.
+fn complete_prefix(list: &[Vec<u8>], len: usize) -> Vec<u8> {
     let Some(first) = list.first() else {
         return Vec::new();
     };
     let mut prefix_len = first.len();
     for item in &list[1..] {
-        let common = first.iter().zip(item).take_while(|(a, b)| a == b).count();
-        prefix_len = prefix_len.min(common);
+        let common = first[..prefix_len]
+            .iter()
+            .zip(item)
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix_len = common;
+        while prefix_len > len && first.get(prefix_len).is_some_and(|b| b & 0xc0 == 0x80) {
+            prefix_len -= 1;
+        }
     }
-
-    // The common bytes can end inside a UTF-8 character: they are cut as they are, as C does.
     first[..prefix_len].to_vec()
 }
 
@@ -410,8 +445,9 @@ fn complete_add(list: &mut Vec<Vec<u8>>, s: &[u8]) {
 }
 
 /// Build the list of the commands (the names in the table and the command aliases) that start
-/// with the word. A command alias is its name up to the "=".
-fn complete_commands(s: &[u8], aliases: &[&[u8]]) -> Vec<Vec<u8>> {
+/// with the word. A command alias is its name up to the "=". Not at the start of the prompt,
+/// option names and layout names are in the list too.
+fn complete_commands(s: &[u8], aliases: &[&[u8]], at_start: bool) -> Vec<Vec<u8>> {
     let mut list = Vec::new();
     for cmdent in CMD_TABLE {
         if cmdent.name.as_bytes().starts_with(s) {
@@ -427,8 +463,28 @@ fn complete_commands(s: &[u8], aliases: &[&[u8]]) -> Vec<Vec<u8>> {
         }
         complete_add(&mut list, &value[..valuelen]);
     }
+    if at_start {
+        return list;
+    }
+    let options = OPTIONS_TABLE.iter().map(|oe| oe.name);
+    for name in options.chain(COMPLETE_LAYOUTS) {
+        if name.as_bytes().starts_with(s) {
+            complete_add(&mut list, name.as_bytes());
+        }
+    }
     list
 }
+
+/// The layout names that the completion knows.
+const COMPLETE_LAYOUTS: [&str; 7] = [
+    "even-horizontal",
+    "even-vertical",
+    "main-horizontal",
+    "main-horizontal-mirrored",
+    "main-vertical",
+    "main-vertical-mirrored",
+    "tiled",
+];
 
 /// The keys that the insert mode of vi takes as the keys of emacs.
 const INSERT_MODE_KEYS: [key_code; 26] = [
@@ -543,53 +599,113 @@ impl prompt {
     /// Drop any inline completion matches.
     fn clear_complete(&mut self) {
         self.complete_list.clear();
-        self.complete_display = None;
+        self.complete_index = 0;
     }
 
-    /// Store the match list for inline display and build the string that is drawn after the
-    /// text: a leading space, then the matches separated by spaces.
-    fn store_complete(&mut self, list: Vec<Vec<u8>>) {
-        self.complete_display = Some(
-            list.iter()
-                .flat_map(|s| [b" ", s.as_slice()].concat())
-                .collect(),
-        );
-        self.complete_list = list;
+    /// The label of the match at `i`, as it shows with the present selection.
+    fn complete_label(&self, i: usize) -> &(Vec<u8>, u32) {
+        &self.complete_list[i].labels[usize::from(self.complete_index as usize == i + 1)]
     }
 
-    /// Complete the word. Returns the text to insert when a unique match or a longer common prefix
-    /// is available. Otherwise it stores the match list for inline display (and returns None) or
-    /// returns None if there is nothing to do.
-    fn complete(&mut self, word: &[u8], offset: usize, aliases: &[&[u8]]) -> Option<Vec<u8>> {
-        if self.type_ != prompt_type::PROMPT_TYPE_COMMAND || offset != 0 || word.is_empty() {
-            return None;
+    /// Select the next match that has a label, or the one before, and wrap at the ends.
+    fn cycle_complete(&mut self, backwards: bool) {
+        let size = self.complete_list.len() as u32;
+        let mut i = self.complete_index;
+        for _ in 0..size {
+            i = match (backwards, i) {
+                (true, 0 | 1) => size,
+                (true, i) => i - 1,
+                (false, i) if i == size => 1,
+                (false, i) => i + 1,
+            };
+            if self.complete_list[i as usize - 1].labels[1].1 != 0 {
+                self.complete_index = i;
+                break;
+            }
         }
+    }
 
-        let mut list = complete_commands(word, aliases);
+    /// Insert the stored match at `i` in place of the word, and close the list.
+    fn accept_complete(&mut self, i: usize) {
+        let Some(m) = self.complete_list.get(i) else {
+            return;
+        };
+        let replace = [m.word.as_slice(), b" "].concat();
+        let last = self.index.min(self.buffer.len());
+        self.replace_word(self.complete_offset.min(last), last, &replace);
+        self.clear_complete();
+    }
+
+    /// Replace the items from `first` to `last` (not with it) with `word`, one item for each
+    /// character, and put the cursor after it.
+    fn replace_word(&mut self, first: usize, last: usize, word: &[u8]) {
+        let word = buffer_from(word);
+        self.index = first + word.len();
+        self.buffer.splice(first..last, word);
+    }
+
+    /// Format and store the matches of the word `prefix`, for drawing and selection.
+    fn store_complete(&mut self, list: Vec<Vec<u8>>, prefix: &[u8]) {
+        let mut ft = prompt_format_tree(self);
+        ft.add_bytes("completion_prefix", prefix);
+        let format = self.completion_format.to_bytes();
+        let matches: Vec<Completion> = list
+            .into_iter()
+            .map(|word| {
+                ft.add_bytes(
+                    "completion_suffix",
+                    word.get(prefix.len()..).unwrap_or_default(),
+                );
+                let labels = [b"0", b"1"].map(|selected| {
+                    ft.add_bytes("is_selected", selected);
+                    let label = ft.expand(format);
+                    let width = format_width(&label);
+                    (label, width)
+                });
+                Completion { word, labels }
+            })
+            .collect();
+        self.complete_list = matches;
+    }
+
+    /// Complete the word at the cursor: insert a unique match or the common start of the matches,
+    /// and with several matches and the cursor at the end, keep them for the inline list. True if
+    /// the text changed.
+    fn complete(&mut self, aliases: &[&[u8]]) -> bool {
+        if self.type_ != prompt_type::PROMPT_TYPE_COMMAND {
+            return false;
+        }
+        let at_end = self.index == self.buffer.len();
+        let Some((first, last)) = self.word_bounds() else {
+            return false;
+        };
+        let Some(word) = self.word_text(first, last).filter(|word| !word.is_empty()) else {
+            return false;
+        };
+
+        let mut list = complete_commands(&word, aliases, first == 0);
         if list.is_empty() {
-            return None;
+            return false;
         }
         list.sort();
         for (i, name) in list.iter().enumerate() {
             log_debug!("complete {}: {}", i, String::from_utf8_lossy(name));
         }
 
-        let mut out = if list.len() == 1 {
-            Some([list[0].as_slice(), b" "].concat())
+        let out = if list.len() == 1 {
+            [list[0].as_slice(), b" "].concat()
         } else {
-            Some(complete_prefix(&list))
+            complete_prefix(&list, word.len())
         };
-        if out.as_deref() == Some(word) {
-            out = None;
+        let changed = out != word;
+        if changed {
+            self.replace_word(first, last, &out);
         }
-        // Inserting (or nothing to show): drop the list.
-        if out.is_some() || list.len() <= 1 {
-            return out;
+        if list.len() > 1 && at_end {
+            self.complete_offset = first;
+            self.store_complete(list, &out);
         }
-
-        // Multiple matches but nothing to insert: keep them for redraw.
-        self.store_complete(list);
-        None
+        changed
     }
 
     /// Where the word at the cursor begins and ends (the items from the first to the last, not
@@ -632,34 +748,6 @@ impl prompt {
         }
         let end = word.iter().position(|&b| b == 0).unwrap_or(word.len());
         Some(word[..end].to_vec())
-    }
-
-    /// Finish completion: replace the word at the cursor with `s`, or with the completion of it.
-    fn replace_complete(&mut self, s: Option<&[u8]>, aliases: &[&[u8]]) -> bool {
-        let Some((first, last)) = self.word_bounds() else {
-            return false;
-        };
-
-        let completion;
-        let s = match s {
-            Some(s) => s,
-            None => {
-                let Some(word) = self.word_text(first, last) else {
-                    return false;
-                };
-                // Try to complete it.
-                completion = self.complete(&word, first, aliases);
-                match &completion {
-                    Some(completion) => completion.as_slice(),
-                    None => return false,
-                }
-            }
-        };
-
-        // Trim out the word and insert the new one, one item for each byte.
-        self.buffer.splice(first..last, s.iter().copied().map(item));
-        self.index = first + s.len();
-        true
     }
 
     /// The index of the first item at or after `idx` that is not a space.
@@ -856,8 +944,19 @@ impl prompt {
         cp
     }
 
+    /// In command mode the cursor is on a character, not after the last one.
+    fn clamp_command_cursor(&mut self) {
+        if self.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)
+            && self.index != 0
+            && self.index >= self.buffer.len()
+        {
+            self.index -= 1;
+        }
+    }
+
     /// The text changed (the `changed:` label of C).
-    fn changed(&self, prefix: u8, result: prompt_key_result, redraw: &mut bool) -> Step {
+    fn changed(&mut self, prefix: u8, result: prompt_key_result, redraw: &mut bool) -> Step {
+        self.clamp_command_cursor();
         *redraw = true;
         Step::Changed {
             incremental: self
@@ -981,7 +1080,7 @@ impl prompt {
             code::TAB => {
                 let aliases = command_aliases();
                 let aliases: Vec<&[u8]> = aliases.iter().map(Vec::as_slice).collect();
-                self.replace_complete(None, &aliases)
+                self.complete(&aliases)
             }
             code::Y_CTRL => self.paste(),
             code::T_CTRL => {
@@ -1072,16 +1171,27 @@ impl prompt {
         self.closed = false;
         self.index = self.index.min(self.buffer.len());
 
-        // Drop any inline completion matches; the Tab handler rebuilds them if completion is
-        // still applicable.
-        self.clear_complete();
-
         if self.flags.intersects(prompt_flags::PROMPT_KEY) {
             return Step::KeyClose(key_string_lookup_key(key, 0));
         }
 
         let mut key = key & !KEYC_MASK_FLAGS;
         key = keypad_key(key);
+
+        // With the list of matches: Tab and BTab move in it, Enter takes the selected match, and
+        // every other key closes the list and does its own work.
+        if !self.complete_list.is_empty() {
+            *redraw = true;
+            if key == code::TAB || key == code::KEYC_BTAB {
+                self.cycle_complete(key == code::KEYC_BTAB);
+                return Step::Return(handled);
+            }
+            if (key == code::CR || key == code::LF) && self.complete_index != 0 {
+                self.accept_complete(self.complete_index as usize - 1);
+                return self.changed(b'=', handled, redraw);
+            }
+            self.clear_complete();
+        }
 
         let mut append = false;
         if self.flags.intersects(prompt_flags::PROMPT_NUMERIC) {
@@ -1121,6 +1231,7 @@ impl prompt {
 
             match self.switch_key(key) {
                 Flow::Plain => {
+                    self.clamp_command_cursor();
                     *redraw = true;
                     return Step::Return(handled);
                 }
@@ -1207,16 +1318,19 @@ pub fn prompt_set_options_id(pd: &mut prompt_create_data, s: Option<SessionId>) 
         &mut pd.command_cmode,
     );
     pd.message_format = text("message-format");
+    pd.completion_format = text("prompt-completion-format");
     pd.keys = modekey::try_from(number("status-keys") as i32).unwrap_or(modekey::MODEKEY_EMACS);
     pd.word_separators = text("word-separators");
 }
 
-/// The format tree for a state: the defaults of its objects (none of them: the plain defaults).
-fn prompt_format_for(fs: Option<&cmd_find_state>) -> FormatTree {
-    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
-    match fs {
-        Some(fs) => ft.defaults(None, fs.s, fs.wl, fs.wp),
-        None => ft.defaults(None, None, None, None),
+/// The format tree for the client and the state of the prompt: the defaults of the client and of
+/// the objects of the state (a state that is not valid gives none).
+fn prompt_format(pr: &prompt, flags: format_flags) -> FormatTree {
+    let client = pr.client.filter(|&c| client_exists_any(c));
+    let mut ft = FormatTree::new(client, None, FORMAT_NONE, flags);
+    match pr.state.is_valid().then_some(&pr.state) {
+        Some(fs) => ft.defaults(client, fs.s, fs.wl, fs.wp),
+        None => ft.defaults(client, None, None, None),
     }
     ft
 }
@@ -1230,6 +1344,7 @@ pub fn prompt_create(pd: &prompt_create_data) -> PromptId {
         None => state = cmd_find_state::cleared(cmd_find_flags::empty()),
     }
     let mut pr = Box::new(prompt {
+        client: pd.client,
         string: cstring(&pd.prompt),
         buffer: Vec::new(),
         state,
@@ -1254,11 +1369,13 @@ pub fn prompt_create(pd: &prompt_create_data) -> PromptId {
         closed: false,
         hindex: [0; PROMPT_NTYPES as usize],
         copied: None,
+        completion_format: cstring(&pd.completion_format),
         complete_list: Vec::new(),
-        complete_display: None,
+        complete_offset: 0,
+        complete_index: 0,
     });
 
-    let ft = prompt_format_for(pd.fs.as_ref());
+    let ft = prompt_format(&pr, format_flags::empty());
     let tmp = if pd.flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
         until_nul(&pd.input).to_vec()
     } else {
@@ -1345,17 +1462,12 @@ fn prompt_snapshot(id: PromptId) -> Option<prompt> {
     Some(copy)
 }
 
-/// The format tree for the state of the prompt.
-fn prompt_format(pr: &prompt) -> FormatTree {
-    prompt_format_for(pr.state.is_valid().then_some(&pr.state))
-}
-
 /// Update prompt. The strings end at their first NUL byte.
 pub fn prompt_update(id: PromptId, msg: &[u8], input: &[u8]) {
     let Some(pr) = prompt_snapshot(id) else {
         return;
     };
-    let ft = prompt_format(&pr);
+    let ft = prompt_format(&pr, format_flags::empty());
     let tmp = if pr.flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
         until_nul(input).to_vec()
     } else {
@@ -1368,6 +1480,7 @@ pub fn prompt_update(id: PromptId, msg: &[u8], input: &[u8]) {
             p.string = cstring(msg);
             p.buffer = buffer_from(&tmp);
             p.index = p.buffer.len();
+            p.clamp_command_cursor();
 
             p.hindex = [0; PROMPT_NTYPES as usize];
             p.closed = false;
@@ -1386,101 +1499,124 @@ pub fn prompt_get_type(id: PromptId) -> Option<prompt_type> {
     with_state(|st| st.prompts.with(id, |p| p.type_))
 }
 
-/// Redraw character. Return true if can continue redrawing, false otherwise.
-fn prompt_redraw_character(
+/// Draw the items of one cell, `cell` wide, if all of it is in the visible columns. Return true if
+/// can continue redrawing, false otherwise.
+fn prompt_redraw_cell(
     w: &mut impl PromptCanvas,
     offset: u32,
     pwidth: u32,
     width: &mut u32,
     gc: &mut grid_cell,
-    ud: &utf8_data,
+    items: &[utf8_data],
+    cell: u32,
 ) -> bool {
     if *width < offset {
-        *width += u32::from(ud.width);
+        *width += cell;
         return true;
     }
     if *width >= offset + pwidth {
         return false;
     }
-    *width += u32::from(ud.width);
+    *width += cell;
     if *width > offset + pwidth {
         return false;
     }
 
-    let ch = ud.data[0];
-    if ud.size == 1 && (ch <= 0x1f || ch == 0x7f) {
-        gc.data.data[0] = b'^';
-        gc.data.data[1] = if ch == 0x7f { b'?' } else { ch | 0x40 };
-        gc.data.size = 2;
-        gc.data.have = 2;
-        gc.data.width = 2;
-    } else {
-        utf8_copy(&mut gc.data, ud);
+    for ud in items {
+        let ch = ud.data[0];
+        if ud.size == 1 && ch == b' ' {
+            prompt_draw_space(w, gc);
+            continue;
+        }
+        if ud.size == 1 && (ch <= 0x1f || ch == 0x7f) {
+            gc.data.data[0] = b'^';
+            gc.data.data[1] = if ch == 0x7f { b'?' } else { ch | 0x40 };
+            gc.data.size = 2;
+            gc.data.have = 2;
+            gc.data.width = 2;
+        } else {
+            utf8_copy(&mut gc.data, ud);
+        }
+        w.cell(gc);
     }
-    w.cell(gc);
     true
 }
 
-/// Redraw quote indicator '^' if necessary. Return true if can continue redrawing, false
-/// otherwise.
-fn prompt_redraw_quote(
-    pr: &prompt,
-    pcursor: u32,
-    input_x: u32,
-    w: &mut impl PromptCanvas,
-    offset: u32,
-    pwidth: u32,
-    width: &mut u32,
-    gc: &mut grid_cell,
-) -> bool {
-    if pr.flags.intersects(prompt_flags::PROMPT_QUOTENEXT)
-        && pcursor >= offset
-        && w.cursor_x() == input_x.wrapping_add(pcursor - offset)
-    {
-        return prompt_redraw_character(w, offset, pwidth, width, gc, &item(b'^'));
+/// Write a space that the terminal gets as a space, so that a cursor which takes the foreground
+/// colour of its cell has it.
+fn prompt_draw_space(w: &mut impl PromptCanvas, base: &grid_cell) {
+    let mut gc = *base;
+    gc.flags |= grid_flag::NOERASE;
+    gc.data = item(b' ');
+    w.cell(&gc);
+}
+
+/// The input as it is shown: with the quote indicator '^' at the cursor.
+fn prompt_display_buffer(p: &prompt) -> Cow<'_, [utf8_data]> {
+    if !p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
+        return Cow::Borrowed(&p.buffer);
     }
-    true
+    let mut input = p.buffer.clone();
+    input.insert(p.index.min(input.len()), item(b'^'));
+    Cow::Owned(input)
+}
+
+/// The label of a match cut to whole characters in `avail` cells, and its width.
+fn prompt_trim_complete(text: &[u8], avail: u32) -> (Vec<u8>, u32) {
+    let label = format_trim_left(text, avail);
+    let width = format_width(&label);
+    (label, width)
 }
 
 /// Draw the stored completion matches.
 fn prompt_draw_complete(
     pr: &prompt,
     w: &mut impl PromptCanvas,
-    ax: u32,
-    aw: u32,
-    cx: u32,
+    pl: &prompt_layout,
     py: u32,
     base: &grid_cell,
 ) {
-    let Some(display) = &pr.complete_display else {
-        return;
-    };
-    if pr.index != pr.buffer.len() {
-        return;
-    }
-    if cx < ax || cx - ax >= aw {
-        return;
-    }
-    let avail = aw - (cx - ax);
-
-    let mut gc = *base;
-    gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE;
-    w.cursormove(cx as i32, py as i32);
-
-    let mut width = 0;
-    for ud in buffer_from(display) {
-        if width + u32::from(ud.width) > avail {
+    let (mut avail, mut cx) = (pl.completion_width, pl.cursor_x);
+    for i in pl.completion_start..pr.complete_list.len() {
+        if avail == 0 {
             break;
         }
-        utf8_copy(&mut gc.data, &ud);
-        w.cell(&gc);
-        width += u32::from(ud.width);
+        let text = &pr.complete_label(i).0;
+        let width = pr.complete_label(i).1;
+        if width == 0 {
+            continue;
+        }
+        if !pl.completion_only {
+            w.cursormove(cx as i32, py as i32);
+            prompt_draw_space(w, base);
+            cx += 1;
+            avail -= 1;
+            if avail == 0 {
+                break;
+            }
+        }
+        w.cursormove(cx as i32, py as i32);
+        if width > avail {
+            let (label, width) = prompt_trim_complete(text, avail);
+            if width != 0 {
+                w.draw_format(base, width, &label, 0);
+            }
+            break;
+        }
+        w.draw_format(base, width, text, 0);
+        cx += width;
+        avail -= width;
     }
 }
 
 /// Create the prompt format tree using the current input.
 fn prompt_format_tree(pr: &prompt) -> FormatTree {
-    let mut ft = prompt_format(pr);
+    let flags = if pr.client.is_some() {
+        format_flags::FORMAT_STATUS
+    } else {
+        format_flags::empty()
+    };
+    let mut ft = prompt_format(pr, flags);
     let tmp = buffer_bytes(&pr.buffer);
     ft.add_bytes("prompt_input", &tmp);
 
@@ -1529,6 +1665,11 @@ struct prompt_layout {
 
     input_offset: u32,
     input_width: u32,
+    /// The first match that is drawn, and the columns of the matches.
+    completion_start: usize,
+    completion_width: u32,
+    /// The selected match fills the whole area: no label, no input and no space before it.
+    completion_only: bool,
 }
 
 /// Work out where the editable prompt content appears: the layout, the expanded label and the
@@ -1545,15 +1686,36 @@ fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, Vec<u8>, style
         return (pl, expanded, sy);
     }
 
-    pl.label_width = format_width(&expanded).min(aw);
-
-    let pcursor = buffer_width(&p.buffer, p.index);
-    let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
-    if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
-        pwidth += 1;
+    // Leave room for the selected match or the first match that shows.
+    let mut avail = aw;
+    pl.label_width = format_width(&expanded);
+    let selected = p.complete_index as usize;
+    for i in selected.saturating_sub(1)..p.complete_list.len() {
+        let mw = p.complete_label(i).1;
+        if mw == 0 {
+            continue;
+        }
+        if mw >= aw {
+            pl.completion_only = true;
+            pl.completion_start = i;
+            (pl.content_width, pl.completion_width) = (aw, aw);
+            (pl.input_x, pl.cursor_x, pl.content_x) = (ax, ax, ax);
+            pl.label_width = 0;
+            return (pl, expanded, sy);
+        }
+        avail -= mw;
+        if pl.label_width >= avail {
+            pl.label_width = avail - 1;
+        }
+        break;
     }
+    pl.label_width = pl.label_width.min(avail);
 
-    let mut avail = aw - pl.label_width;
+    let input = prompt_display_buffer(p);
+    let pcursor = buffer_width(&input, p.index);
+    let pwidth = buffer_width(&input, input.len());
+
+    avail -= pl.label_width;
     if avail == 0 {
         pl.input_offset = 0;
         pl.input_width = 0;
@@ -1574,13 +1736,30 @@ fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, Vec<u8>, style
     }
 
     pl.content_width = pl.label_width + pl.input_width;
-    if let Some(display) = &p.complete_display
-        && p.index == p.buffer.len()
-        && pl.cursor_x < aw
-    {
+    // The cell of a cursor after the last character is part of the content.
+    if p.index >= input.len() && pl.cursor_x == pl.content_width && pl.content_width < aw {
+        pl.content_width += 1;
+    }
+    if !p.complete_list.is_empty() && pl.cursor_x < aw {
         avail = aw - pl.cursor_x;
-        let width = text_width(display).min(avail);
-        let end = pl.cursor_x + width;
+        let mut width = 0;
+        for i in 0..p.complete_list.len() {
+            let mw = p.complete_label(i).1;
+            if mw == 0 {
+                continue;
+            }
+            // Start a new group of matches to keep the selection in sight.
+            if i < selected && width + 1 + mw > avail {
+                pl.completion_start = i;
+                width = 0;
+            }
+            width += 1 + mw;
+            if width >= avail && i + 1 >= selected {
+                break;
+            }
+        }
+        pl.completion_width = width.min(avail);
+        let end = pl.cursor_x + pl.completion_width;
         if end > pl.content_width {
             pl.content_width = end;
         }
@@ -1602,6 +1781,20 @@ fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, Vec<u8>, style
     (pl, expanded, sy)
 }
 
+/// The cursor style and colour of a prompt, in command mode or not.
+fn prompt_cursor_of(pr: &prompt) -> (screen_cursor_style, mode_flag, i32) {
+    if pr.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
+        (pr.command_cstyle, pr.command_cmode, pr.command_ccolour)
+    } else {
+        (pr.cstyle, pr.cmode, pr.ccolour)
+    }
+}
+
+/// The cursor style, mode flags and cursor colour of a prompt. None if the prompt is gone.
+pub fn prompt_default_cursor(id: PromptId) -> Option<(screen_cursor_style, mode_flag, i32)> {
+    with_state(|st| st.prompts.with(id, prompt_cursor_of))
+}
+
 /// Draw prompt in the line `prompt_line`, in the columns that begin at `area_x` and are
 /// `area_width` wide. `cursor_x` gets the column of the cursor of the prompt.
 pub fn prompt_draw_to(
@@ -1618,16 +1811,8 @@ pub fn prompt_draw_to(
     };
     let (ax, py, aw) = (area_x, prompt_line, area_width);
 
-    // Choose the cursor colour and style for this prompt.
-    if copy.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-        w.set_default_cursor(
-            copy.command_cstyle,
-            copy.command_cmode,
-            copy.command_ccolour,
-        );
-    } else {
-        w.set_default_cursor(copy.cstyle, copy.cmode, copy.ccolour);
-    }
+    let (cstyle, cmode, ccolour) = prompt_cursor_of(&copy);
+    w.set_default_cursor(cstyle, cmode, ccolour);
 
     let (pl, expanded, sy) = prompt_layout(&copy, ax, aw);
     let mut gc = sy.gc;
@@ -1639,7 +1824,13 @@ pub fn prompt_draw_to(
     }
 
     let p = &copy;
-    let pcursor = buffer_width(&p.buffer, p.index);
+    let input = prompt_display_buffer(p);
+
+    // C counts in u_int: a cursor left of the area is not in it.
+    if p.index >= input.len() && pl.cursor_x.wrapping_sub(ax) < aw {
+        w.cursormove(pl.cursor_x as i32, py as i32);
+        prompt_draw_space(w, &gc);
+    }
 
     if pl.content_width != 0 {
         w.cursormove(pl.content_x as i32, py as i32);
@@ -1649,65 +1840,56 @@ pub fn prompt_draw_to(
 
         w.cursormove(pl.input_x as i32, py as i32);
         let mut width = 0;
-        for ud in &p.buffer {
-            if !prompt_redraw_quote(
-                p,
-                pcursor,
-                pl.input_x,
+        let mut rest: &[utf8_data] = &input;
+        loop {
+            let (used, cell) = utf8_cellwidth(rest);
+            if used == 0 {
+                break;
+            }
+            let (items, next) = rest.split_at(used);
+            rest = next;
+            if !prompt_redraw_cell(
                 w,
                 pl.input_offset,
                 pl.input_width,
                 &mut width,
                 &mut gc,
+                items,
+                cell,
             ) {
                 break;
             }
-            if !prompt_redraw_character(w, pl.input_offset, pl.input_width, &mut width, &mut gc, ud)
-            {
-                break;
-            }
         }
-        prompt_redraw_quote(
-            p,
-            pcursor,
-            pl.input_x,
-            w,
-            pl.input_offset,
-            pl.input_width,
-            &mut width,
-            &mut gc,
-        );
 
-        prompt_draw_complete(p, w, pl.content_x, pl.content_width, pl.cursor_x, py, &gc);
+        prompt_draw_complete(p, w, &pl, py, &gc);
     }
 }
 
-/// The width of a string in cells.
-fn text_width(s: &[u8]) -> u32 {
-    let items = buffer_from(s);
-    buffer_width(&items, items.len())
-}
-
-/// What a click is on in the completions: nothing of them (None), a space between the names
-/// (Some(None)) or a name. The click is `clicked` cells after the start of the completions (a space
-/// before each name); `avail` cells of them are drawn.
-fn clicked_completion(list: &[Vec<u8>], clicked: u32, avail: u32) -> Option<Option<&[u8]>> {
-    let width = list
-        .iter()
-        .map(|name| 1 + text_width(name))
-        .sum::<u32>()
-        .min(avail);
+/// What a click is on in the completions: nothing of them (None), no match (Some(None)) or the
+/// match at a place of the list. The click is `clicked` cells after the start of the completions
+/// (a space before each label, but not for a label that fills the area), as `pl` draws them.
+fn clicked_completion(pr: &prompt, clicked: u32, pl: &prompt_layout) -> Option<Option<usize>> {
+    let width = pl.completion_width;
     if clicked >= width {
         return None;
     }
 
     let mut end = 0;
-    for name in list {
-        let start = end + 1;
-        end = start + text_width(name);
-        if (start..end).contains(&clicked) {
-            return Some(Some(name.as_slice()));
+    for i in pl.completion_start..pr.complete_list.len() {
+        let (text, label_width) = pr.complete_label(i);
+        if *label_width == 0 {
+            continue;
         }
+        let start = end + u32::from(!pl.completion_only);
+        end = start + label_width;
+        if !(start..end).contains(&clicked) {
+            continue;
+        }
+        // A label that is cut can end before the last column.
+        if end > width && clicked - start >= prompt_trim_complete(text, width - start).1 {
+            break;
+        }
+        return Some(Some(i));
     }
     Some(None)
 }
@@ -1716,50 +1898,40 @@ fn clicked_completion(list: &[Vec<u8>], clicked: u32, avail: u32) -> Option<Opti
 /// on: the first item that starts at or after it.
 fn click_index(buffer: &[utf8_data], target: u32) -> usize {
     let mut width = 0;
-    for (idx, ud) in buffer.iter().enumerate() {
-        if width >= target {
-            return idx;
+    let mut idx = 0;
+    while width < target {
+        let (used, cell) = utf8_cellwidth(buffer.get(idx..).unwrap_or_default());
+        if used == 0 {
+            break;
         }
-        width += u32::from(ud.width);
+        idx += used;
+        width += cell;
     }
-    buffer.len()
+    idx
 }
 
 impl prompt {
-    /// Choose a completion from a mouse position: `x` is the position of the click, `cx` where the
-    /// cursor is, in an area that is `aw` wide at `ax`.
+    /// Choose a completion from a mouse position: `x` is the position of the click, and `pl`
+    /// says where the completions are.
     fn mouse_complete(
         &mut self,
         x: u32,
-        cx: u32,
-        ax: u32,
-        aw: u32,
+        pl: &prompt_layout,
         redraw: &mut bool,
     ) -> prompt_key_result {
         let not_handled = prompt_key_result::PROMPT_KEY_NOT_HANDLED;
 
-        if self.complete_display.is_none() || self.complete_list.is_empty() {
+        if x < pl.cursor_x {
             return not_handled;
         }
-        if self.index != self.buffer.len() {
-            return not_handled;
-        }
-        if cx < ax || cx - ax >= aw || x < cx {
-            return not_handled;
-        }
-
-        let avail = aw - (cx - ax);
-        match clicked_completion(&self.complete_list, x - cx, avail) {
+        match clicked_completion(self, x - pl.cursor_x, pl) {
             // Not on the completions.
             None => not_handled,
-            // On a space between two of them: used, and nothing else.
+            // On no match: used, and nothing else.
             Some(None) => prompt_key_result::PROMPT_KEY_HANDLED,
-            Some(Some(name)) => {
-                let replace = [name, b" "].concat();
-                if self.replace_complete(Some(&replace), &[]) {
-                    self.clear_complete();
-                    *redraw = true;
-                }
+            Some(Some(i)) => {
+                self.accept_complete(i);
+                *redraw = true;
                 prompt_key_result::PROMPT_KEY_HANDLED
             }
         }
@@ -1788,20 +1960,17 @@ pub fn prompt_mouse(
 
     let (pl, _, _) = prompt_layout(&copy, ax, aw);
 
-    if pl.input_width == 0 {
-        return PROMPT_KEY_HANDLED;
-    }
-
-    let mut pwidth = buffer_width(&copy.buffer, copy.buffer.len());
-    if copy.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
-        pwidth += 1;
-    }
+    let input = prompt_display_buffer(&copy);
+    let pwidth = buffer_width(&input, input.len());
 
     with_state(|st| {
         st.prompts.with_mut(id, |p| {
-            let result = p.mouse_complete(x, pl.cursor_x, pl.content_x, pl.content_width, redraw);
+            let result = p.mouse_complete(x, &pl, redraw);
             if result != PROMPT_KEY_NOT_HANDLED {
                 return result;
+            }
+            if pl.input_width == 0 {
+                return PROMPT_KEY_HANDLED;
             }
 
             let target = if x <= pl.input_x {
@@ -1809,7 +1978,18 @@ pub fn prompt_mouse(
             } else {
                 pl.input_offset + x - pl.input_x
             };
-            let idx = click_index(&p.buffer, target.min(pwidth));
+            let mut idx = click_index(&input, target.min(pwidth));
+            // A click after the quote indicator is one item further in the buffer.
+            if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) && idx > p.index {
+                idx -= 1;
+            }
+            // In command mode a click after the text goes to the last character.
+            if p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)
+                && idx != 0
+                && idx >= p.buffer.len()
+            {
+                idx -= 1;
+            }
             if idx == p.index {
                 return PROMPT_KEY_HANDLED;
             }
@@ -1913,6 +2093,7 @@ mod tests {
         let buffer = buffer_from(text.as_bytes());
         let gc = grid_cell::ZERO;
         prompt {
+            client: None,
             string: CString::default(),
             index: buffer.len(),
             buffer,
@@ -1937,9 +2118,16 @@ mod tests {
             closed: false,
             hindex: [0; PROMPT_NTYPES as usize],
             copied: None,
+            completion_format: CString::default(),
             complete_list: Vec::new(),
-            complete_display: None,
+            complete_offset: 0,
+            complete_index: 0,
         }
+    }
+
+    /// The words of the stored matches.
+    fn matches(p: &prompt) -> Vec<&[u8]> {
+        p.complete_list.iter().map(|m| m.word.as_slice()).collect()
     }
 
     /// Put a prompt in the table, as `prompt_create` does.
@@ -2250,47 +2438,70 @@ mod tests {
     #[test]
     fn a_word_is_replaced_by_its_completion() {
         let mut p = emacs("ls new-w");
-        // The word is in the second place: only the first word is completed.
-        assert!(!p.replace_complete(None, &[]));
+        // A word after the first is completed too.
+        assert!(p.complete(&[]));
+        assert_eq!(text(&p), "ls new-window ");
         let mut p = emacs("new-w");
-        assert!(p.replace_complete(None, &[]));
+        assert!(p.complete(&[]));
         assert_eq!(text(&p), "new-window ");
         assert_eq!(p.index, 11);
         // The cursor in the middle of the word.
         let mut p = emacs("new-w");
         p.index = 3;
-        assert!(p.replace_complete(None, &[]));
+        assert!(p.complete(&[]));
         assert_eq!(text(&p), "new-window ");
         // A word of the command aliases.
         let mut p = emacs("fo");
-        assert!(p.replace_complete(None, &[b"foo=new-window", b"bar=x"]));
+        assert!(p.complete(&[b"foo=new-window", b"bar=x"]));
         assert_eq!(text(&p), "foo ");
     }
 
     #[test]
     fn matches_that_cannot_be_inserted_are_shown_after_the_text() {
         let mut p = emacs("kill-");
-        assert!(!p.replace_complete(None, &[]));
-        let display = p
-            .complete_display
-            .as_deref()
-            .map(|display| String::from_utf8_lossy(display).into_owned());
-        assert_eq!(
-            display.as_deref(),
-            Some(" kill-pane kill-server kill-session kill-window")
-        );
-        assert_eq!(p.complete_list.len(), 4);
+        assert!(!p.complete(&[]));
+        let want: [&[u8]; 4] = [
+            b"kill-pane",
+            b"kill-server",
+            b"kill-session",
+            b"kill-window",
+        ];
+        assert_eq!(matches(&p), want);
         // The next key drops them.
         press(&mut p, 'x' as key_code);
-        assert!(p.complete_display.is_none());
-        assert!(p.complete_list.is_empty());
-        // Names with a common prefix get that prefix when it is longer than the word.
+        assert!(p.complete_list.is_empty() && p.complete_index == 0);
+        // Names with a common prefix get that prefix when it is longer than the word, and their
+        // list at once.
         let mut p = emacs("new");
-        assert!(p.replace_complete(None, &[]));
+        assert!(p.complete(&[]));
         assert_eq!(text(&p), "new-");
-        assert!(p.complete_display.is_none());
-        assert!(!p.replace_complete(None, &[]));
-        assert!(p.complete_display.is_some());
+        assert!(!p.complete_list.is_empty());
+        // With the cursor before the end there is no list.
+        let mut p = emacs("kill- x");
+        p.index = 5;
+        assert!(!p.complete(&[]));
+        assert!(p.complete_list.is_empty());
+    }
+
+    #[test]
+    fn tab_goes_through_the_matches_and_enter_takes_one() {
+        let mut p = emacs("x; kill-");
+        p.completion_format = c"#{completion_suffix}".into();
+        // The first Tab reads the command aliases of the server, which a unit test has not.
+        assert!(!p.complete(&[]));
+        for (key, index) in [
+            (code::TAB, 1),
+            (code::TAB, 2),
+            (code::KEYC_BTAB, 1),
+            (code::KEYC_BTAB, 4),
+            (code::TAB, 1),
+        ] {
+            press(&mut p, key);
+            assert_eq!(p.complete_index, index);
+        }
+        press(&mut p, code::CR);
+        assert_eq!(text(&p), "x; kill-pane ");
+        assert!(p.complete_list.is_empty() && p.complete_index == 0);
     }
 
     #[test]
@@ -2305,33 +2516,34 @@ mod tests {
         ] {
             let mut p = emacs(text);
             p.index = index;
-            assert!(!p.replace_complete(None, &[]), "'{text}' {index}");
+            assert!(!p.complete(&[]), "'{text}' {index}");
             assert_eq!(self::text(&p), text);
         }
         // A search prompt has no completion.
         let mut p = emacs("new-w");
         p.type_ = prompt_type::PROMPT_TYPE_SEARCH;
-        assert!(!p.replace_complete(None, &[]));
+        assert!(!p.complete(&[]));
         // A word of more than 63 bytes is not completed.
         let mut p = emacs(&"n".repeat(64));
-        assert!(!p.replace_complete(None, &[]));
+        assert!(!p.complete(&[]));
         assert_eq!(p.buffer.len(), 64);
     }
 
     #[test]
     fn a_word_is_replaced_with_a_given_text() {
         let mut p = emacs("");
-        assert!(p.replace_complete(Some(b"abc "), &[]));
+        p.replace_word(0, 0, b"abc ");
         assert_eq!(text(&p), "abc ");
         let mut p = emacs("ne foo");
-        p.index = 2;
-        assert!(p.replace_complete(Some(b"new-window "), &[]));
+        p.replace_word(0, 2, b"new-window ");
         assert_eq!(text(&p), "new-window  foo");
         assert_eq!(p.index, 11);
-        // Each byte of the text is an item, as in C.
+        // Each character of the text is an item.
+        utf8_locale();
         let mut p = emacs("");
-        assert!(p.replace_complete(Some("é".as_bytes()), &[]));
-        assert_eq!(p.buffer.len(), 2);
+        p.replace_word(0, 0, "é".as_bytes());
+        assert_eq!(p.buffer.len(), 1);
+        assert_eq!(p.index, 1);
         assert_eq!(text(&p), "é");
     }
 
@@ -2346,19 +2558,17 @@ mod tests {
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .collect();
         assert_eq!(list, ["a", "b"]);
-        let prefix_bytes = |items: &[&str]| {
+        let prefix = |items: &[&str]| {
             let items: Vec<Vec<u8>> = items.iter().map(|name| name.as_bytes().to_vec()).collect();
-            complete_prefix(&items)
+            String::from_utf8(complete_prefix(&items, 0)).unwrap()
         };
-        let prefix = |items: &[&str]| String::from_utf8_lossy(&prefix_bytes(items)).into_owned();
         assert_eq!(prefix(&["new-window", "new-session"]), "new-");
         assert_eq!(prefix(&["list-keys"]), "list-keys");
         assert_eq!(prefix(&[]), "");
         assert_eq!(prefix(&["a", "b"]), "");
-        // The common bytes of two names can end inside a character: the prefix is cut there, as C
-        // does.
-        assert_eq!(prefix_bytes(&["xa-é", "xa-è"]), b"xa-\xc3");
-        assert_eq!(prefix_bytes(&["é", "è"]), b"\xc3");
+        // The common bytes of two names can end inside a character: the prefix ends before it.
+        assert_eq!(prefix(&["xa-é", "xa-è"]), "xa-");
+        assert_eq!(prefix(&["é", "è"]), "");
         assert_eq!(prefix(&["éa", "éb"]), "é");
     }
 
@@ -2366,13 +2576,19 @@ mod tests {
     fn a_word_and_a_name_with_bytes_that_are_not_utf_8_match_as_they_are() {
         utf8_locale();
         let aliases: [&[u8]; 3] = [b"a\x80y=x", b"q\xe9z=y", b"q\xe9w=y"];
-        assert_eq!(complete_commands(b"a\x80", &aliases), [b"a\x80y".to_vec()]);
-        assert_eq!(complete_commands(b"a\xef", &aliases), Vec::<Vec<u8>>::new());
+        assert_eq!(
+            complete_commands(b"a\x80", &aliases, true),
+            [b"a\x80y".to_vec()]
+        );
+        assert_eq!(
+            complete_commands(b"a\xef", &aliases, true),
+            Vec::<Vec<u8>>::new()
+        );
         let complete = |word: &[u8]| {
             let mut p = emacs("");
             p.buffer = buffer_from(word);
             p.index = p.buffer.len();
-            assert!(p.replace_complete(None, &aliases));
+            assert!(p.complete(&aliases));
             buffer_bytes(&p.buffer)
         };
         assert_eq!(complete(b"a\x80"), b"a\x80y ");
@@ -2382,16 +2598,15 @@ mod tests {
         let mut p = emacs("");
         p.buffer = buffer_from(b"q\xe9");
         p.index = p.buffer.len();
-        assert!(!p.replace_complete(None, &aliases));
-        assert_eq!(p.complete_list, [b"q\xe9w".to_vec(), b"q\xe9z".to_vec()]);
-        assert_eq!(p.complete_display.as_deref(), Some(&b" q\xe9w q\xe9z"[..]));
+        assert!(!p.complete(&aliases));
+        assert_eq!(matches(&p), [&b"q\xe9w"[..], b"q\xe9z"]);
     }
 
     #[test]
     fn the_name_of_a_command_alias_is_cut_by_bytes() {
         let aliases: [&[u8]; 3] = ["é=x".as_bytes(), "noequals".as_bytes(), "ab=cd".as_bytes()];
         let names = |word: &str| -> Vec<String> {
-            complete_commands(word.as_bytes(), &aliases)
+            complete_commands(word.as_bytes(), &aliases, true)
                 .iter()
                 .map(|name| String::from_utf8_lossy(name).into_owned())
                 .collect()
@@ -2596,22 +2811,22 @@ mod tests {
         press(&mut p, code::ZERO);
         assert_eq!(p.index, 0);
         press(&mut p, code::DOLLAR);
-        assert_eq!(p.index, 3);
+        // The cursor stays on the last character, and x cuts it.
+        assert_eq!(p.index, 2);
         press(&mut p, code::X);
-        assert_eq!(text(&p), "abc");
+        assert_eq!((text(&p).as_str(), p.index), ("ab", 1));
         press(&mut p, code::ZERO);
         press(&mut p, code::X);
-        assert_eq!(text(&p), "bc");
+        assert_eq!(text(&p), "b");
         // A key that is not a command is dropped.
         press(&mut p, 'z' as key_code);
-        assert_eq!(text(&p), "bc");
-        // D cuts to the end, i leaves the mode.
-        press(&mut p, code::L);
-        press(&mut p, code::D_UPPER);
         assert_eq!(text(&p), "b");
+        // D cuts to the end, i leaves the mode.
+        press(&mut p, code::D_UPPER);
+        assert_eq!(text(&p), "");
         press(&mut p, code::I);
         assert!(!p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE));
-        type_text(&mut p, "x");
+        type_text(&mut p, "bx");
         assert_eq!(text(&p), "bx");
         // C-u in insert mode, S in command mode clear the line.
         press(&mut p, code::U_CTRL);
@@ -2732,50 +2947,62 @@ mod tests {
 
     #[test]
     fn a_click_on_the_completions() {
-        let list = [b"new-pane".to_vec(), b"new-window".to_vec()];
-        // The text is " new-pane new-window": a space before each name.
-        let at = |clicked, avail| {
-            clicked_completion(&list, clicked, avail)
-                .map(|name| name.map(|name| std::str::from_utf8(name).unwrap()))
+        utf8_locale();
+        let mut p = emacs("");
+        p.complete_list = [("new-pane", 8), ("", 0), ("new-window", 10)]
+            .map(|(name, width)| Completion {
+                word: name.into(),
+                labels: [(name.into(), width), (name.into(), width)],
+            })
+            .into();
+        // The text is " new-pane new-window": a space before each name that has a label.
+        let at = |clicked, avail: u32| {
+            let pl = prompt_layout {
+                completion_width: avail.min(20),
+                ..prompt_layout::default()
+            };
+            clicked_completion(&p, clicked, &pl)
         };
         assert_eq!(at(0, 80), Some(None));
-        assert_eq!(at(1, 80), Some(Some("new-pane")));
-        assert_eq!(at(8, 80), Some(Some("new-pane")));
+        assert_eq!(at(1, 80), Some(Some(0)));
+        assert_eq!(at(8, 80), Some(Some(0)));
         assert_eq!(at(9, 80), Some(None));
-        assert_eq!(at(10, 80), Some(Some("new-window")));
-        assert_eq!(at(19, 80), Some(Some("new-window")));
+        assert_eq!(at(10, 80), Some(Some(2)));
+        assert_eq!(at(19, 80), Some(Some(2)));
         assert_eq!(at(20, 80), None);
         // Only the part that is drawn counts.
-        assert_eq!(at(4, 5), Some(Some("new-pane")));
+        assert_eq!(at(4, 5), Some(Some(0)));
         assert_eq!(at(5, 5), None);
-        assert_eq!(clicked_completion(&[], 0, 80), None);
+        assert_eq!(at(0, 0), None);
     }
 
     #[test]
     fn a_click_on_a_completion_takes_it() {
         let mut p = emacs("new-");
         let list = vec![b"new-pane".to_vec(), b"new-window".to_vec()];
-        p.store_complete(list);
+        p.completion_format = c"#{completion_prefix}#{completion_suffix}".into();
+        p.store_complete(list, b"new-");
         let mut redraw = false;
-        // The cursor is in column 4 of an area at 0, 80 wide: the completions start there.
+        // The completions start in column 4 and are all drawn.
+        let pl = prompt_layout {
+            cursor_x: 4,
+            completion_width: 20,
+            ..prompt_layout::default()
+        };
         let handled = prompt_key_result::PROMPT_KEY_HANDLED;
         let not_handled = prompt_key_result::PROMPT_KEY_NOT_HANDLED;
         // Before the completions and on the text.
-        assert_eq!(p.mouse_complete(3, 4, 0, 80, &mut redraw), not_handled);
+        assert_eq!(p.mouse_complete(3, &pl, &mut redraw), not_handled);
         // On a space.
-        assert_eq!(p.mouse_complete(4, 4, 0, 80, &mut redraw), handled);
+        assert_eq!(p.mouse_complete(4, &pl, &mut redraw), handled);
         assert!(!redraw && text(&p) == "new-");
         // Past the end of the completions.
-        assert_eq!(p.mouse_complete(60, 4, 0, 80, &mut redraw), not_handled);
-        // The cursor is not at the end of the text.
-        p.index = 2;
-        assert_eq!(p.mouse_complete(8, 4, 0, 80, &mut redraw), not_handled);
-        p.index = 4;
+        assert_eq!(p.mouse_complete(60, &pl, &mut redraw), not_handled);
         // On the second name.
-        assert_eq!(p.mouse_complete(4 + 12, 4, 0, 80, &mut redraw), handled);
+        assert_eq!(p.mouse_complete(4 + 12, &pl, &mut redraw), handled);
         assert!(redraw);
         assert_eq!(text(&p), "new-window ");
-        assert!(p.complete_display.is_none());
+        assert!(p.complete_list.is_empty());
     }
 
     #[test]

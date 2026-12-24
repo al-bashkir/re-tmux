@@ -40,9 +40,12 @@ echo "$got" | grep -Eq '^[0-9]{1,2}:[0-9]{2} [AP]M$' || fail "12: '$got'"
 show 24-with-seconds
 got=$(text)
 echo "$got" | grep -Eq '^[0-9]{2}:[0-9]{2}:[0-9]{2}$' || fail "24-with-seconds: '$got'"
-sleep 1.2
-got2=$(text)
-[ "$got" != "$got2" ] || fail "24-with-seconds does not change: '$got'"
+i=0
+while [ "$(text)" = "$got" ]; do
+	i=$((i + 1))
+	[ $i -lt 50 ] || fail "24-with-seconds does not change: '$got'"
+	sleep 0.1
+done
 
 show 12-with-seconds
 got=$(text)

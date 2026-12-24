@@ -1,9 +1,11 @@
 #!/bin/sh
 
-# A popup and a menu clip the panes, the pane borders, the pane status line and
-# the status line under them. The screen of a client shows the popup or the
-# menu on top and the rest around it. This is also so across the border between
-# two panes and where the popup or menu cuts a wide character in two.
+# Fails on tmux 3.8 on purpose: display-popup is a pane after tmux 3.8, so it cannot cover the status line.
+#
+# A popup and a menu clip the panes, the pane borders and the pane status line
+# under them. The screen of a client shows the popup or the menu on top and the
+# rest around it. This is also so across the border between two panes and where
+# the popup or menu cuts a wide character in two.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -90,8 +92,9 @@ screen_is "menu" 1,8p <<'EOF'
 全全全全全全全全全全全全全全全全全全全  │abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM
 EOF
 
-# A status line and a status line for each pane: a popup at the top and one at
-# the bottom of the client each cover a part of them.
+# A status line and a status line for each pane: a popup at the bottom of the
+# client stays in the window, and one at the top covers a part of the pane
+# status line.
 $TMUX2 send-keys Escape
 $TMUX set -g status-right ''
 $TMUX set -g status-left-length 80
@@ -109,8 +112,8 @@ ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz
 EOF
 $TMUX display-popup -B -x10 -y25 -w20 -h3 -E 'echo POPUP; sleep 100' >/dev/null 2>&1 &
 sleep 1
-screen_is "popup over the status line" 25p <<'EOF'
-ABCDEFGHIJ                    456789abcdefghijklmnopqrstuvwxyz
+screen_is "popup above the status line" 25p <<'EOF'
+ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz
 EOF
 $TMUX display-popup -C
 $TMUX display-popup -B -x10 -y2 -w20 -h3 -E 'echo POPUP; sleep 100' >/dev/null 2>&1 &

@@ -342,9 +342,8 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
     #[cfg(systemd)]
     {
         if crate::compat::systemd::systemd_activated() {
-            // There is no lock file. As in tmux 3.8 the server gets 0 in its place, and closes
-            // descriptor 0.
-            fd = Ok(server_start(proc_, flags, &base, Some(ServerLock::Stdin)));
+            // There is no lock file.
+            fd = Ok(server_start(proc_, flags, &base, None));
         } else {
             fd = client_connect(&base, socket_path, client_flags_now);
         }
@@ -419,7 +418,8 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
                 return 1;
             }
         };
-        let mut tio = sys::termios_zeroed();
+        // Start from the settings of the terminal: cfmakeraw changes some of them only.
+        let mut tio = saved;
         sys::cfmakeraw(&mut tio);
         tio.c_iflag = ICRNL | IXANY;
         tio.c_oflag = OPOST | ONLCR;
@@ -640,7 +640,14 @@ fn client_signal(sig: i32) {
             }
         }
     } else if !with_client(|c| c.attached) {
-        if sig == SIGTERM || sig == SIGHUP {
+        let control = client_flags().intersects(client_flag::CONTROL);
+        if sig == SIGINT && control {
+            return;
+        }
+        if sig == SIGINT || sig == SIGTERM || sig == SIGHUP {
+            if !control {
+                with_client(|c| c.exit_val = 1);
+            }
             client_proc_exit();
         }
     } else {
@@ -678,7 +685,23 @@ fn client_signal(sig: i32) {
 
 /// The handler of the files of the client process: it runs when a write moved on.
 fn client_file_check_handler() -> Option<FileHandler> {
-    Some(Box::new(|_event| {
+    Some(Box::new(|event| {
+        // A command client whose output cannot be written stops; a pipe that the reader has
+        // closed is not a failure of it.
+        if let FileEvent::Check(error) = event
+            && error != 0
+            && !with_client(|c| c.attached)
+            && !client_flags().intersects(client_flag::CONTROL)
+        {
+            with_client(|c| {
+                if error != EPIPE {
+                    c.exit_val = 1;
+                }
+                c.exit_flag = true;
+            });
+            client_proc_exit();
+            return;
+        }
         if with_client(|c| c.exit_flag) {
             client_exit();
         }
@@ -803,6 +826,11 @@ fn client_dispatch_wait(msg: &ServerMessage) {
 
             with_client(|c| c.attached = true);
             let _ = client_send(msgtype::MSG_RESIZE, &[]);
+        }
+        msgtype::MSG_HELLO => {
+            if !data.is_empty() {
+                fatalx("bad MSG_HELLO size");
+            }
         }
         msgtype::MSG_VERSION => {
             if !data.is_empty() {

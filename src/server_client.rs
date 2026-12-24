@@ -21,29 +21,6 @@ use crate::compat::imsg::Imsg;
 use crate::options_::*;
 use crate::*;
 
-/// A function that runs on the screen of an overlay.
-pub type OnScreen<'a> = dyn FnMut(&screen) + 'a;
-
-/// What an overlay does for a client. Each function gets the ID of the data of the overlay (a
-/// popup): the overlay finds it in the table when it runs.
-pub struct overlay_ops {
-    /// The parts of the cells `px` to `px + nx` of the line `py` that the overlay does not hide.
-    pub check: fn(PopupId, u32, u32, u32, &mut visible_ranges),
-    /// The mode of the screen that sets the mode of the terminal, and the place of the cursor.
-    pub mode: fn(PopupId) -> Option<(mode_flag, u32, u32)>,
-    /// Run a function on the screen of the overlay (no call if the overlay is gone). The function
-    /// calls no server code.
-    pub with_screen: fn(PopupId, &mut OnScreen<'_>),
-    /// Draw the overlay on the client.
-    pub draw: fn(ClientId, PopupId),
-    /// Handle a key or a mouse event. It gives true when the overlay is to be cleared.
-    pub key: fn(ClientId, PopupId, &key_event) -> bool,
-    /// Free the data of the overlay.
-    pub free: fn(ClientId, PopupId),
-    /// The client has a new size.
-    pub resize: fn(PopupId),
-}
-
 /// What the mouse does on each move while a client drags (set by the command or the mode that
 /// begins the drag). `Off` is zero, so a client made from zero bytes has no drag.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -97,111 +74,38 @@ impl MouseDragRelease {
     }
 }
 
-/// Set an overlay on client.
-pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: PopupId) {
-    if with_client(c, |cl| cl.tty.overlay.is_some()).unwrap_or(false) {
-        server_client_clear_overlay(c);
-    }
-
-    with_state(|st| {
-        st.clients.with_mut_any(c, |cl| {
-            cl.tty.overlay = Some((ops, id));
-            cl.tty.overlay_clip = true;
-        })
-    });
-
-    if let Some(w) = client_window(c) {
-        window_update_focus_id(w);
-    }
-    server_redraw_client_id(c);
-}
-
-/// Clear overlay mode on client.
-pub fn server_client_clear_overlay(c: ClientId) {
-    let Some((ops, id)) = with_client(c, |cl| cl.tty.overlay).flatten() else {
-        return;
-    };
-
-    (ops.free)(c, id);
-
-    with_state(|st| {
-        st.clients.with_mut_any(c, |cl| {
-            cl.tty.overlay = None;
-            cl.tty.overlay_clip = false;
-            cl.tty.flags &= !(tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
-        })
-    });
-    if let Some(w) = client_window(c) {
-        window_update_focus_id(w);
-    }
-    server_redraw_client_id(c);
-}
-
-/// Are these ranges empty? That is, nothing is visible.
-pub fn server_client_ranges_is_empty(r: &visible_ranges) -> bool {
-    r.ranges.iter().all(|rr| rr.nx == 0)
-}
-
-/// Given overlay position and dimensions, return parts of the input range which are visible. The
-/// result is one range, or two (left and right of the overlay) of which one or both may be empty.
-pub fn server_client_overlay_range(
-    x: u32,
-    y: u32,
-    sx: u32,
-    sy: u32,
-    px: u32,
-    py: u32,
-    nx: u32,
-    r: &mut visible_ranges,
-) {
-    r.ranges.clear();
-
-    // Trivial case of no overlap in the y direction.
-    if py < y || py >= y.saturating_add(sy) {
-        r.ranges.push(visible_range { px, nx });
-        return;
-    }
-
-    // Visible bit to the left of the popup.
-    r.ranges.push(if px < x {
-        visible_range {
-            px,
-            nx: cmp::min(x - px, nx),
-        }
-    } else {
-        visible_range { px: 0, nx: 0 }
-    });
-
-    // Visible bit to the right of the popup.
-    let ox = cmp::max(x.saturating_add(sx), px);
-    let onx = px.saturating_add(nx);
-    r.ranges.push(if onx > ox {
-        visible_range {
-            px: ox,
-            nx: onx - ox,
-        }
-    } else {
-        visible_range { px: 0, nx: 0 }
-    });
-}
-
 /// Set client key table: the table with this name, or the default key table of the client if
 /// there is no name. The client gives up its old table, takes a reference to the new one and notes
-/// the time of the change in it.
+/// the time of the change in it. A table with another name fires `key-table-changed`.
 pub fn server_client_set_key_table(c: ClientId, name: Option<&[u8]>) {
     let name = name.map_or_else(|| server_client_get_key_table(c), <[u8]>::to_vec);
 
-    if let Some(old) = with_client(c, |c| c.keytable).flatten() {
-        key_tables_unref(old);
-    }
     let table = key_tables_get(&name, true);
-    client_update(c, |c| c.keytable = table);
     if let Some(table) = table {
         key_tables_ref(table);
-        let Some(now) = crate::event_::now() else {
-            fatal("gettimeofday failed");
-        };
-        key_table_touch(table, now);
+    }
+    let old = with_client(c, |c| c.keytable).flatten();
+    let old_name = old.and_then(key_table_name_any);
+    if let Some(old) = old {
+        key_tables_unref(old);
+    }
+    client_update(c, |c| c.keytable = table);
+    let Some(table) = table else {
+        return;
+    };
+    let Some(now) = crate::event_::now() else {
+        fatal("gettimeofday failed");
+    };
+    key_table_touch(table, now);
+
+    let new_name = key_table_name_any(table);
+    if let (Some(old_name), Some(new_name)) = (old_name, new_name)
+        && old_name != new_name
+        && let Some(mut ep) = events_client_payload(c)
+    {
+        event_payload_set_string(&mut ep, "key_table", &new_name);
+        event_payload_set_string(&mut ep, "old_key_table", &old_name);
+        events_fire("key-table-changed", ep);
     }
 }
 
@@ -296,7 +200,7 @@ impl client {
     /// and the box does not move, so old code can keep the pointer.
     ///
     /// Each field that is not set below has the value that all zero bytes had: 0, off, or none (an
-    /// empty timer, no string, no peer, no session, a hidden progress bar, no overlay).
+    /// empty timer, no string, no peer, no session, a hidden progress bar).
     pub(crate) fn new(id: u64) -> Box<client> {
         let Some(creation_time) = now() else {
             fatal("gettimeofday failed");
@@ -304,6 +208,8 @@ impl client {
         let mut tty = tty::new();
         tty.sx = 80;
         tty.sy = 24;
+        // Unknown until the terminal reports them; a control client has none.
+        (tty.fg, tty.bg) = (-1, -1);
         tty.theme_colours = [8; COLOUR_THEME_COUNT];
 
         Box::new(client {
@@ -382,6 +288,7 @@ impl client {
             source_file_depth: 0,
             id,
             agent_sidebar: AgentSidebar::default(),
+            side_status: crate::status::SideStatus::default(),
         })
     }
 }
@@ -411,7 +318,11 @@ pub fn server_client_create(fd: std::os::fd::OwnedFd) -> ClientId {
 
     let mut cn = client::new(NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed));
     let id = ClientId(cn.id);
-    cn.peer = Some(proc_add_peer(fd, PeerDispatch::ServerClient(id)));
+    let peer = proc_add_peer(fd, PeerDispatch::ServerClient(id));
+    cn.peer = Some(peer);
+    // The first message to a new client. C frees the client if it cannot queue it, which a new
+    // peer cannot fail to do.
+    let _ = proc_send_id(peer, msgtype::MSG_HELLO, None, &[]);
 
     status_init(&mut cn);
 
@@ -587,6 +498,14 @@ pub fn server_client_set_session(c: ClientId, s: Option<SessionId>) {
     client_store_session(c, s);
     client_update(c, |c| c.flags |= client_flag::FOCUSED);
 
+    if old.is_none()
+        && s.is_some()
+        && with_client(c, |c| c.tty.flags.intersects(tty_flags::TTY_OPENED)) == Some(true)
+    {
+        client_update(c, |c| c.tty.active_theme = client_theme::THEME_UNKNOWN);
+        server_client_update_theme_colours(c);
+    }
+
     if let Some(w) = old.and_then(session_curw).and_then(winlink_window) {
         window_update_focus_id(w);
     }
@@ -612,7 +531,19 @@ pub fn server_client_set_session(c: ClientId, s: Option<SessionId>) {
         tty_update_client_offset(c);
         status_timer_start(c);
         server_client_fire_session_changed(c, old);
-        server_redraw_client_id(c);
+
+        // Redraw if the session or the window shown changed. The session has its current window
+        // already, so the scene of the client says what it shows.
+        if old != Some(s)
+            || !session_curw(s)
+                .and_then(winlink_window)
+                .is_some_and(|w| redraw_client_has_window(c, w))
+        {
+            if let Some(w) = session_curw(s).and_then(winlink_window) {
+                window_set_update_pointer(w);
+            }
+            server_redraw_client_id(c);
+        }
     }
 
     server_check_unattached();
@@ -633,17 +564,22 @@ pub fn server_client_lost_id(id: ClientId) {
     cfg_client_lost(id);
     client_update(id, |c| c.flags |= client_flag::DEAD);
 
-    server_client_clear_overlay(id);
     status_prompt_clear_id(id);
     status_message_clear_id(id);
 
     file_lost_client(id, libc::EINTR);
+    // The panes of the scene are not seen by this client any more.
+    drop(client_update(id, |c| c.redraw_scene.take()));
 
     with_state(|s| s.clients.close(id));
     log_debug!("lost client {:p}", id_bits(id));
 
     // The entry is closed, not freed: the client holds a reference to itself until the unref at
     // the end, so it is in the table for all the calls below, and no scope is open.
+    // The panes that this client showed may lose the focus now.
+    if let Some(w) = client_window(id) {
+        window_update_focus_id(w);
+    }
     cmd_wait_for_client_lost(id);
     cmdq_next_in(Some(id));
 
@@ -656,6 +592,11 @@ pub fn server_client_lost_id(id: ClientId) {
     if named && flags_of().intersects(client_flag::CONTROL | client_flag::TERMINAL) {
         events_fire_client("client-closed", id);
     }
+
+    client_update(id, |c| {
+        c.session = None;
+        c.last_session = None;
+    });
 
     if flags_of().intersects(client_flag::CONTROL) {
         control_stop(id);
@@ -909,12 +850,102 @@ fn server_client_update_scrollbar_hover(c: ClientId, type_: key_code_type, px: i
     }
 }
 
-/// Work out where a position in the window is: pane, scrollbar, border or nowhere.
+/// The position is on a border of the pane: on a control or range of its status line, or else on
+/// the border itself.
+fn server_client_mouse_border(wp: PaneId, px: u32, py: u32) -> key_code_mouse_location {
+    log_debug!("mouse on pane %%{} border", wp.0);
+    window_pane_status_get_range_id(wp, px, py)
+        .map_or(key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER, |sr| {
+            keyc_mouse_location_control(sr.argument)
+        })
+}
+
+/// Is this border side on the outside edge of the window?
+fn server_client_outer_border(w: WindowId, side: &str, px: i64, py: i64) -> bool {
+    let (wsx, wsy) = with_state(|st| st.windows.with_any(w, |w| (w.sx, w.sy))).unwrap_or_default();
+    match side {
+        "Left" => px == 0,
+        "Right" => px == i64::from(wsx) - 1,
+        "Top" => py == 0,
+        _ => py == i64::from(wsy) - 1,
+    }
+}
+
+/// Which border of the pane `fwp` the position is on, if any, for the pane `wp` under the mouse.
+fn server_client_pane_border_side(
+    wp: PaneId,
+    fwp: PaneId,
+    px: i64,
+    py: i64,
+    separate: bool,
+) -> Option<&'static str> {
+    let floating = pane_is_floating_id(fwp);
+    if !window_pane_is_visible_id(fwp)
+        || (floating && window_pane_get_pane_lines_id(fwp) == pane_lines::PANE_LINES_NONE)
+    {
+        return None;
+    }
+    let fgeom = pane_box(fwp)?;
+    let sb_pos = pane_box(wp)?.sb_pos;
+    let (fxoff, fyoff) = (fgeom.xoff, fgeom.yoff);
+    let (fsx, fsy) = (fgeom.sx, fgeom.sy);
+    // The borders are outside the scrollbar of that pane.
+    let (sb_w, sb_pad) = if window_pane_scrollbar_reserve_id(fwp) {
+        (fgeom.sb_width, fgeom.sb_pad)
+    } else {
+        (0, 0)
+    };
+    let bdr_top = fyoff - 1;
+    let bdr_bottom = fyoff + fsy;
+    let mut bdr_left = fxoff - 1;
+    let bdr_right = if sb_pos == PANE_SCROLLBARS_LEFT {
+        bdr_left -= sb_pad + sb_w;
+        fxoff + fsx
+    } else {
+        // PANE_SCROLLBARS_RIGHT or none.
+        fxoff + fsx + sb_pad + sb_w
+    };
+    // The scrollbar is part of the borders of a floating pane.
+    let right_limit = if floating { bdr_right } else { fxoff + fsx };
+    // C 3.7 (9aa9a92f72) checks the top border only for a floating pane here, which would make
+    // the top border of a tiled pane with a status line "nowhere"; 3.8 checks it for all panes.
+    if py >= fyoff - 1 && py <= fyoff + fsy {
+        if px == bdr_right {
+            return Some("Right");
+        }
+        // Also check the left border.
+        if (pane_is_floating_id(wp) || separate) && px == bdr_left {
+            return Some("Left");
+        }
+    }
+    if px >= bdr_left && px <= right_limit {
+        // The cells beside the bottom corners of a floating pane also resize.
+        if floating && py == bdr_bottom {
+            if px == bdr_left + 1 {
+                return Some("Left");
+            }
+            if px == bdr_right - 1 {
+                return Some("Right");
+            }
+        }
+        if py == bdr_bottom {
+            return Some("Bottom");
+        }
+        if py == bdr_top {
+            return Some("Top");
+        }
+    }
+    None
+}
+
+/// Work out where a position in the window is: pane, scrollbar, border or control, or nowhere.
+/// `side` is the side of the border that the position is on, if it can be dragged.
 fn server_client_check_mouse_in_pane(
     wp: PaneId,
     px: u32,
     py: u32,
     sl_mpos: &mut u32,
+    side: &mut Option<&'static str>,
 ) -> key_code_mouse_location {
     use crate::key_code_mouse_location::*;
     // A pane that is gone (C reads a freed pane) is nowhere.
@@ -928,8 +959,10 @@ fn server_client_check_mouse_in_pane(
     // Positions are signed (like the ints of C): a border can be at -1.
     let (xoff, yoff) = (geom.xoff, geom.yoff);
     let (psx, psy) = (geom.sx, geom.sy);
+    let border_at = (px, py);
     let (px, py) = (px as i64, py as i64);
     let floating = pane_is_floating_id(wp);
+    let separate = w.is_some_and(window_border_type_is_separate_id);
 
     let sb_overlay = window_pane_scrollbar_overlay_id(wp);
     let (mut sb_w, sb_pad) = if window_pane_scrollbar_visible_id(wp) {
@@ -983,8 +1016,10 @@ fn server_client_check_mouse_in_pane(
         && py != yoff + psy)
         || (yoff == 0 && py < psy)
         || (py >= yoff && py < yoff + psy))
-        && ((sb_pos == PANE_SCROLLBARS_RIGHT && px < xoff + psx + sb_pad + sb_w)
-            || (sb_pos == PANE_SCROLLBARS_LEFT && px < xoff + psx - sb_pad - sb_w))
+        && ((sb_pos == PANE_SCROLLBARS_RIGHT && px >= xoff && px < xoff + psx + sb_pad + sb_w)
+            || (sb_pos == PANE_SCROLLBARS_LEFT
+                && px >= xoff - sb_pad - sb_w
+                && px < xoff + psx - sb_pad - sb_w))
     {
         // Check if in the scrollbar.
         if (sb_pos == PANE_SCROLLBARS_RIGHT
@@ -1005,65 +1040,43 @@ fn server_client_check_mouse_in_pane(
                 // py > sl_bottom
                 KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
             }
-        } else if floating
-            && window_pane_get_pane_lines_id(wp) != pane_lines::PANE_LINES_NONE
+        } else if (separate
+            || (floating && window_pane_get_pane_lines_id(wp) != pane_lines::PANE_LINES_NONE))
             && (px == bdr_left || py == yoff - 1 || py == yoff + psy)
         {
-            // Floating pane left, bottom or top border.
-            KEYC_MOUSE_LOCATION_BORDER
+            // Floating or separate left, bottom or top border.
+            let at = if px == bdr_left {
+                "Left"
+            } else if py == yoff - 1 {
+                "Top"
+            } else {
+                "Bottom"
+            };
+            if floating || !w.is_some_and(|w| server_client_outer_border(w, at, px, py)) {
+                *side = Some(at);
+            }
+            server_client_mouse_border(wp, border_at.0, border_at.1)
         } else {
             // Must be inside the pane.
             KEYC_MOUSE_LOCATION_PANE
         }
     } else {
-        // Try the pane borders.
-        let border = w.is_some_and(|w| {
-            window_pane_ids(w).any(|fwp| {
-                if !window_pane_is_visible_id(fwp) {
-                    return false;
-                }
-                if pane_is_floating_id(fwp)
-                    && window_pane_get_pane_lines_id(fwp) == pane_lines::PANE_LINES_NONE
-                {
-                    return false;
-                }
-                let Some(fgeom) = pane_box(fwp) else {
-                    return false;
-                };
-                let (fxoff, fyoff) = (fgeom.xoff, fgeom.yoff);
-                let (fsx, fsy) = (fgeom.sx, fgeom.sy);
-                // The borders are outside the scrollbar of that pane.
-                let (sb_w, sb_pad) = if window_pane_scrollbar_reserve_id(fwp) {
-                    (fgeom.sb_width, fgeom.sb_pad)
-                } else {
-                    (0, 0)
-                };
-                let bdr_top = fyoff - 1;
-                let bdr_bottom = fyoff + fsy;
-                let mut bdr_left = fxoff - 1;
-                let bdr_right = if sb_pos == PANE_SCROLLBARS_LEFT {
-                    bdr_left -= sb_pad + sb_w;
-                    fxoff + fsx
-                } else {
-                    // PANE_SCROLLBARS_RIGHT or none.
-                    fxoff + fsx + sb_pad + sb_w
-                };
-                // C 3.7 (9aa9a92f72) checks the top border only for a floating pane here, which
-                // would make the top border of a tiled pane with a status line "nowhere"; 3.8
-                // checks it for all panes.
-                (py >= fyoff - 1
-                    && py <= fyoff + fsy
-                    && (px == bdr_right
-                        // Floating pane, check left border.
-                        || (floating && px == bdr_left)))
-                    || (px >= bdr_left && px <= fxoff + fsx && (py == bdr_bottom || py == bdr_top))
-            })
+        // Try the pane borders, of this pane first.
+        let border = w.and_then(|w| {
+            std::iter::once(wp)
+                .chain(window_pane_ids(w).filter(|&fwp| fwp != wp))
+                .find_map(|fwp| {
+                    server_client_pane_border_side(wp, fwp, px, py, separate).map(|at| (w, fwp, at))
+                })
         });
-        if border {
-            KEYC_MOUSE_LOCATION_BORDER
-        } else {
-            KEYC_MOUSE_LOCATION_NOWHERE
+        let Some((w, bwp, at)) = border else {
+            return KEYC_MOUSE_LOCATION_NOWHERE;
+        };
+        // Tiled borders on the edge cannot be dragged.
+        if pane_is_floating_id(bwp) || !server_client_outer_border(w, at, px, py) {
+            *side = Some(at);
         }
+        server_client_mouse_border(wp, border_at.0, border_at.1)
     }
 }
 
@@ -1073,9 +1086,6 @@ fn server_client_check_mouse_in_pane(
 struct MouseState {
     flags: client_flag,
     drag_flag: i32,
-    drag_status: i32,
-    drag_x: u32,
-    drag_y: u32,
 }
 
 /// The type of a mouse event, the position and the button that its key uses, and what the client
@@ -1093,6 +1103,14 @@ struct MouseStep {
     delete_click_timer: bool,
     /// A drag starts: it does not come from the status line (yet).
     clear_drag_status: bool,
+}
+
+/// Is this a move of the mouse with no button?
+fn server_client_is_mouse_move(m: &mouse_event) -> bool {
+    if m.sgr_type != b' ' as u32 {
+        return MOUSE_DRAG(m.sgr_b) && MOUSE_RELEASE(m.sgr_b);
+    }
+    MOUSE_DRAG(m.b) && MOUSE_RELEASE(m.b) && MOUSE_RELEASE(m.lb)
 }
 
 /// Work out what a mouse event is (as `server_client_check_mouse` does at its start), with no
@@ -1114,12 +1132,7 @@ fn mouse_step(m: &mouse_event, key: key_code, state: &MouseState) -> Option<Mous
         step.type_ = key_code_type::KEYC_TYPE_DOUBLECLICK;
         (step.x, step.y, step.b, step.ignore) = (x, y, m.b, 1);
         log_debug!("double-click at {},{}", step.x, step.y);
-    } else if (m.sgr_type != b' ' as u32 && MOUSE_DRAG(m.sgr_b) && MOUSE_RELEASE(m.sgr_b))
-        || (m.sgr_type == b' ' as u32
-            && MOUSE_DRAG(m.b)
-            && MOUSE_RELEASE(m.b)
-            && MOUSE_RELEASE(m.lb))
-    {
+    } else if server_client_is_mouse_move(m) {
         step.type_ = key_code_type::KEYC_TYPE_MOUSEMOVE;
         (step.x, step.y, step.b) = (x, y, 0);
         log_debug!("move at {},{}", step.x, step.y);
@@ -1129,9 +1142,6 @@ fn mouse_step(m: &mouse_event, key: key_code, state: &MouseState) -> Option<Mous
             (step.x, step.y, step.b) = (x, y, m.b);
             if x == m.lx && y == m.ly {
                 return None;
-            }
-            if state.drag_status != 0 {
-                (step.x, step.y) = (state.drag_x, state.drag_y);
             }
             log_debug!("drag update at {},{}", step.x, step.y);
         } else {
@@ -1223,6 +1233,367 @@ fn mouse_key_modifiers(b: u32) -> key_code {
     key
 }
 
+/// Where a mouse event at (`x`, `y`) of the terminal is on the status line, on the side status
+/// line or on its border (`NOWHERE` if it is on none of them), and set the status fields of `m`.
+/// `s` is the session of the client. None if what the range points at is gone.
+fn server_client_check_mouse_status(
+    c: ClientId,
+    s: SessionId,
+    m: &mut mouse_event,
+    type_: key_code_type,
+    x: u32,
+    y: u32,
+) -> Option<key_code_mouse_location> {
+    use key_code_mouse_location::*;
+
+    m.statusat = status_at_line_id(c);
+    m.statuslines = status_line_size_id(c);
+    let Some((mflag, mloc, status_drag, sideat, sidewidth, side_rows)) = with_client(c, |cl| {
+        (
+            cl.tty.mouse_drag_flag,
+            cl.tty.mouse_drag_location,
+            cl.tty.mouse_drag_status != 0,
+            status_side_at_column(cl),
+            status_side_size(cl),
+            status_side_rows(cl),
+        )
+    }) else {
+        return Some(KEYC_MOUSE_LOCATION_NOWHERE);
+    };
+    (m.sideat, m.sidewidth) = (sideat, sidewidth);
+
+    // A drag of the border goes on wherever the mouse is.
+    if mflag != 0 && mloc == KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER {
+        return Some(mloc);
+    }
+    let mut side = false;
+    let start_drag = || {
+        if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && mflag == 0 {
+            client_update(c, |cl| cl.tty.mouse_drag_status = 1);
+        }
+    };
+
+    let sr = if m.statusat != -1 && y >= m.statusat as u32 && y < m.statusat as u32 + m.statuslines
+    {
+        start_drag();
+        status_get_range(c, x, y - m.statusat as u32)
+    } else {
+        // A drag that began on a status line stays there: it is no drag of a pane.
+        let not_on_status = if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && status_drag {
+            mloc
+        } else {
+            KEYC_MOUSE_LOCATION_NOWHERE
+        };
+        let Ok(at) = u32::try_from(m.sideat) else {
+            return Some(not_on_status);
+        };
+        let top = if m.statusat == 0 { m.statuslines } else { 0 };
+        if x < at || x >= at + m.sidewidth || y < top || y - top >= side_rows {
+            return Some(not_on_status);
+        }
+        // The column of the line next to the window area.
+        let separator = if at == 0 { m.sidewidth - 1 } else { at };
+        start_drag();
+        if m.sidewidth > 1 && x == separator {
+            return Some(KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER);
+        }
+        side = true;
+        status_side_get_range(c, x - at, y - top)
+    };
+    // The location on the side status line has keys of its own.
+    let on = |status, side_status| if side { side_status } else { status };
+    let Some(sr) = sr else {
+        return Some(on(
+            KEYC_MOUSE_LOCATION_STATUS_DEFAULT,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_DEFAULT,
+        ));
+    };
+
+    let range = on(KEYC_MOUSE_LOCATION_STATUS, KEYC_MOUSE_LOCATION_SIDE_STATUS);
+    Some(match sr.type_ {
+        style_range_type::STYLE_RANGE_NONE => return None,
+        style_range_type::STYLE_RANGE_LEFT => {
+            log_debug!("mouse range: left");
+            on(
+                KEYC_MOUSE_LOCATION_STATUS_LEFT,
+                KEYC_MOUSE_LOCATION_SIDE_STATUS_LEFT,
+            )
+        }
+        style_range_type::STYLE_RANGE_RIGHT => {
+            log_debug!("mouse range: right");
+            on(
+                KEYC_MOUSE_LOCATION_STATUS_RIGHT,
+                KEYC_MOUSE_LOCATION_SIDE_STATUS_RIGHT,
+            )
+        }
+        style_range_type::STYLE_RANGE_PANE => {
+            window_pane_find_id(sr.argument)?;
+            m.wp = sr.argument as i32;
+            log_debug!("mouse range: pane %%{}", m.wp);
+            range
+        }
+        style_range_type::STYLE_RANGE_WINDOW => {
+            let fw = session_winlink_at(s, sr.argument as i32).and_then(winlink_window)?;
+            m.w = fw.0 as i32;
+            log_debug!("mouse range: window @{}", m.w);
+            range
+        }
+        style_range_type::STYLE_RANGE_SESSION => {
+            session_find_id(sr.argument)?;
+            m.s = sr.argument as i32;
+            log_debug!("mouse range: session ${}", m.s);
+            range
+        }
+        style_range_type::STYLE_RANGE_USER => {
+            log_debug!("mouse range: user");
+            range
+        }
+        style_range_type::STYLE_RANGE_CONTROL => {
+            let n = sr.argument; // parsing keeps this < 10
+            log_debug!("mouse range: control {}", n);
+            on(
+                keyc_mouse_location_control(n),
+                keyc_mouse_location_side_control(n),
+            )
+        }
+    })
+}
+
+/// The name of a mouse location, as in the names of the mouse keys.
+fn server_client_mouse_location_name(loc: key_code_mouse_location) -> &'static str {
+    use key_code_mouse_location::*;
+    match loc {
+        KEYC_MOUSE_LOCATION_PANE => "Pane",
+        KEYC_MOUSE_LOCATION_STATUS => "Status",
+        KEYC_MOUSE_LOCATION_STATUS_LEFT => "StatusLeft",
+        KEYC_MOUSE_LOCATION_STATUS_RIGHT => "StatusRight",
+        KEYC_MOUSE_LOCATION_STATUS_DEFAULT => "StatusDefault",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER => "SideStatusBorder",
+        KEYC_MOUSE_LOCATION_BORDER => "Border",
+        KEYC_MOUSE_LOCATION_SCROLLBAR_UP => "ScrollbarUp",
+        KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER => "ScrollbarSlider",
+        KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN => "ScrollbarDown",
+        KEYC_MOUSE_LOCATION_EMPTY => "Empty",
+        KEYC_MOUSE_LOCATION_CONTROL0 => "Control0",
+        KEYC_MOUSE_LOCATION_CONTROL1 => "Control1",
+        KEYC_MOUSE_LOCATION_CONTROL2 => "Control2",
+        KEYC_MOUSE_LOCATION_CONTROL3 => "Control3",
+        KEYC_MOUSE_LOCATION_CONTROL4 => "Control4",
+        KEYC_MOUSE_LOCATION_CONTROL5 => "Control5",
+        KEYC_MOUSE_LOCATION_CONTROL6 => "Control6",
+        KEYC_MOUSE_LOCATION_CONTROL7 => "Control7",
+        KEYC_MOUSE_LOCATION_CONTROL8 => "Control8",
+        KEYC_MOUSE_LOCATION_CONTROL9 => "Control9",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS => "SideStatus",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_LEFT => "SideStatusLeft",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_RIGHT => "SideStatusRight",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_DEFAULT => "SideStatusDefault",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL0 => "SideStatusControl0",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL1 => "SideStatusControl1",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL2 => "SideStatusControl2",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL3 => "SideStatusControl3",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL4 => "SideStatusControl4",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL5 => "SideStatusControl5",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL6 => "SideStatusControl6",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL7 => "SideStatusControl7",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL8 => "SideStatusControl8",
+        KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL9 => "SideStatusControl9",
+        KEYC_MOUSE_LOCATION_NOWHERE => "Nowhere",
+    }
+}
+
+/// Can the mouse pointer shape of the terminal of the client be changed?
+fn server_client_can_set_pointer(c: ClientId) -> bool {
+    let has = with_client(c, |cl| {
+        cl.tty
+            .term
+            .as_deref()
+            .is_some_and(|term| term.has(tty_code_code::TTYC_SPT))
+    });
+    has == Some(true)
+        && with_client(c, client_session_id)
+            .flatten()
+            .is_some_and(|s| session_number_option(s, "mouse-pointer") != Some(0))
+}
+
+/// The side of a side status line border: the one next to the window area.
+fn side_status_border_side(m: &mouse_event, loc: key_code_mouse_location) -> Option<&'static str> {
+    (loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER)
+        .then_some(if m.sideat == 0 { "Right" } else { "Left" })
+}
+
+/// Set the mouse pointer shape for what is under the mouse.
+fn server_client_update_pointer(
+    c: ClientId,
+    m: &mouse_event,
+    type_: key_code_type,
+    loc: key_code_mouse_location,
+    wp: Option<PaneId>,
+    side: Option<&str>,
+) {
+    if !server_client_can_set_pointer(c) {
+        return;
+    }
+    let Some(s) = with_client(c, client_session_id).flatten() else {
+        return;
+    };
+    if session_number_option(s, "mouse").unwrap_or(0) == 0 {
+        return;
+    }
+    let Some(w) = session_curw(s).and_then(winlink_window) else {
+        return;
+    };
+    let owner = wp.map_or(OptionsOwner::Window(w), OptionsOwner::Pane);
+    let option = if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE
+        && wp.is_some_and(|wp| window_pane_mode_id(wp) == WINDOW_PANE_COPY_MODE)
+    {
+        "copy-mode-pointer-shape"
+    } else {
+        "pointer-shape"
+    };
+    let Some(template) = options_read(&[owner], |sets| sets[0].string(option)) else {
+        return;
+    };
+    let buttons = if m.sgr_type != u32::from(b' ') {
+        m.sgr_b
+    } else {
+        m.b
+    };
+
+    let mut ft = FormatTree::new(Some(c), None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(Some(c), Some(s), session_curw(s), wp);
+    ft.add("mouse_location", server_client_mouse_location_name(loc));
+    ft.add("border_side", side.unwrap_or_default());
+    let held = |mask: u32| u32::from(buttons & mask != 0);
+    ft.add("mouse_shift", held(MOUSE_MASK_SHIFT));
+    ft.add("mouse_meta", held(MOUSE_MASK_META));
+    ft.add("mouse_ctrl", held(MOUSE_MASK_CTRL));
+    ft.add(
+        "mouse_drag",
+        u32::from(type_ == key_code_type::KEYC_TYPE_MOUSEDRAG),
+    );
+    let shape = ft.expand(&template);
+    drop(ft);
+
+    client_update(c, |cl| {
+        if cl.tty.term.is_some() {
+            tty_set_pointer(&mut cl.tty, &shape);
+        }
+    });
+}
+
+/// The pointer for a mouse event that is for no pane, border or status line.
+fn server_client_update_pointer_outside(c: ClientId, m: &mouse_event, type_: key_code_type) {
+    if matches!(
+        type_,
+        key_code_type::KEYC_TYPE_MOUSEMOVE | key_code_type::KEYC_TYPE_MOUSEUP
+    ) {
+        let empty = key_code_mouse_location::KEYC_MOUSE_LOCATION_EMPTY;
+        server_client_update_pointer(c, m, type_, empty, None, None);
+    }
+}
+
+/// The row of the window area for the row `y` of the terminal (a row of the status line gives the
+/// row of the window next to it).
+fn mouse_window_row(m: &mouse_event, y: u32) -> u32 {
+    if m.statusat == 0 && y >= m.statuslines {
+        y - m.statuslines
+    } else if m.statusat > 0 && y >= m.statusat as u32 {
+        m.statusat as u32 - 1
+    } else {
+        y
+    }
+}
+
+/// The position in the window for a position of the terminal, and set the window offset of `m`.
+/// None if it is outside the area that the client shows.
+fn server_client_mouse_window_pos(
+    c: ClientId,
+    m: &mut mouse_event,
+    x: u32,
+    y: u32,
+) -> Option<(u32, u32)> {
+    let (px, py) = (m.window_x(x), mouse_window_row(m, y));
+    let (_, ox, oy, sx, sy) = with_client(c, |cl| tty_window_offset(&cl.tty)).unwrap_or_default();
+    (m.ox, m.oy) = (ox, oy);
+    log_debug!("mouse window at {},{} ({}x{})", ox, oy, sx, sy);
+    (px <= sx && py <= sy).then(|| (px + ox, py + oy))
+}
+
+/// Set the pointer for the position of a mouse event, with no key: at the end of a drag, and when
+/// what is under the mouse changes.
+fn server_client_update_pointer_at(c: ClientId, m: &mouse_event, type_: key_code_type) {
+    use key_code_mouse_location::*;
+
+    let Some(s) = with_client(c, client_session_id).flatten() else {
+        return;
+    };
+    let Some(w) = session_curw(s).and_then(winlink_window) else {
+        return;
+    };
+    let mut hover = *m;
+    hover.sidebar = with_client(c, sidebar_width).unwrap_or(0);
+    let (x, y) = (hover.x, hover.y);
+    let mut wp = None;
+    let mut side = None;
+    let mut sl_mpos = 0;
+    let mut loc = server_client_check_mouse_status(c, s, &mut hover, type_, x, y)
+        .unwrap_or(KEYC_MOUSE_LOCATION_STATUS);
+    if loc == KEYC_MOUSE_LOCATION_NOWHERE {
+        let in_sidebar = hover.in_sidebar(x) && !(hover.statusat > 0 && y >= hover.statusat as u32);
+        if !in_sidebar && let Some((px, py)) = server_client_mouse_window_pos(c, &mut hover, x, y) {
+            wp = window_get_active_at_id(w, px, py);
+            if let Some(wp) = wp {
+                loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos, &mut side);
+            }
+        }
+        if wp.is_none() {
+            loc = KEYC_MOUSE_LOCATION_EMPTY;
+        }
+    } else {
+        side = side_status_border_side(&hover, loc);
+    }
+    if wp.is_none() && window_modal_id(w).is_some() {
+        (loc, side) = (KEYC_MOUSE_LOCATION_EMPTY, None);
+    }
+    server_client_update_pointer(c, &hover, type_, loc, wp, side);
+}
+
+/// Set the pointer again after what is under the mouse changed, with no mouse event.
+fn server_client_update_pointer_mode(c: ClientId, w: WindowId) {
+    let Some((flags, started, drag, b, x, y)) = with_client(c, |cl| {
+        (
+            cl.flags,
+            cl.tty.flags.intersects(tty_flags::TTY_STARTED),
+            cl.tty.mouse_drag_flag,
+            cl.tty.mouse_last_modifiers,
+            cl.tty.mouse_last_x,
+            cl.tty.mouse_last_y,
+        )
+    }) else {
+        return;
+    };
+    let menu = with_state(|st| st.windows.with_any(w, |win| win.menu)).flatten();
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS | client_flag::READONLY)
+        || !started
+        || menu.is_some()
+        || drag != 0
+    {
+        return;
+    }
+    let Ok(b) = u32::try_from(b) else {
+        return;
+    };
+    let m = mouse_event {
+        x,
+        y,
+        b,
+        sgr_type: u32::from(b' '),
+        ..Default::default()
+    };
+    server_client_update_pointer_at(c, &m, key_code_type::KEYC_TYPE_MOUSEMOVE);
+}
+
 /// Check for mouse keys.
 pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code {
     // The client has a session with a current window here (C reads them without a check).
@@ -1248,17 +1619,12 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
 
     let mut key: key_code;
 
-    let mut loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE;
-
     let Some((last_pane, state)) = with_client(c, |cl| {
         (
             cl.tty.mouse_last_pane,
             MouseState {
                 flags: cl.flags,
                 drag_flag: cl.tty.mouse_drag_flag,
-                drag_status: cl.tty.mouse_drag_status,
-                drag_x: cl.tty.mouse_drag_x,
-                drag_y: cl.tty.mouse_drag_y,
             },
         )
     }) else {
@@ -1310,67 +1676,19 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
     m.ignore = ignore;
 
     // Is this on the status line?
-    m.statusat = status_at_line_id(c);
-    m.statuslines = status_line_size_id(c);
     m.sidebar = with_client(c, sidebar_width).unwrap_or(0);
-    if m.statusat != -1 && y >= m.statusat as u32 && y < m.statusat as u32 + m.statuslines {
-        if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && drag_flag() == 0 {
-            client_update(c, |cl| cl.tty.mouse_drag_status = 1);
+    let Some(mut loc) = server_client_check_mouse_status(c, s, m, type_, x, y) else {
+        if window_modal_id(w).is_some() {
+            server_client_update_pointer_outside(c, m, type_);
         }
-        if let Some(sr) = status_get_range(c, x, y - m.statusat as u32) {
-            match sr.type_ {
-                style_range_type::STYLE_RANGE_NONE => return KEYC_UNKNOWN,
-                style_range_type::STYLE_RANGE_LEFT => {
-                    log_debug!("mouse range: left");
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_LEFT;
-                }
-                style_range_type::STYLE_RANGE_RIGHT => {
-                    log_debug!("mouse range: right");
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_RIGHT;
-                }
-                style_range_type::STYLE_RANGE_PANE => {
-                    if window_pane_find_id(sr.argument).is_none() {
-                        return KEYC_UNKNOWN;
-                    }
-                    m.wp = sr.argument as i32;
-
-                    log_debug!("mouse range: pane %%{}", m.wp);
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                }
-                style_range_type::STYLE_RANGE_WINDOW => {
-                    let Some(fw) =
-                        session_winlink_at(s, sr.argument as i32).and_then(winlink_window)
-                    else {
-                        return KEYC_UNKNOWN;
-                    };
-                    m.w = fw.0 as i32;
-
-                    log_debug!("mouse range: window @{}", m.w);
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                }
-                style_range_type::STYLE_RANGE_SESSION => {
-                    if session_find_id(sr.argument).is_none() {
-                        return KEYC_UNKNOWN;
-                    }
-                    m.s = sr.argument as i32;
-
-                    log_debug!("mouse range: session ${}", m.s);
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                }
-                style_range_type::STYLE_RANGE_USER => {
-                    log_debug!("mouse range: user");
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                }
-                style_range_type::STYLE_RANGE_CONTROL => {
-                    let n = sr.argument; // parsing keeps this < 10
-                    log_debug!("mouse range: control {}", n);
-                    loc = keyc_mouse_location_control(n);
-                }
-            }
-        } else {
-            loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_DEFAULT;
-        }
+        return KEYC_UNKNOWN;
+    };
+    // A modal pane takes no status line events.
+    if window_modal_id(w).is_some() && loc != key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE {
+        server_client_update_pointer_outside(c, m, type_);
+        return KEYC_UNKNOWN;
     }
+    let mut side = side_status_border_side(m, loc);
 
     // Not on status line. Adjust position and check for border, pane, or
     // scrollbar.
@@ -1382,38 +1700,26 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
                 m.w = pane_window_id(lwp).map_or(-1, |w| w.0 as i32);
             }
         } else {
-            if m.statusat == 0 && y >= m.statuslines {
-                py = y - m.statuslines;
-            } else if m.statusat > 0 && y >= m.statusat as u32 {
-                py = m.statusat as u32 - 1;
-            } else {
-                py = y;
-            }
-
             // The window area starts after the sidebar. An event in the sidebar columns
             // belongs to the sidebar and is not a key: it can click an entry or scroll.
             // (A drag that is going on goes on in the window, at its left edge.)
-            if x < m.sidebar && drag_flag() == 0 && !(m.statusat > 0 && y >= m.statusat as u32) {
+            if m.in_sidebar(x) && drag_flag() == 0 && !(m.statusat > 0 && y >= m.statusat as u32) {
                 // No click sequence starts in the sidebar.
                 client_update(c, |cl| {
                     cl.flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
                 });
                 server_client_update_scrollbar_hover(c, type_, -1, -1);
-                agent_sidebar_mouse(c, type_, b, py);
+                // The pointer over the sidebar is the one over an empty area.
+                server_client_update_pointer_outside(c, m, type_);
+                agent_sidebar_mouse(c, type_, b, mouse_window_row(m, y));
                 return KEYC_UNKNOWN;
             }
-            px = x.saturating_sub(m.sidebar);
-
-            let (_, ox, oy, sx, sy) =
-                with_client(c, |cl| tty_window_offset(&cl.tty)).unwrap_or_default();
-            (m.ox, m.oy) = (ox, oy);
-            log_debug!("mouse window @{} at {},{} ({}x{})", w.0, m.ox, m.oy, sx, sy);
-            if px > sx || py > sy {
+            let Some(at) = server_client_mouse_window_pos(c, m, x, y) else {
                 server_client_update_scrollbar_hover(c, type_, -1, -1);
+                server_client_update_pointer_outside(c, m, type_);
                 return KEYC_UNKNOWN;
-            }
-            px += m.ox;
-            py += m.oy;
+            };
+            (px, py) = at;
             let mut modal_drag = false;
             if let Some(modal) = window_modal_id(w)
                 && !window_pane_contains_id(modal, px, py)
@@ -1450,6 +1756,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
                     {
                         server_kill_pane_id(modal);
                     }
+                    server_client_update_pointer_outside(c, m, type_);
                     return KEYC_UNKNOWN;
                 }
             }
@@ -1468,16 +1775,11 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
             }
             if let Some(wp) = wp {
                 if !modal_drag {
-                    loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos);
+                    loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos, &mut side);
                 }
 
                 if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
                     log_debug!("mouse {},{} on pane %%{}", x, y, wp.0);
-                } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
-                    if let Some(sr) = window_pane_status_get_range_id(wp, px, py) {
-                        loc = keyc_mouse_location_control(sr.argument);
-                    }
-                    log_debug!("mouse on pane %%{} border", wp.0);
                 } else if matches!(
                     loc,
                     key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_UP
@@ -1496,6 +1798,17 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
         }
     } else {
         server_client_update_scrollbar_hover(c, type_, -1, -1);
+    }
+
+    if drag_flag() == 0
+        && matches!(
+            type_,
+            key_code_type::KEYC_TYPE_MOUSEMOVE
+                | key_code_type::KEYC_TYPE_MOUSEUP
+                | key_code_type::KEYC_TYPE_MOUSEDRAG
+        )
+    {
+        server_client_update_pointer(c, m, type_, loc, wp, side);
     }
 
     // Reset click type or add a click timer if needed.
@@ -1552,7 +1865,6 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
 
         // End a mouse drag by passing a MouseDragEnd key corresponding
         // to the button that started the drag.
-        type_ = key_code_type::KEYC_TYPE_MOUSEDRAGEND;
         client_update(c, |cl| {
             cl.tty.mouse_drag_update = MouseDragUpdate::Off;
             cl.tty.mouse_drag_release = MouseDragRelease::Off;
@@ -1561,6 +1873,13 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
             cl.tty.mouse_slider_mpos = -1;
             cl.tty.mouse_last_pane = -1;
         });
+        if matches!(
+            type_,
+            key_code_type::KEYC_TYPE_MOUSEUP | key_code_type::KEYC_TYPE_MOUSEMOVE
+        ) {
+            server_client_update_pointer_at(c, m, type_);
+        }
+        type_ = key_code_type::KEYC_TYPE_MOUSEDRAGEND;
     }
 
     // Convert to a key binding.
@@ -1572,7 +1891,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
             && Some(wp) != window_active_id(w)
             && session_number_option(s, "focus-follows-mouse").unwrap_or(0) != 0
         {
-            window_redraw_active_switch_id(w, wp);
+            window_redraw_active_switch_id(w, wp, false);
             window_set_active_pane_id(w, wp, true);
             server_redraw_window_borders_id(w);
             server_status_window_id(w);
@@ -1582,15 +1901,15 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
         // Begin a drag by setting the flag to a non-zero value that
         // corresponds to the mouse button in use. If starting to drag
         // the scrollbar, store the relative position in the slider
-        // where the user grabbed. (px and py are 0 after an event on the status line, where
-        // C reads them unset.)
+        // where the user grabbed. (An event with no position in the window keeps the last one.)
         let (update, drag_status) = client_update(c, |cl| {
             let update = cl.tty.mouse_drag_update;
             if cl.tty.mouse_drag_flag == 0 {
+                cl.tty.mouse_drag_location = loc;
                 if cl.tty.mouse_drag_status != 0 {
                     cl.tty.mouse_drag_x = x;
                     cl.tty.mouse_drag_y = y;
-                } else {
+                } else if have_pos {
                     cl.tty.mouse_drag_x = px;
                     cl.tty.mouse_drag_y = py;
                 }
@@ -1603,8 +1922,7 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
             key = keyc::KEYC_DRAGGING as u64;
         }
 
-        // Change the pane if the drag did not start on status line. (C does not check for a
-        // missing pane or for an event on the status line, where px and py are not set.)
+        // Change the pane if the drag did not start on status line.
         if drag_status == 0
             && lwp.is_none()
             && have_pos
@@ -1640,29 +1958,26 @@ pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code
     key
 }
 
-/// Is this a bracket paste key?
-fn server_client_is_bracket_paste(c: ClientId, key: key_code) -> bool {
-    if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
-        with_state(|st| {
-            st.clients.with_mut_any(c, |c| {
-                c.flags |= client_flag::BRACKETPASTING;
-                c.paste_time = current_time();
-            })
-        });
-        log_debug!("{}: bracket paste on", _b(&client_name_bytes(c)));
-        return false;
+/// Write a key of a bracketed paste to a pane, with control characters escaped. The markers of
+/// the paste stay as they are.
+fn server_client_paste(wp: PaneId, event: &key_event) {
+    let Some(buf) = &event.buf else {
+        return;
+    };
+    if KEYC_IS_PASTE(event.key) {
+        window_pane_paste_id(wp, event.key, buf);
+        return;
     }
-
-    if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
-        with_state(|st| {
-            st.clients
-                .with_mut_any(c, |c| c.flags &= !client_flag::BRACKETPASTING)
-        });
-        log_debug!("{}: bracket paste off", _b(&client_name_bytes(c)));
-        return false;
+    let mut out = Vec::with_capacity(buf.len());
+    for &b in buf.iter() {
+        if b & 0x80 != 0 {
+            out.push(b);
+        } else {
+            let flags = vis_flags::VIS_SAFE | vis_flags::VIS_NOSLASH;
+            vis__(&mut out, b.into(), flags, 0);
+        }
     }
-
-    with_client(c, |c| c.flags.intersects(client_flag::BRACKETPASTING)).unwrap_or(false)
+    window_pane_paste_id(wp, event.key, &out);
 }
 
 /// Is the gap between two events (the activity time and the one before it) shorter than `t`
@@ -1674,7 +1989,8 @@ fn server_client_is_fast(activity: timeval, last: timeval, t: i32) -> bool {
         sec -= 1;
         usec += 1000000;
     }
-    sec == 0 && usec < t as libc::suseconds_t * 1000
+    // In milliseconds: `t * 1000` does not fit where the microseconds are 32 bits wide.
+    sec == 0 && usec / 1000 < t as libc::suseconds_t
 }
 
 /// Is this fast enough to probably be a paste?
@@ -1831,7 +2147,11 @@ fn server_client_handle_dead_key(wp: Option<PaneId>, key: key_code) -> bool {
 
 /// The callback of the queue item of a key: it handles the key. The callback of the queue owns the
 /// event (it is freed after the call, or with the item if the item is removed before).
-fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd_retval {
+pub fn server_client_key_callback(
+    item_id: CmdqItemId,
+    event: &mut key_event,
+    delivered: KeyDelivery,
+) -> cmd_retval {
     let item = cmdq_item_exists(item_id).then_some(item_id);
     // The client of a key from send-keys -K is not the client of the queue.
     let ec = event.client;
@@ -1865,6 +2185,13 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                 if flags_now().intersects(CLIENT_UNATTACHEDFLAGS) {
                     break 'out;
                 }
+
+                // Check again what earlier queued commands may have opened.
+                if delivered == KeyDelivery::Consumed
+                    || server_client_offer_key(cid, event, delivered)
+                {
+                    break 'out;
+                }
                 wl = session_curw(s);
 
                 // Update the activity timer.
@@ -1876,6 +2203,25 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                     cl.activity_time = now;
                 });
                 session_update_activity_id(s, Some(now));
+
+                // Write paste keys without looking at key bindings. A paste cancels the prefix
+                // and key repeat, as a key with no binding does.
+                if key & KEYC_PASTE != 0 {
+                    if !server_client_is_default_key_table(cid, client_key_table(cid))
+                        || flags_now().intersects(client_flag::REPEAT)
+                    {
+                        server_client_set_key_table(cid, None);
+                        client_update(cid, |cl| cl.flags &= !client_flag::REPEAT);
+                        server_status_client_id(cid);
+                    }
+                    agent_sidebar_paste(cid);
+                    if !flags_now().intersects(client_flag::READONLY)
+                        && let Some(wp) = wl.and_then(winlink_window).and_then(window_active_id)
+                    {
+                        server_client_paste(wp, event);
+                    }
+                    break 'out;
+                }
 
                 // Check for mouse keys.
                 event.m.valid = false;
@@ -1892,8 +2238,10 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                     event.m.key = key;
 
                     // Mouse drag is in progress, so fire the callback (now that
-                    // the mouse event is valid).
+                    // the mouse event is valid). What it draws directly and the damage that it
+                    // records are one synchronized update.
                     if (key & KEYC_MASK_KEY) == keyc::KEYC_DRAGGING as u64 {
+                        client_update(cid, |cl| tty_sync_start(&mut cl.tty));
                         // The key is KEYC_DRAGGING only when an update is set. The event is
                         // copied: the update keeps no reference to it.
                         let ev = event.m;
@@ -1924,13 +2272,9 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                     break 'forward_key;
                 }
 
-                // Forward if bracket pasting.
-                if server_client_is_bracket_paste(cid, key) {
-                    break 'paste_key;
-                }
-
                 // Treat everything as a regular key when pasting is detected.
                 if !KEYC_IS_MOUSE(key)
+                    && (key & KEYC_MASK_KEY) != keyc::KEYC_PASTE_START as u64
                     && key != keyc::KEYC_FOCUS_IN as u64
                     && key != keyc::KEYC_FOCUS_OUT as u64
                     && (!key & KEYC_SENT) != 0
@@ -2080,22 +2424,17 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
                             break 'out;
                         }
 
-                        // No match, try the ANY key.
+                        // No match, try the ANY key, unless this is a mouse move. A move is
+                        // only reported when an application asks for it, so it does not exit
+                        // the prefix table.
+                        if key & KEYC_MASK_TYPE
+                            == KEYC_SHIFT_TYPE(key_code_type::KEYC_TYPE_MOUSEMOVE)
+                        {
+                            break 'forward_key;
+                        }
                         if key0 != keyc::KEYC_ANY as u64 {
                             key0 = keyc::KEYC_ANY as u64;
                             continue 'try_again;
-                        }
-
-                        // Binding movement keys is useless since we only turn them on when the
-                        // application requests, so don't let them exit the prefix table.
-                        if key == KEYC_MOUSEMOVE_PANE
-                            || key == KEYC_MOUSEMOVE_STATUS
-                            || key == KEYC_MOUSEMOVE_STATUS_LEFT
-                            || key == KEYC_MOUSEMOVE_STATUS_RIGHT
-                            || key == KEYC_MOUSEMOVE_STATUS_DEFAULT
-                            || key == KEYC_MOUSEMOVE_BORDER
-                        {
-                            break 'forward_key;
                         }
 
                         // No match in this table. If not in the root table or if repeating
@@ -2162,12 +2501,13 @@ fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd
 }
 
 /// Move a mouse event of the terminal to the window: the cells of the window area, scrolled by
-/// (`ox`, `oy`). A position on a status line or in the sidebar goes to (`u32::MAX`, `u32::MAX`).
-/// `m.statusat`, `m.statuslines` and `m.sidebar` tell where they are.
+/// (`ox`, `oy`). A position on a status line, on the side status line or in the sidebar goes to
+/// (`u32::MAX`, `u32::MAX`). The status, side and sidebar fields of `m` tell where they are.
 fn mouse_to_window(m: &mut mouse_event, ox: u32, oy: u32) {
-    let in_sidebar = m.x < m.sidebar;
-    m.x = m.x.wrapping_sub(m.sidebar).wrapping_add(ox);
-    if in_sidebar {
+    let left = m.side_left() + m.sidebar;
+    let outside = m.x < left || u32::try_from(m.sideat).is_ok_and(|at| at > 0 && m.x >= at);
+    m.x = m.x.wrapping_sub(left).wrapping_add(ox);
+    if outside {
         m.x = u32::MAX;
         m.y = u32::MAX;
     } else if m.statusat == 0 {
@@ -2197,8 +2537,12 @@ fn server_client_handle_menu_key(c: ClientId, event: &key_event) -> bool {
     // A shallow copy, as in C: it is never freed, the event keeps its buffer and client.
     let mut new_event: key_event = event.clone();
     if KEYC_IS_MOUSE(event.key) {
-        let (oox, ooy, sidebar) =
-            with_client(c, |cl| (cl.tty.oox, cl.tty.ooy, sidebar_width(cl))).unwrap_or_default();
+        let (oox, ooy, sidebar, sideat, sidewidth) = with_client(c, |cl| {
+            let side = (status_side_at_column(cl), status_side_size(cl));
+            (cl.tty.oox, cl.tty.ooy, sidebar_width(cl), side.0, side.1)
+        })
+        .unwrap_or_default();
+        (new_event.m.sideat, new_event.m.sidewidth) = (sideat, sidewidth);
         let m = &mut new_event.m;
         m.statusat = status_at_line_id(c);
         m.statuslines = status_line_size_id(c);
@@ -2220,13 +2564,17 @@ fn server_client_handle_capture_key(c: ClientId, s: SessionId, event: &key_event
         return false;
     };
     let capture = window_active_id(w);
-    if server_client_handle_dead_key(capture, event.key) {
+    let key = event.key & !KEYC_MASK_FLAGS;
+    let paste = event.key & KEYC_PASTE != 0;
+    if server_client_handle_dead_key(capture, key) {
         return true;
     }
-    if let Some(capture) = capture
+    // Pasted keys do not close a modal pane.
+    if !paste
+        && let Some(capture) = capture
         && window_modal_id(w) == Some(capture)
         && pane_flags_of(capture).intersects(window_pane_flags::PANE_CLOSEONCANCEL)
-        && (event.key == '\u{1b}' as key_code || event.key == ('c' as key_code | KEYC_CTRL))
+        && (key == '\u{1b}' as key_code || key == ('c' as key_code | KEYC_CTRL))
     {
         server_kill_pane_id(capture);
         return true;
@@ -2234,17 +2582,27 @@ fn server_client_handle_capture_key(c: ClientId, s: SessionId, event: &key_event
     if let Some(capture) = capture
         && pane_flags_of(capture).intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
         && window_pane_mode_first_id(capture).is_none()
-        && !KEYC_IS_MOUSE(event.key)
+        && (paste || !KEYC_IS_MOUSE(key) || window_pane_has_wait_item_id(capture))
         && !pane_flags_of(capture).intersects(window_pane_flags::PANE_EXITED)
     {
-        window_pane_key_ids(
-            capture,
-            Some(c),
-            Some(s),
-            session_curw(s),
-            event.key,
-            Some(&event.m),
-        );
+        if paste {
+            server_client_paste(capture, event);
+            return true;
+        }
+        let mut key = event.key;
+        let mut m = event.m;
+        // The queue waits for the pane: its mouse events cannot wait in it.
+        if KEYC_IS_MOUSE(key) {
+            let mut mouse = event.clone();
+            key = server_client_check_mouse(c, &mut mouse);
+            if key == KEYC_UNKNOWN || mouse.m.wp != capture.0 as i32 {
+                return true;
+            }
+            m = mouse.m;
+            m.valid = true;
+            m.key = key;
+        }
+        window_pane_key_ids(capture, Some(c), Some(s), session_curw(s), key, Some(&m));
         return true;
     }
 
@@ -2280,84 +2638,81 @@ fn server_client_handle_pane_prompt_key(c: ClientId, s: SessionId, event: &key_e
     false
 }
 
+/// Give a key to what takes it at once: the queue may be blocked. It gives true if the key was
+/// used or cannot be input. The status and pane prompts get a key only once, so `delivered` says
+/// if a waiting prompt had it already.
+pub fn server_client_offer_key(id: ClientId, ev: &key_event, delivered: KeyDelivery) -> bool {
+    // Check the client is good to accept input.
+    let Some((Some(s), flags)) = with_client(id, |c| (client_session_id(c), c.flags)) else {
+        return true;
+    };
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+        return true;
+    }
+    let key = ev.key & !KEYC_MASK_FLAGS;
+    if key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
+        server_client_report_theme(id, client_theme::THEME_LIGHT);
+        return true;
+    }
+    if key == keyc::KEYC_REPORT_DARK_THEME as u64 {
+        server_client_report_theme(id, client_theme::THEME_DARK);
+        return true;
+    }
+
+    // Read-only clients may still use key bindings.
+    if flags.intersects(client_flag::READONLY) {
+        return false;
+    }
+
+    // A move of the mouse leaves the message.
+    let message = with_client(id, |c| {
+        c.message_string.is_some().then_some(c.message_ignore_keys)
+    })
+    .filter(|_| key != keyc::KEYC_MOUSE as u64 || !server_client_is_mouse_move(&ev.m));
+    if let Some(Some(ignore)) = message {
+        if ignore != 0 {
+            return true;
+        }
+        status_message_clear_id(id);
+    }
+    // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
+    // captures all keys, then an open menu.
+    if server_client_handle_capture_key(id, s, ev) {
+        return true;
+    }
+    if delivered != KeyDelivery::NotOffered {
+        return false;
+    }
+    if with_client(id, |c| c.prompt_id.is_some()).unwrap_or(false) {
+        match status_prompt_key_id(id, ev.key, Some(ev.m)) {
+            prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
+                return true;
+            }
+            prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => {}
+        }
+    }
+    server_client_handle_pane_prompt_key(id, s, ev)
+}
+
 /// Handle a key event. With `after`, the key is run after that queue item (and the new item is
-/// given back in `next`) instead of at the end of the queue of the client. The queued callback
-/// owns the event. A key that is not queued (the client is gone, has no session or cannot take
-/// input, or a prompt or an overlay took the key) gives the event back.
+/// given back in `next`) instead of at the end of the queue of the client. The queue item owns
+/// the event. A key that is not queued (the client is gone, has no session or cannot take
+/// input, or a prompt or a pane took the key) gives the event back.
 fn server_client_handle_key0(
     id: ClientId,
     mut event: Box<key_event>,
     after: Option<CmdqItemId>,
     next: Option<&mut Option<CmdqItemId>>,
 ) -> Result<(), Box<key_event>> {
-    let ev = &mut *event;
-
-    // Check the client is good to accept input.
-    let Some((Some(s), flags)) = with_client(id, |c| (client_session_id(c), c.flags)) else {
-        return Err(event);
-    };
-    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-        return Err(event);
-    }
-    // Handle theme reporting keys before overlays so they work even when a popup is open.
-    if ev.key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
-        server_client_report_theme(id, client_theme::THEME_LIGHT);
-        return Err(event);
-    }
-    if ev.key == keyc::KEYC_REPORT_DARK_THEME as u64 {
-        server_client_report_theme(id, client_theme::THEME_DARK);
+    if server_client_offer_key(id, &event, KeyDelivery::NotOffered) {
         return Err(event);
     }
 
-    // Key presses in overlay mode, dead panes waiting for a key, modal cancel
-    // keys, panes capturing all keys and the command prompt are special cases.
-    // The queue might be blocked so they need to be processed immediately
-    // rather than queued.
-    if !flags.intersects(client_flag::READONLY) {
-        let message = with_client(id, |c| {
-            c.message_string.is_some().then_some(c.message_ignore_keys)
-        });
-        if let Some(Some(ignore)) = message {
-            if ignore != 0 {
-                return Err(event);
-            }
-            status_message_clear_id(id);
-        }
-        if let Some((ops, popup)) = with_client(id, |c| c.tty.overlay).flatten() {
-            let close = (ops.key)(id, popup, ev);
-            if close {
-                server_client_clear_overlay(id);
-            }
-            return Err(event);
-        }
-
-        // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
-        // captures all keys get them at once, not through the queue.
-        if server_client_handle_capture_key(id, s, ev) {
-            return Err(event);
-        }
-        if with_client(id, |c| c.prompt_id.is_some()).unwrap_or(false) {
-            match status_prompt_key_id(id, ev.key, Some(ev.m)) {
-                prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
-                    return Err(event);
-                }
-                prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => {}
-            }
-        }
-
-        if server_client_handle_pane_prompt_key(id, s, ev) {
-            return Err(event);
-        }
-    }
-
-    // Add the key to the queue so it happens after any commands queued by previous keys. The
-    // callback owns the event.
+    // Add the key to the queue so it happens after any commands queued by previous keys.
     if after.is_some() {
         event.client = Some(id);
     }
-    let item = cmdq_new_callback("server_client_key_callback", move |item| {
-        server_client_key_callback(item, &mut event)
-    });
+    let item = cmdq_new_key(event);
     if let Some(after) = after {
         with_state(|st| st.clients.with_mut_any(id, |c| c.references += 1));
         let item = cmdq_insert_after_id(after, item);
@@ -2389,7 +2744,9 @@ pub fn server_client_handle_key_after(
 }
 
 /// Client functions that need to happen every loop.
-pub fn server_client_loop() {
+/// Gives true if a pane became visible or invisible, so that the loop runs once more for the
+/// hooks.
+pub fn server_client_loop() -> bool {
     // Check for window resize. This is done before redrawing.
     for w in all_window_ids() {
         server_client_check_window_resize(w);
@@ -2413,6 +2770,7 @@ pub fn server_client_loop() {
             server_client_check_redraw(c);
             server_client_reset_state(c);
         }
+        redraw_check_scene(c);
     }
 
     // Any windows will have been redrawn as part of clients, so clear their flags now.
@@ -2439,15 +2797,29 @@ pub fn server_client_loop() {
                 })
             });
         }
+        // All clients have drawn the damage, or have kept it as a redraw of the window.
+        with_state(|st| {
+            st.windows.with_mut_any(w, |win| {
+                win.damage.clear();
+                #[cfg(feature = "images")]
+                {
+                    win.scroll_pending = false;
+                }
+                win.flags &= !window_flag::UPDATEPOINTER;
+            })
+        });
         check_window_name(w);
     }
 
-    // Send theme updates.
+    // Send theme updates and check pane visibility.
+    let mut changed = false;
     for w in all_window_ids() {
         for wp in window_pane_ids_of(w, PaneList::Panes) {
             window_pane_send_theme_update_id(wp);
+            changed |= window_pane_update_visible(wp);
         }
     }
+    changed
 }
 
 /// The panes of a window (in list order) that have one of the flags. It makes no vector for a
@@ -2737,7 +3109,7 @@ fn server_client_prompt_cursor(
 
     // The positions are signed: a floating pane can be partly outside the window.
     let Some(((_, ox, oy, sx, sy), sidebar)) =
-        with_client(c, |cl| (tty_window_offset(&cl.tty), sidebar_width(cl)))
+        with_client(c, |cl| (tty_window_offset(&cl.tty), status_window_left(cl)))
     else {
         return true;
     };
@@ -2748,14 +3120,13 @@ fn server_client_prompt_cursor(
     ) else {
         return true;
     };
-    let at_top = status_at_line_id(c) == 0;
-    let py = if at_top {
+    let py = if status_position_top(c) {
         geom.yoff
     } else {
         geom.yoff + geom.sy - 1
     };
     let px = geom.xoff + prompt_cx as i64;
-    if px < ox || px > ox + sx || py < oy || py > oy + sy {
+    if px < ox || px > ox + sx || py < oy || py >= oy + sy {
         return true;
     }
 
@@ -2765,7 +3136,7 @@ fn server_client_prompt_cursor(
     // The cursor must not be under a floating pane (the ranges are in window positions).
     let r = window_visible_ranges_id(wp, px as u32, py as u32, 1, None);
     if window_position_is_visible(Some(&r), px as u32) {
-        if at_top {
+        if status_at_line_id(c) == 0 {
             *cy += status_line_size_id(c);
         }
         *mode |= mode_flag::MODE_CURSOR;
@@ -2776,14 +3147,15 @@ fn server_client_prompt_cursor(
 /// Where the screen comes from that sets the mode of the terminal.
 #[derive(Clone, Copy)]
 enum ModeScreen {
-    /// There is no screen (the overlay or the menu is gone).
+    /// There is no screen (the menu or the pane is gone).
     None,
-    Overlay(&'static overlay_ops, PopupId),
     Menu(MenuId),
     /// The screen that a pane shows.
     Pane(PaneId),
     /// The active screen of the status line of the client.
     Status,
+    /// No screen, only the cursor of a prompt of a pane.
+    PanePrompt(PromptId),
 }
 
 /// Run `f` on the screen that a pane shows. A pane whose mode is gone shows its base screen. It
@@ -2805,10 +3177,11 @@ fn with_pane_screen<R>(id: PaneId, f: impl FnOnce(&screen) -> R) -> Option<R> {
 fn mode_of_screen(c: ClientId, src: ModeScreen) -> Option<mode_flag> {
     match src {
         ModeScreen::None => None,
-        ModeScreen::Overlay(..) => None,
         ModeScreen::Menu(id) => menu_with_screen(id, |s| s.mode),
         ModeScreen::Pane(id) => with_pane_screen(id, |s| s.mode),
         ModeScreen::Status => with_client(c, |cl| cl.status.active().mode),
+        // Set only after the mode is read.
+        ModeScreen::PanePrompt(_) => None,
     }
 }
 
@@ -2828,10 +3201,17 @@ fn window_has_mouse_all_pane(w: WindowId) -> bool {
     .unwrap_or(false)
 }
 
-/// Set the mode of the terminal of a client for the screen of a source, then reset the attributes,
-/// end the sync (if no redraw of the window is deferred) and put the flags back. A source with no
-/// screen sets the mode with no screen.
-fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, flags: tty_flags) {
+/// Set the mode of the terminal of a client for the screen of a source. A source with no screen
+/// sets the mode with no screen.
+fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen) {
+    let prompt_screen = match src {
+        ModeScreen::PanePrompt(id) => prompt_default_cursor(id).map(|(cstyle, cmode, ccolour)| {
+            let mut s = screen_new(1, 1, 0);
+            (s.default_cstyle, s.default_mode, s.default_ccolour) = (cstyle, cmode, ccolour);
+            s
+        }),
+        _ => None,
+    };
     client_update(c, |cl| {
         let tty = &mut cl.tty;
         let found = match src {
@@ -2840,24 +3220,28 @@ fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, fla
                 tty_update_mode(tty, mode, Some(cl.status.active()));
                 true
             }
-            ModeScreen::Overlay(ops, id) => {
-                let mut found = false;
-                (ops.with_screen)(id, &mut |s| {
-                    tty_update_mode(tty, mode, Some(s));
-                    found = true;
-                });
-                found
-            }
             ModeScreen::Menu(id) => {
                 menu_with_screen(id, |s| tty_update_mode(tty, mode, Some(s))).is_some()
             }
             ModeScreen::Pane(id) => {
                 with_pane_screen(id, |s| tty_update_mode(tty, mode, Some(s))).is_some()
             }
+            ModeScreen::PanePrompt(_) => prompt_screen
+                .as_ref()
+                .map(|s| tty_update_mode(tty, mode, Some(s)))
+                .is_some(),
         };
         if !found {
             tty_update_mode(tty, mode, None);
         }
+    });
+}
+
+/// Reset the attributes of the terminal of a client, end the sync (if no redraw of the window is
+/// deferred) and put the flags back.
+fn server_client_end_update(c: ClientId, flags: tty_flags) {
+    client_update(c, |cl| {
+        let tty = &mut cl.tty;
         tty_reset(tty);
 
         // All writing must be done, send a sync end (if it was started). If the redraw of the
@@ -2880,13 +3264,8 @@ fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, fla
 /// `tty_region/tty_reset/tty_update_mode` already take care of not resetting
 /// things that are already in their default state.
 pub fn server_client_reset_state(c: ClientId) {
-    let Some((client_flags, overlay, has_prompt, session)) = with_client(c, |cl| {
-        (
-            cl.flags,
-            cl.tty.overlay,
-            cl.prompt_id.is_some(),
-            client_session_id(cl),
-        )
+    let Some((client_flags, has_prompt, session)) = with_client(c, |cl| {
+        (cl.flags, cl.prompt_id.is_some(), client_session_id(cl))
     }) else {
         return;
     };
@@ -2899,7 +3278,8 @@ pub fn server_client_reset_state(c: ClientId) {
     };
     let wp = window_active_id(w);
     let mut mode = mode_flag::empty();
-    let mut pane_mode = mode_flag::empty();
+    // Output of the pane is not drawn yet (sync mode or batch): the cursor does not move to it.
+    let mut pending = false;
     let mut prompt = false;
 
     let mut cx = 0;
@@ -2917,31 +3297,23 @@ pub fn server_client_reset_state(c: ClientId) {
     })
     .unwrap_or(tty_flags::empty());
 
-    // Get mode from overlay if any, else from screen.
+    // Get mode from the menu if any, else from the screen.
     let menu = with_state(|st| st.windows.with_any(w, |win| win.menu)).flatten();
-    let mut src = ModeScreen::None;
-    if let Some((ops, id)) = overlay {
-        if let Some((overlay_mode, overlay_cx, overlay_cy)) = (ops.mode)(id) {
-            (mode, cx, cy) = (overlay_mode, overlay_cx, overlay_cy);
-            src = ModeScreen::Overlay(ops, id);
+    let mut src = if let Some(menu) = menu {
+        if let Some(cursor) = menu_get_cursor(menu) {
+            (cx, cy) = cursor;
         }
+        ModeScreen::Menu(menu)
+    } else if let Some(wp) = wp
+        && !has_prompt
+    {
+        ModeScreen::Pane(wp)
     } else {
-        src = if let Some(menu) = menu {
-            if let Some(cursor) = menu_get_cursor(menu) {
-                (cx, cy) = cursor;
-            }
-            ModeScreen::Menu(menu)
-        } else if let Some(wp) = wp
-            && !has_prompt
-        {
-            ModeScreen::Pane(wp)
-        } else {
-            ModeScreen::Status
-        };
-        match mode_of_screen(c, src) {
-            Some(screen_mode) => mode = screen_mode,
-            None => src = ModeScreen::None,
-        }
+        ModeScreen::Status
+    };
+    match mode_of_screen(c, src) {
+        Some(screen_mode) => mode = screen_mode,
+        None => src = ModeScreen::None,
     }
 
     // Reset region and margin.
@@ -2954,11 +3326,10 @@ pub fn server_client_reset_state(c: ClientId) {
     if has_prompt {
         prompt = true;
         (cx, cy) = status_prompt_cursor(c);
-    } else if let Some(wp) = wp
-        && overlay.is_none()
-    {
+    } else if let Some(wp) = wp {
         let offset = || {
-            with_client(c, |cl| (tty_window_offset(&cl.tty), sidebar_width(cl))).unwrap_or_default()
+            with_client(c, |cl| (tty_window_offset(&cl.tty), status_window_left(cl)))
+                .unwrap_or_default()
         };
         if menu.is_some() {
             let ((_, ox, oy, sx, sy), sidebar) = offset();
@@ -2974,14 +3345,21 @@ pub fn server_client_reset_state(c: ClientId) {
             prompt = true;
         } else {
             prompt = server_client_prompt_cursor(c, wp, &mut mode, &mut cx, &mut cy);
+            // The cursor is the one of the prompt, not of the pane.
+            if prompt
+                && let Some(id) = with_state(|st| st.panes.with_any(wp, |p| p.prompt_id)).flatten()
+            {
+                src = ModeScreen::PanePrompt(id);
+                mode &= !mode_flag::MODE_CURSOR_BLINKING_SET;
+            }
         }
         if !prompt {
             let mut cursor = false;
-            if let Some((screen_mode, screen_cx, screen_cy)) =
-                with_pane_screen(wp, |s| (s.mode, s.cx, s.cy))
+            if let Some((screen_pending, screen_cx, screen_cy)) =
+                with_pane_screen(wp, |s| (screen_write_has_pending(s), s.cx, s.cy))
                 && let Some(geom) = pane_box(wp)
             {
-                pane_mode = screen_mode;
+                pending = screen_pending;
 
                 let ((_, ox, oy, sx, sy), sidebar) = offset();
                 // The pane offsets are signed (a floating pane can be partly outside the window).
@@ -3002,7 +3380,7 @@ pub fn server_client_reset_state(c: ClientId) {
                     }
 
                     // The cursor must not be under a floating pane. The ranges are in window
-                    // positions (differences.md).
+                    // positions; C looks for the position in the view.
                     let r = window_visible_ranges_id(wp, wcx as u32, wcy as u32, 1, None);
                     if !window_position_is_visible(Some(&r), wcx as u32) {
                         cursor = false;
@@ -3026,10 +3404,10 @@ pub fn server_client_reset_state(c: ClientId) {
                 mode &= !mode_flag::MODE_CURSOR;
             }
         }
-    } else if overlay.is_none() || matches!(src, ModeScreen::None) {
+    } else if matches!(src, ModeScreen::None) {
         mode &= !mode_flag::MODE_CURSOR;
     }
-    if !pane_mode.intersects(mode_flag::MODE_SYNC) {
+    if !pending {
         client_update(c, |cl| tty_cursor(&mut cl.tty, cx, cy));
     } else {
         let tty_mode = with_client(c, |cl| cl.tty.mode).unwrap_or(mode_flag::empty());
@@ -3039,11 +3417,12 @@ pub fn server_client_reset_state(c: ClientId) {
     }
 
     // Set mouse mode if requested. To support dragging, always use button
-    // mode.
-    // For focus-follows-mouse, we need all-motion mode to receive
-    // movement events.
+    // mode. The focus-follows-mouse option needs all-motion mode, as does
+    // changing the pointer shape.
+    let mut pointer = false;
     if session_number_option(s, "mouse").unwrap_or(0) != 0 {
-        if overlay.is_none() && menu.is_none() {
+        pointer = server_client_can_set_pointer(c);
+        if menu.is_none() {
             mode &= !ALL_MOUSE_MODES;
             if window_has_mouse_all_pane(w) {
                 mode |= mode_flag::MODE_MOUSE_ALL;
@@ -3051,6 +3430,7 @@ pub fn server_client_reset_state(c: ClientId) {
         }
         let sb = with_state(|st| st.windows.with_any(w, |win| win.sb)).unwrap_or_default();
         if session_number_option(s, "focus-follows-mouse").unwrap_or(0) != 0
+            || pointer
             || sb == PANE_SCROLLBARS_MODAL
             || sb == PANE_SCROLLBARS_AUTOHIDE
         {
@@ -3060,13 +3440,30 @@ pub fn server_client_reset_state(c: ClientId) {
         }
     }
 
+    if !pointer {
+        client_update(c, |cl| {
+            if cl.tty.term.is_some() {
+                tty_reset_pointer(&mut cl.tty);
+            }
+            cl.tty.mouse_last_modifiers = -1;
+        });
+    }
+
     // Clear bracketed paste mode if at the prompt.
-    if overlay.is_none() && prompt {
+    if prompt {
         mode &= !mode_flag::MODE_BRACKETPASTE;
     }
 
     // Set the terminal mode and reset attributes.
-    server_client_set_tty_mode(c, mode, src, flags);
+    server_client_set_tty_mode(c, mode, src);
+    let update = with_state(|st| {
+        st.windows
+            .with_any(w, |win| win.flags.intersects(window_flag::UPDATEPOINTER))
+    });
+    if pointer && update == Some(true) {
+        server_client_update_pointer_mode(c, w);
+    }
+    server_client_end_update(c, flags);
 }
 
 /// Repeat time callback (`arg` has the ID of the client in the bits, see `id_bits`). The timers
@@ -3239,6 +3636,11 @@ fn server_client_check_modes(c: ClientId) {
     }
 }
 
+/// Does a window have damage that is not drawn?
+fn window_has_damage(w: WindowId) -> bool {
+    with_state(|st| st.windows.with_any(w, |win| !win.damage.is_empty())) == Some(true)
+}
+
 /// Check if any panes need to be redrawn.
 fn server_client_any_pane_redraw(c: ClientId) -> bool {
     if with_client(c, |c| c.flags.intersects(client_flag::REDRAWWINDOW)) == Some(true) {
@@ -3247,11 +3649,12 @@ fn server_client_any_pane_redraw(c: ClientId) -> bool {
     let Some(w) = client_window(c) else {
         return false;
     };
-    !window_pane_ids_with_flags(
-        w,
-        window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
-    )
-    .is_empty()
+    window_has_damage(w)
+        || !window_pane_ids_with_flags(
+            w,
+            window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
+        )
+        .is_empty()
 }
 
 /// Check for client redraws. A client with no current window (or that is gone) has none.
@@ -3304,7 +3707,7 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
         log_client_redraw(
             id,
             format_args!(
-                "redraw{}{}{}{}{}",
+                "redraw{}{}{}{}",
                 if flags.intersects(client_flag::REDRAWWINDOW) {
                     " window"
                 } else {
@@ -3317,11 +3720,6 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
                 },
                 if flags.intersects(client_flag::REDRAWBORDERS) {
                     " borders"
-                } else {
-                    ""
-                },
-                if flags.intersects(client_flag::REDRAWOVERLAY) {
-                    " overlay"
                 } else {
                     ""
                 },
@@ -3344,12 +3742,21 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
         return;
     }
 
+    // Output that is queued within the open synchronized update does not count.
+    let damaged = window_has_damage(w);
+    let Some((n, tty_flags_now)) = with_client(id, |c| {
+        let mut n = c.tty.out_len();
+        if c.tty.flags.intersects(tty_flags::TTY_SYNCING) {
+            n = n.min(c.tty.sync_offset);
+        }
+        (n, c.tty.flags)
+    }) else {
+        return;
+    };
+
     // If there is outstanding data, defer the redraw until it has been
     // consumed. We can just add a timer to get out of the event loop and
     // end up back here.
-    let Some((n, tty_flags_now)) = with_client(id, |c| (c.tty.out_len(), c.tty.flags)) else {
-        return;
-    };
     if n != 0 || tty_flags_now.intersects(tty_flags::TTY_BLOCK) {
         if n != 0 {
             log_client_redraw(id, format_args!("redraw deferred ({n} left)"));
@@ -3365,6 +3772,11 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
                 timer.add(Some(&tv));
             }
         });
+        // The damage is freed at the end of the loop: the client keeps it as a full redraw.
+        if damaged {
+            client_update(id, |c| c.flags |= client_flag::REDRAWWINDOW);
+            return;
+        }
         // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
         // are cleared at the end of the loop, the client flag stays. A pane that wants only
         // its scrollbar redrawn does not redraw the whole window.
@@ -3418,6 +3830,11 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
                 redraw_pane_scrollbar_id(id, wp);
             }
         }
+
+        // Draw the damage here if no client redraw flag will.
+        if damaged && !client_flags_now(id).intersects(CLIENT_ALLREDRAWFLAGS) {
+            redraw_client_damage(id);
+        }
     }
 
     // Set titles etc and do the redraw if there are redraw flags (and we
@@ -3430,7 +3847,9 @@ fn server_client_redraw_client(id: ClientId, w: WindowId) {
             server_client_set_path(id);
         }
         server_client_set_progress_bar(id);
+        server_client_set_program_status(id);
         redraw_screen_id(id);
+        redraw_client_damage(id);
     }
 
     // Put the tty back how it was, then all the redraw flags can be cleared. Also record how many
@@ -3500,6 +3919,36 @@ pub fn server_client_set_path(id: ClientId) {
     });
 }
 
+/// Give the terminal of a client the program status of the pane, or no status without a pane.
+fn server_client_send_program_status(id: ClientId, wp: Option<PaneId>) {
+    let Some((flags, session)) = client_flags_and_session(id) else {
+        return;
+    };
+    if session.is_none() || flags.intersects(client_flag::CONTROL | CLIENT_UNATTACHEDFLAGS) {
+        return;
+    }
+    let status = wp
+        .and_then(|wp| with_state(|st| st.panes.with_any(wp, |p| p.program.clone())))
+        .flatten();
+    client_update(id, |c| {
+        tty_set_program_status(&mut c.tty, status.as_deref());
+    });
+}
+
+/// Set the program status of the terminal of a client from its active pane.
+pub fn server_client_set_program_status(id: ClientId) {
+    server_client_send_program_status(id, client_window(id).and_then(window_active_id));
+}
+
+/// Give a status change to the clients that show the pane as the active pane.
+pub fn server_client_program_status_changed(wp: PaneId) {
+    for c in all_client_ids() {
+        if client_window(c).and_then(window_active_id) == Some(wp) {
+            server_client_send_program_status(c, Some(wp));
+        }
+    }
+}
+
 /// Set client progress bar: the one of the active pane of the current window.
 fn server_client_set_progress_bar(id: ClientId) {
     let Some(wp) = client_window(id).and_then(window_active_id) else {
@@ -3550,6 +3999,7 @@ fn server_client_dispatch_message(id: ClientId, msg: &mut Imsg) {
     };
     // A message which is not valid disconnects the client, the server does not exit.
     let valid = match type_ {
+        msgtype::MSG_HELLO => datalen == 0,
         msgtype::MSG_IDENTIFY_CLIENTPID
         | msgtype::MSG_IDENTIFY_CWD
         | msgtype::MSG_IDENTIFY_ENVIRON
@@ -3618,7 +4068,13 @@ fn client_kill(c: ClientId) {
 
 /// The client has a new size: a control client has none, so it is left as it is.
 fn server_client_dispatch_resize(id: ClientId) {
-    if with_client(id, |c| c.flags.intersects(client_flag::CONTROL)).unwrap_or(true) {
+    // A control client has no tty to resize, and a tty that is closed (or not yet open) is left
+    // alone.
+    if with_client(id, |c| {
+        c.flags.intersects(client_flag::CONTROL) || !c.tty.flags.intersects(tty_flags::TTY_OPENED)
+    })
+    .unwrap_or(true)
+    {
         return;
     }
 
@@ -3632,14 +4088,38 @@ fn server_client_dispatch_resize(id: ClientId) {
     }) else {
         return;
     };
+    server_client_apply_resize(id, old_sx, old_sy);
+}
+
+/// Recalculate sizes and notify a resized client.
+fn server_client_apply_resize(id: ClientId, old_sx: u32, old_sy: u32) {
+    if !with_client(id, |c| c.session.is_some()).unwrap_or(false) {
+        return;
+    }
     recalculate_sizes();
-    if let Some((ops, popup)) = with_client(id, |c| c.tty.overlay).flatten() {
-        (ops.resize)(popup);
-    }
     server_redraw_client_id(id);
-    if with_client(id, |c| c.session.is_some()).unwrap_or(false) {
-        server_client_fire_resized(id, old_sx, old_sy);
+    server_client_fire_resized(id, old_sx, old_sy);
+}
+
+/// Apply a size that the terminal reported.
+pub fn server_client_size_changed(id: ClientId, sx: u32, sy: u32) {
+    let Some((control, old_sx, old_sy)) = with_client(id, |c| {
+        (c.flags.intersects(client_flag::CONTROL), c.tty.sx, c.tty.sy)
+    }) else {
+        return;
+    };
+    if control || sx == 0 || sy == 0 || (sx, sy) == (old_sx, old_sy) {
+        return;
     }
+
+    log_debug!("reported size {sx}x{sy} (was {old_sx}x{old_sy})");
+    server_client_update_latest(id);
+    client_update(id, |c| {
+        let (xpixel, ypixel) = (c.tty.xpixel, c.tty.ypixel);
+        tty_set_size(&mut c.tty, sx, sy, xpixel, ypixel);
+        tty_invalidate(&mut c.tty);
+    });
+    server_client_apply_resize(id, old_sx, old_sy);
 }
 
 /// The client is exiting: it leaves its session, its terminal is closed, and it is told.
@@ -3779,11 +4259,12 @@ fn server_client_dispatch_command(id: ClientId, msg: &Imsg) -> i32 {
 
     match parsed {
         Ok(new_item) => {
-            cmdq_append_id(Some(id), new_item);
-            cmdq_append_id(
-                Some(id),
-                cmdq_new_callback("server_client_command_done", server_client_command_done),
-            );
+            // Behind the commands, in their sequence: it waits when they wait.
+            if let Some(last) = cmdq_append_id(Some(id), new_item) {
+                let done =
+                    cmdq_new_callback("server_client_command_done", server_client_command_done);
+                cmdq_insert_after_id(last, done);
+            }
         }
         Err(cause) => {
             let error = cmdq_new_callback("cmdq_error_callback", move |item| {
@@ -3980,20 +4461,6 @@ fn server_client_identify_done(id: ClientId) {
         events_fire_client("client-created", id);
     }
 
-    // If pasting has taken too long, turn it off. (As in C 3.8 this runs only when the client
-    // is identified, when it cannot be pasting yet.)
-    with_state(|st| {
-        st.clients.with_mut_any(id, |c| {
-            if c.flags
-                .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
-                && current_time() - c.paste_time > CLIENT_PASTE_TIME_LIMIT
-            {
-                log_debug!("{}: paste time limit exceeded", _b(client_name_of(&c.name)));
-                c.flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
-            }
-        })
-    });
-
     // If this is the first client, load configuration files. Any later
     // clients are allowed to continue with their command even if the
     // config has not been loaded - they might have been run from inside it
@@ -4111,8 +4578,13 @@ pub fn server_client_print(c: Option<ClientId>, parse: bool, data: &[u8]) {
     let Some(pane) = client_window(id).and_then(window_active_id) else {
         return;
     };
-    if window_pane_mode_id(pane) != WINDOW_PANE_VIEW_MODE {
-        window_pane_set_mode_id(pane, None, &WINDOW_VIEW_MODE, None, None, None);
+    let read_only = flags.intersects(client_flag::READONLY);
+    if window_pane_mode_id(pane) != WINDOW_PANE_VIEW_MODE
+        && window_pane_keep_through(pane, read_only, || {
+            window_pane_set_mode_id(pane, None, &WINDOW_VIEW_MODE, None, None, None)
+        }) == -1
+    {
+        return;
     }
     if parse {
         // The bytes go to the input parser as they are: a byte that is not valid UTF-8 shows as
@@ -4137,6 +4609,7 @@ pub fn server_client_update_theme_colours(id: ClientId) {
     let option = options_global_number("theme");
     if option == 1 {
         client_update(id, |c| {
+            c.tty.active_theme = client_theme::THEME_UNKNOWN;
             for (i, colour) in c
                 .tty
                 .theme_colours
@@ -4153,9 +4626,6 @@ pub fn server_client_update_theme_colours(id: ClientId) {
     let Some((mut theme, bg)) = with_client(id, |c| (c.tty.theme, c.tty.bg)) else {
         return;
     };
-    let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
-    ft.defaults(Some(id), None, None, None);
-
     // Without a theme report from the terminal, use the theme of its background colour.
     if theme == client_theme::THEME_UNKNOWN {
         theme = colour_totheme(bg);
@@ -4165,6 +4635,19 @@ pub fn server_client_update_theme_colours(id: ClientId) {
         3 => theme = client_theme::THEME_DARK,
         _ => (),
     }
+    if theme == client_theme::THEME_UNKNOWN {
+        theme = client_theme::THEME_DARK;
+    }
+
+    // Set the active theme before the colour options are expanded.
+    let Some(old) = with_client(id, |c| c.tty.active_theme) else {
+        return;
+    };
+    client_update(id, |c| c.tty.active_theme = theme);
+
+    let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+    ft.defaults(Some(id), None, None, None);
+
     for i in 0..COLOUR_THEME_COUNT {
         client_update(id, |c| c.tty.theme_colours[i] = 8);
         let Some(name) = colour_theme_option(i as u32, theme) else {
@@ -4179,6 +4662,17 @@ pub fn server_client_update_theme_colours(id: ClientId) {
         }
         client_update(id, |c| c.tty.theme_colours[i] = colour);
     }
+
+    let attached = with_client(id, |c| {
+        client_session_id(c).is_some() && c.tty.flags.intersects(tty_flags::TTY_OPENED)
+    });
+    if theme != old && attached == Some(true) {
+        if theme == client_theme::THEME_LIGHT {
+            events_fire_client("client-light-theme", id);
+        } else {
+            events_fire_client("client-dark-theme", id);
+        }
+    }
 }
 
 /// A client terminal has reported its theme.
@@ -4187,14 +4681,7 @@ fn server_client_report_theme(id: ClientId, theme: client_theme) {
         return;
     };
 
-    // The theme is set before the event fires: a hook reads it.
-    if theme == client_theme::THEME_LIGHT {
-        client_update(id, |c| c.tty.theme = client_theme::THEME_LIGHT);
-        events_fire_client("client-light-theme", id);
-    } else {
-        client_update(id, |c| c.tty.theme = client_theme::THEME_DARK);
-        events_fire_client("client-dark-theme", id);
-    }
+    client_update(id, |c| c.tty.theme = theme);
 
     // If the theme has changed, update the theme colours and redraw the client.
     if with_client(id, |c| c.tty.theme != old) == Some(true) {
@@ -4216,14 +4703,6 @@ fn server_client_report_theme(id: ClientId, theme: client_theme) {
 mod tests {
     use super::*;
     use crate::compat::imsg::{IMSG_HEADER_SIZE, ImsgHdr};
-
-    /// The ranges of the line `py`, from `px` for `nx` cells, outside of an overlay at 10,5 of
-    /// 20x3 cells, as (start, length) pairs.
-    fn overlay_range(px: u32, py: u32, nx: u32) -> Vec<(u32, u32)> {
-        let mut r = visible_ranges::default();
-        server_client_overlay_range(10, 5, 20, 3, px, py, nx, &mut r);
-        r.ranges.iter().map(|rr| (rr.px, rr.nx)).collect()
-    }
 
     /// The position (x, y) of a mouse event after `mouse_to_window` with the status lines at
     /// `statusat` (`statuslines` of them) and the window scrolled by (ox, oy).
@@ -4329,54 +4808,6 @@ mod tests {
         (m.x, m.y, m.sidebar) = (25, 6, 26);
         mouse_to_window(&mut m, 2, 3);
         assert_eq!((m.x, m.y), (u32::MAX, u32::MAX));
-    }
-
-    #[test]
-    fn overlay_range_other_line_is_all_visible() {
-        assert_eq!(overlay_range(0, 4, 80), [(0, 80)]);
-        assert_eq!(overlay_range(0, 8, 80), [(0, 80)]);
-    }
-
-    #[test]
-    fn overlay_range_splits_in_two_around_the_overlay() {
-        assert_eq!(overlay_range(0, 5, 80), [(0, 10), (30, 50)]);
-        assert_eq!(overlay_range(0, 7, 80), [(0, 10), (30, 50)]);
-        // Next to the overlay on each side.
-        assert_eq!(overlay_range(5, 6, 30), [(5, 5), (30, 5)]);
-    }
-
-    #[test]
-    fn overlay_range_keeps_empty_ranges() {
-        // Entirely left of the overlay: nothing on the right.
-        assert_eq!(overlay_range(2, 5, 6), [(2, 6), (0, 0)]);
-        // Entirely right of the overlay: nothing on the left.
-        assert_eq!(overlay_range(40, 5, 6), [(0, 0), (40, 6)]);
-        // Entirely under the overlay.
-        assert_eq!(overlay_range(12, 5, 6), [(0, 0), (0, 0)]);
-        // Ends where the overlay starts, starts where it ends.
-        assert_eq!(overlay_range(4, 5, 6), [(4, 6), (0, 0)]);
-        assert_eq!(overlay_range(30, 5, 4), [(0, 0), (30, 4)]);
-    }
-
-    #[test]
-    fn overlay_range_does_not_overflow() {
-        assert_eq!(
-            overlay_range(0, 5, u32::MAX),
-            [(0, 10), (30, u32::MAX - 30)]
-        );
-        let mut r = visible_ranges::default();
-        server_client_overlay_range(u32::MAX, 0, u32::MAX, 0, 1, 1, 1, &mut r);
-        assert_eq!(r.ranges.len(), 1);
-    }
-
-    #[test]
-    fn ranges_is_empty_when_no_range_has_cells() {
-        let mut r = visible_ranges::default();
-        assert!(server_client_ranges_is_empty(&r));
-        server_client_overlay_range(10, 5, 20, 3, 12, 5, 6, &mut r);
-        assert!(server_client_ranges_is_empty(&r));
-        server_client_overlay_range(10, 5, 20, 3, 8, 5, 6, &mut r);
-        assert!(!server_client_ranges_is_empty(&r));
     }
 
     /// A message with `data`.
@@ -4647,19 +5078,6 @@ mod tests {
         assert_eq!(ttyname_of(&c), Some(Vec::new()));
     }
 
-    #[test]
-    fn the_paste_keys_set_and_clear_the_bracket_paste_flag() {
-        let c = blank_client();
-        let (start, end) = (keyc::KEYC_PASTE_START as u64, keyc::KEYC_PASTE_END as u64);
-        assert!(!server_client_is_bracket_paste(c.key, 'a' as u64));
-        // The start key and the end key are not pasted themselves.
-        assert!(!server_client_is_bracket_paste(c.key, start));
-        assert!(c.flags().intersects(client_flag::BRACKETPASTING));
-        assert!(server_client_is_bracket_paste(c.key, 'a' as u64));
-        assert!(!server_client_is_bracket_paste(c.key, end));
-        assert!(!c.flags().intersects(client_flag::BRACKETPASTING));
-    }
-
     fn press(b: u32, x: u32, y: u32) -> mouse_event {
         mouse_event {
             b,
@@ -4674,9 +5092,6 @@ mod tests {
         MouseState {
             flags: client_flag::empty(),
             drag_flag: 0,
-            drag_status: 0,
-            drag_x: 0,
-            drag_y: 0,
         }
     }
 
@@ -4747,16 +5162,6 @@ mod tests {
         let update = mouse_step(&m, keyc::KEYC_MOUSE as u64, &going).unwrap();
         assert_eq!((update.x, update.y), (5, 5));
         assert!(!update.clear_drag_status);
-
-        // The drag that began on the status line goes on at the place that it began.
-        let from_status = MouseState {
-            drag_status: 1,
-            drag_x: 9,
-            drag_y: 0,
-            ..going
-        };
-        let update = mouse_step(&m, keyc::KEYC_MOUSE as u64, &from_status).unwrap();
-        assert_eq!((update.x, update.y), (9, 0));
 
         (m.lx, m.ly) = (5, 5);
         assert!(mouse_step(&m, keyc::KEYC_MOUSE as u64, &going).is_none());

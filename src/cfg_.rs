@@ -22,6 +22,9 @@ use crate::*;
 
 pub static CFG_FINISHED: AtomicBool = AtomicBool::new(false);
 
+/// The files are being loaded or are loaded.
+static CFG_STARTED: AtomicBool = AtomicBool::new(false);
+
 /// The causes of the errors of the configuration (the text for the user), until they are shown.
 static CFG_CAUSES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -44,10 +47,15 @@ pub fn cfg_client_cwd() -> Option<Vec<u8>> {
     .flatten()
 }
 
-/// A client is lost: it is not the client that waits for the configuration any more.
+/// A client is lost: if it is the client that waits for the configuration, its queue goes on, so
+/// that the client is not kept until the files are done.
 pub fn cfg_client_lost(id: ClientId) {
-    if CFG_CLIENT.get() == Some(id) {
-        CFG_CLIENT.set(None);
+    if CFG_CLIENT.get() != Some(id) {
+        return;
+    }
+    CFG_CLIENT.set(None);
+    if let Some(item) = CFG_ITEM.take() {
+        cmdq_continue_id(item);
     }
 }
 
@@ -69,12 +77,12 @@ fn cfg_done() -> cmd_retval {
     }
     CFG_FINISHED.store(true, atomic::Ordering::Release);
 
-    cfg_show_causes_id(None);
+    cfg_show_causes_id(None, false);
 
     // Before the command of the first client: it finds the restored sessions.
     persist_restore();
 
-    if let Some(item) = CFG_ITEM.get() {
+    if let Some(item) = CFG_ITEM.take() {
         cmdq_continue_id(item);
     }
 
@@ -93,11 +101,22 @@ pub fn start_cfg() {
     // command queue is currently empty and our callback will be at the
     // front - we need to get in before MSG_COMMAND.
 
+    //
+    // If the initial client is lost before the configuration finishes, the next client to
+    // identify is first in the list and ends up here. It is blocked instead, but the files are
+    // not loaded again.
+
     let c = all_client_ids().next();
     CFG_CLIENT.set(c);
     if let Some(c) = c {
-        let item = cmdq_new_callback("cfg_client_done", |_| {
-            if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
+        let item = cmdq_new_callback("cfg_client_done", |item| {
+            let lost = cmdq_get_client_id(item).is_some_and(|c| {
+                with_state(|st| {
+                    st.clients
+                        .with_any(c, |c| c.flags.intersects(client_flag::DEAD))
+                }) != Some(false)
+            });
+            if !lost && !CFG_FINISHED.load(atomic::Ordering::Acquire) {
                 cmd_retval::CMD_RETURN_WAIT
             } else {
                 cmd_retval::CMD_RETURN_NORMAL
@@ -105,6 +124,9 @@ pub fn start_cfg() {
         });
         CFG_ITEM.set(Some(item));
         cmdq_append_id(Some(c), item);
+    }
+    if CFG_STARTED.swap(true, atomic::Ordering::AcqRel) {
+        return;
     }
 
     let flags: cmd_parse_input_flags = if CFG_QUIET.load(atomic::Ordering::Relaxed) {
@@ -267,7 +289,7 @@ pub fn cfg_print_causes(item: CmdqItemId) {
 /// view mode of the active pane of the session `s` (or of the session of the first client, or of
 /// the first session). Nothing is shown, and the causes stay, if there is no session that a client
 /// has attached.
-pub fn cfg_show_causes_id(s: Option<SessionId>) {
+pub fn cfg_show_causes_id(s: Option<SessionId>, read_only: bool) {
     let c = all_client_ids().next();
 
     if CFG_CAUSES.lock().unwrap().is_empty() {
@@ -303,8 +325,12 @@ pub fn cfg_show_causes_id(s: Option<SessionId>) {
     if !pane_exists_any(wp) {
         return;
     }
-    if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE {
-        window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None);
+    if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE
+        && window_pane_keep_through(wp, read_only, || {
+            window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None)
+        }) == -1
+    {
+        return;
     }
     for cause in cfg_take_causes() {
         window_copy_add_args(wp, false, format_args!("{}", cfg_drawn_text(&cause)));

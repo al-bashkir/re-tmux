@@ -249,6 +249,21 @@ fn directory_error(what: &[u8], dir: &[u8], error: &std::io::Error) -> Vec<u8> {
     [what, dir, b" (", reason.as_bytes(), b")"].concat()
 }
 
+/// The real path of a directory for the socket: it must be absolute, with no "..", and it must
+/// resolve.
+fn socket_directory(path: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    let error = |end: &[u8]| [b"socket directory ".as_slice(), path, end].concat();
+    if !path.starts_with(b"/") {
+        return Err(error(b" is not an absolute path"));
+    }
+    if path.split(|&b| b == b'/').any(|part| part == b"..") {
+        return Err(error(b" contains .."));
+    }
+    std::fs::canonicalize(OsStr::from_bytes(path))
+        .map(|resolved| resolved.into_os_string().into_vec())
+        .map_err(|e| directory_error(b"couldn't resolve socket directory ", path, &e))
+}
+
 /// The path of the socket of a label (the label "default" if there is none), in the directory of
 /// the user: `TMUX_TMPDIR` (or the next path of the list of directories) and `retmux-UID`, which
 /// is made here with the mode 0700. The error is the text for the user: the directory could not be
@@ -259,13 +274,15 @@ fn make_label(label: Option<&[u8]>) -> Result<Vec<u8>, Vec<u8>> {
     let uid = crate::sys::getuid();
 
     let mut paths: Vec<CString> = Vec::new();
-    expand_paths(TMUX_SOCK, &mut paths, false);
-    // There can be only one socket: the first path.
-    let Some(path) = paths.first() else {
+    expand_paths(TMUX_SOCK, &mut paths, true);
+    // There can be only one socket: the first path. An unset variable has been dropped and an
+    // empty path is skipped, but any other path must be good.
+    let Some(path) = paths.iter().find(|path| !path.is_empty()) else {
         return Err(b"no suitable socket path".to_vec());
     };
+    let path = socket_directory(path.to_bytes())?;
 
-    let base = [path.to_bytes(), format!("/retmux-{uid}").as_bytes()].concat();
+    let base = [path.as_slice(), format!("/retmux-{uid}").as_bytes()].concat();
     let dir = OsStr::from_bytes(&base);
     if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(dir)
         && error.raw_os_error() != Some(EEXIST)
@@ -324,8 +341,19 @@ pub fn monotonic_ms() -> u64 {
 /// Clean a name or title: None if it is not valid UTF-8, otherwise the non-printable characters
 /// are escaped (so no C0 characters get through). A name from a program (`untrusted`) has every
 /// `#(` changed to `_(`: it runs a command; `#[` is a style and is useful. An empty name is a name.
-/// The name ends at its first NUL.
+/// A backslash is not doubled, so a name that is cleaned again stays. The name ends at its first
+/// NUL.
 pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
+    clean_name_with(name, untrusted, vis_flags::VIS_NOSLASH)
+}
+
+/// `clean_name_bytes` for text of a program that a script can want to decode (a command line, a
+/// program status): a backslash is doubled.
+pub fn clean_name_reversible(name: &[u8]) -> Option<String> {
+    clean_name_with(name, true, vis_flags::empty())
+}
+
+fn clean_name_with(name: &[u8], untrusted: bool, flags: vis_flags) -> Option<String> {
     let name = until_nul(name);
     if !utf8_isvalid(name) {
         return None;
@@ -340,7 +368,11 @@ pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
     }
     let new_name = utf8_stravis(
         &copy,
-        vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+        flags
+            | vis_flags::VIS_OCTAL
+            | vis_flags::VIS_CSTYLE
+            | vis_flags::VIS_TAB
+            | vis_flags::VIS_NL,
     );
     Some(String::from_utf8_lossy(&new_name).into_owned())
 }
@@ -663,8 +695,9 @@ mod tests {
         for untrusted in [false, true] {
             assert_eq!(clean(b"abc", untrusted), Some("abc".into()));
             assert_eq!(clean(b"a#b:c.d", untrusted), Some("a#b:c.d".into()));
-            assert_eq!(clean(b"a\\b", untrusted), Some("a\\\\b".into()));
+            assert_eq!(clean(b"a\\b", untrusted), Some("a\\b".into()));
         }
+        assert_eq!(clean_name_reversible(b"a\\b"), Some("a\\\\b".into()));
     }
 
     // Only #( is changed in an untrusted name: it runs a command. #[ is a style, #{ is not
@@ -684,9 +717,11 @@ mod tests {
     // utf8_isvalid does not take C0 characters or DEL (no escape sequences in a name).
     #[test]
     fn clean_name_refuses_control_characters() {
-        for bad in [&b"a\x01b"[..], b"a\tb", b"a\nb", b"a\x1b[31mb", b"a\x7fb"] {
+        for bad in [&b"a\x01b"[..], b"a\rb", b"a\x1b[31mb", b"a\x7fb"] {
             assert_eq!(clean(bad, false), None, "{bad:?}");
         }
+        // A tab and a newline are taken and escaped.
+        assert_eq!(clean(b"a\tb\nc", false), Some("a\\tb\\nc".into()));
     }
 
     #[test]
@@ -707,7 +742,8 @@ mod tests {
         assert!(check(b"a:b.c"));
         assert!(check(b""));
         assert!(!check(b"a\xffb"));
-        assert!(!check(b"a\tb"));
+        assert!(!check(b"a\rb"));
+        assert!(check(b"a\tb\n"));
     }
 
     #[test]

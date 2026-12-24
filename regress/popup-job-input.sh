@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: display-popup is a pane after tmux 3.8, and its command returns when the program ends.
+#
 # The keys, the paste and the mouse events that a client sends while it has a
 # popup go to the program of the popup (the mouse events with the place made
 # relative to the popup). Escape and C-c close a popup that has no -E, and go
@@ -91,14 +93,20 @@ $TMUX2 send-keys C-c
 wait_pid $pid
 
 # A popup with -E and a program that has ended is closed already; one with no
-# -E stays, and then Escape closes it.
+# -E stays when its command has returned, and then Escape closes it.
 $TMUX display-popup -x 2 -y 12 -w 76 -h 8 "echo ended" &
 pid=$!
 wait_screen "ended"
-sleep 0.5
-kill -0 $pid 2>/dev/null || fail "the popup closed with no -E"
-$TMUX2 send-keys Escape
 wait_pid $pid
+sleep 0.5
+wait_screen "ended"
+$TMUX2 send-keys Escape
+n=0
+while $TMUX2 capture-pane -p | grep -qF ended; do
+	n=$((n + 1))
+	[ $n -lt 50 ] || fail "Escape did not close the popup"
+	sleep 0.1
+done
 
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null

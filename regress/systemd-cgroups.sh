@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the scope has no OOMPolicy=continue, and names a system unit.
 # Each pane moves itself into a new systemd scope (tmux-spawn-UUID.scope, in the user manager)
 # before it runs, so that systemd-oomd can stop one pane and not the whole server. tmux 3.8 does
 # this when it is built with libsystemd and cgroups. Two panes are in two different scopes.
@@ -78,18 +79,21 @@ prop()
 [ "$(prop SendSIGHUP "$SCOPE1")" = yes ] || fail "SendSIGHUP is not yes"
 [ "$(prop CollectMode "$SCOPE1")" = inactive-or-failed ] ||
 	fail "CollectMode is wrong: $(prop CollectMode "$SCOPE1")"
-# The unit that started the server: the scope is part of it, and in its slice if it is a unit of
-# the user manager. ps asks libsystemd for the units.
+# The OOM killer takes one process, not the whole pane (systemd 253 or later).
+if [ "$(systemctl --version | awk 'NR == 1 { print $2 }')" -ge 253 ]; then
+	[ "$(prop OOMPolicy "$SCOPE1")" = continue ] ||
+		fail "OOMPolicy is wrong: $(prop OOMPolicy "$SCOPE1")"
+fi
+# The unit of the user manager that started the server: the scope is part of it and in its slice.
+# A unit of the system manager is not named. ps asks libsystemd for the units.
 UNIT=$(ps -o uunit= -p "$SERVER" 2>/dev/null | tr -d ' ')
-USERUNIT=yes
 case "$UNIT" in
 '' | -)
 	UNIT=$(ps -o unit= -p "$SERVER" 2>/dev/null | tr -d ' ')
-	USERUNIT=no
+	case " $(prop PartOf "$SCOPE1") " in
+	*" ${UNIT:--} "*) fail "PartOf of the scope names a system unit: $UNIT" ;;
+	esac
 	;;
-esac
-case "$UNIT" in
-'' | -) ;;
 *)
 	for p in PartOf Before; do
 		case " $(prop $p "$SCOPE1") " in
@@ -97,10 +101,8 @@ case "$UNIT" in
 		*) fail "$p of the scope has no $UNIT: $(prop $p "$SCOPE1")" ;;
 		esac
 	done
-	if [ $USERUNIT = yes ]; then
-		[ "$(prop Slice "$SCOPE1")" = "$(prop Slice "$UNIT")" ] ||
-			fail "the slice of the scope is $(prop Slice "$SCOPE1"), not the one of $UNIT"
-	fi
+	[ "$(prop Slice "$SCOPE1")" = "$(prop Slice "$UNIT")" ] ||
+		fail "the slice of the scope is $(prop Slice "$SCOPE1"), not the one of $UNIT"
 	;;
 esac
 

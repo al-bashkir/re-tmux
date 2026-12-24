@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the targets of switch-mode have the session ID
 # A read-only client cannot use switch-mode: its keys and mouse events do not
 # reach the mode (no filter, no selection, no Enter, no Escape), the command of
 # the mode that changes things does not run for it, and the Tab binding that
@@ -132,7 +133,7 @@ wait_format alpha:main.0 '#{pane_mode}' switch-mode
 # The same keys from the client that can write do work.
 $INNER send-keys -c "$rw" -t alpha:main.0 Down Enter || exit 1
 wait_format alpha:main.0 '#{pane_in_mode}' 0
-[ "$($INNER show-option -gv @picked)" = =alpha:1. ] ||
+[ "$($INNER show-option -gv @picked)" = '$0:1.' ] ||
 	fail "the other client picked '$($INNER show-option -gv @picked)'"
 
 # A command that kills: the read-only client cannot reach Enter.

@@ -13,15 +13,15 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::libc::{sscanf_pane, sscanf_size, sscanf_size_comma, sscanf_window, sscanf_window_size};
+use crate::libc::{sscanf_size, sscanf_size_comma, sscanf_window, sscanf_window_size};
 use crate::*;
 
 pub static CMD_REFRESH_CLIENT_ENTRY: cmd_entry = cmd_entry {
     name: "refresh-client",
     alias: Some("refresh"),
 
-    args: args_parse::new("A:B:cC:Df:r:F:lLRSt:U", 0, 1, None),
-    usage: "[-cDlLRSU] [-A pane:state] [-B name:what:format] [-C XxY] [-f flags] [-r pane:report] [-t target-client] [adjustment]",
+    args: args_parse::new("A:B:cC:Df:r:F:lLqRSt:U", 0, 1, None),
+    usage: "[-cDlLqRSU] [-A pane:state] [-B name:what:format] [-C XxY] [-f flags] [-r pane:report] [-t target-client] [adjustment]",
 
     flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_CLIENT_TFLAG),
     exec: CmdExec::Safe(cmd_refresh_client_exec),
@@ -113,9 +113,7 @@ fn cmd_refresh_client_pane_value(value: &[u8]) -> Option<(PaneId, &[u8])> {
         return None;
     }
     let colon = value.iter().position(|&b| b == b':')?;
-    let pane = CString::new(&value[..colon]).ok()?;
-    let wp = PaneId(sscanf_pane(&pane)?);
-    pane_exists(wp).then_some(())?;
+    let wp = window_pane_find_by_id_str(std::str::from_utf8(&value[..colon]).ok()?)?;
     Some((wp, &value[colon + 1..]))
 }
 
@@ -235,6 +233,12 @@ fn cmd_refresh_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
         if args.has(b'l') {
             tty_clipboard_query_id(tc);
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        if args.has(b'q') {
+            // The query calls no server code.
+            with_state(|st| st.clients.with_mut_any(tc, tty_size_query));
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 

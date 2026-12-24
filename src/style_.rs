@@ -46,6 +46,7 @@ pub const STYLE_DEFAULT: style = style {
     width: STYLE_WIDTH_DEFAULT,
     width_percentage: 0,
     pad: STYLE_PAD_DEFAULT,
+    nl: false,
 
     default_type: style_default_type::STYLE_DEFAULT_BASE,
 
@@ -70,6 +71,9 @@ fn style_number(s: &[u8], max: u32) -> Result<u32, ()> {
     let s = std::str::from_utf8(s).map_err(|_| ())?;
     strtonum_(s, 0u32, max).map_err(|_| ())
 }
+
+/// The largest `width=` (not a percentage) and `pad=`.
+const STYLE_SIZE_MAXIMUM: u32 = 1000;
 
 /// A colour in the bytes of a word. -1 if it is not one.
 fn style_colour(s: &[u8]) -> i32 {
@@ -103,11 +107,16 @@ fn style_prefix(buf: &[u8], offset: usize, prefix: &CStr) -> bool {
         .is_some_and(|rest| starts_with_nocase(rest, prefix))
 }
 
+/// The longest word of a style: a `link=` with the longest URI.
+const STYLE_WORD_MAX: usize = MAX_HYPERLINK_URI + 31;
+/// The longest text of `style_tostring`.
+const STYLE_STRING_MAX: usize = MAX_HYPERLINK_URI + 2047;
+
 fn style_parse_words(sy: &mut style, base: &grid_cell, mut input: &[u8]) -> Result<(), ()> {
     const DELIMITERS: &[u8] = b" ,\n";
 
     // The word as a C string, for the compares of the locale.
-    let mut tmp = [0u8; 256];
+    let mut tmp = [0u8; STYLE_WORD_MAX + 1];
     loop {
         while let [c, rest @ ..] = input
             && DELIMITERS.contains(c)
@@ -122,8 +131,8 @@ fn style_parse_words(sy: &mut style, base: &grid_cell, mut input: &[u8]) -> Resu
             .iter()
             .position(|c| DELIMITERS.contains(c))
             .unwrap_or(input.len());
-        // The word must fit in the 256 bytes of its buffer, with a NUL.
-        if end > 255 {
+        // The word must fit in its buffer, with a NUL.
+        if end > STYLE_WORD_MAX {
             return Err(());
         }
         let (word, rest) = input.split_at(end);
@@ -156,6 +165,8 @@ fn style_parse_words(sy: &mut style, base: &grid_cell, mut input: &[u8]) -> Resu
             sy.default_type = style_default_type::STYLE_DEFAULT_POP;
         } else if is("set-default") {
             sy.default_type = style_default_type::STYLE_DEFAULT_SET;
+        } else if is("nl") {
+            sy.nl = true;
         } else if is("nolist") {
             sy.list = style_list::STYLE_LIST_OFF;
         } else if style_prefix(&tmp, 0, c"list=") {
@@ -305,11 +316,11 @@ fn style_parse_words(sy: &mut style, base: &grid_cell, mut input: &[u8]) -> Resu
                 sy.width = style_number(number.strip_suffix(b"%").unwrap_or(number), 100)? as i32;
                 sy.width_percentage = 1;
             } else {
-                sy.width = style_number(after(6), u32::MAX)? as i32;
+                sy.width = style_number(after(6), STYLE_SIZE_MAXIMUM)? as i32;
                 sy.width_percentage = 0;
             }
         } else if end > 4 && style_prefix(&tmp, 0, c"pad=") {
-            sy.pad = style_number(after(4), u32::MAX)? as i32;
+            sy.pad = style_number(after(4), STYLE_SIZE_MAXIMUM)? as i32;
         } else if style_prefix(&tmp, 0, c"link=") {
             match tmp
                 .get(5..)
@@ -336,7 +347,8 @@ fn style_link_uri(sy: &style) -> Option<Vec<u8>> {
     style_link(sy).map(|link| link.uri.to_bytes().to_vec())
 }
 
-/// The style as a string, in the form that `style_parse` reads. The string ends at 2047 bytes.
+/// The style as a string, in the form that `style_parse` reads. The string ends at
+/// `STYLE_STRING_MAX` bytes.
 /// A style with no part to show is "default".
 pub fn style_tostring(sy: &style) -> Vec<u8> {
     use std::io::Write as _;
@@ -438,8 +450,8 @@ pub fn style_tostring(sy: &style) -> Vec<u8> {
         put!("link={}", _b(&uri));
     }
 
-    // C wrote the string into a buffer of 2048 bytes and cut it.
-    out.truncate(2047);
+    // C writes the string into a buffer and cuts it.
+    out.truncate(STYLE_STRING_MAX);
     if out.is_empty() {
         return b"default".to_vec();
     }
@@ -679,8 +691,6 @@ mod tests {
             "noitalics",
             "nolink",
             "link=",
-            "width=4294967295",
-            "pad=4294967295",
             "range=foo",
             "range=foo|bar",
             "fg=red,default",
@@ -738,6 +748,10 @@ mod tests {
             "NOLINK",
             "width=101%",
             "width=4294967296",
+            "width=4294967295",
+            "pad=4294967295",
+            "width=1001",
+            "pad=1001",
             "width=%",
             "width=",
             "pad=4294967296",
@@ -754,9 +768,9 @@ mod tests {
             assert_eq!(show(&sy), BASE, "{text}");
             assert_eq!(sy.ignore, 0, "{text}");
         }
-        // A word of 256 bytes does not fit in the buffer: it is an error. 255 bytes is a word,
-        // and this one is not an attribute.
-        for len in [255, 256] {
+        // A word that does not fit in the buffer is an error. The longest one is a word, and
+        // this one is not an attribute.
+        for len in [STYLE_WORD_MAX, STYLE_WORD_MAX + 1] {
             let (ok, sy) = parse("a".repeat(len).as_bytes());
             assert!(!ok);
             assert_eq!(show(&sy), BASE);
@@ -932,7 +946,7 @@ mod tests {
                 // A failed parse leaves the style as it was.
                 assert_eq!(style_tostring(&sy), before);
             }
-            assert!(style_tostring(&sy).len() <= 2047);
+            assert!(style_tostring(&sy).len() <= STYLE_STRING_MAX);
         }
     }
 }

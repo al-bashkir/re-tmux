@@ -70,16 +70,17 @@ pub(crate) fn tcgetpgrp(fd: BorrowedFd<'_>) -> Result<libc::pid_t, Errno> {
     Ok(pgrp)
 }
 
-/// Wait with no time limit until a file descriptor can be read, or has an error or a hang-up
-/// (`poll` with `POLLIN`). The error is the one of `poll` (`EINTR` if a signal came).
-pub(crate) fn wait_readable(fd: BorrowedFd<'_>) -> Result<(), Errno> {
+/// Wait until a file descriptor can be read, or has an error or a hang-up (`poll` with `POLLIN`),
+/// at most `timeout` milliseconds (-1: no time limit). The error is the one of `poll` (`EINTR` if a
+/// signal came).
+pub(crate) fn wait_readable(fd: BorrowedFd<'_>, timeout: libc::c_int) -> Result<(), Errno> {
     let mut pfd = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: `pfd` is one valid `pollfd`, and the count is 1.
-    if unsafe { libc::poll(&raw mut pfd, 1, -1) } == -1 {
+    if unsafe { libc::poll(&raw mut pfd, 1, timeout) } == -1 {
         return Err(Errno::last());
     }
     Ok(())
@@ -499,6 +500,42 @@ pub(crate) fn pidfd_inode_id_self() -> Result<u64, Errno> {
         .metadata()
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::EIO)))?;
     Ok(meta.ino())
+}
+
+/// What `keyctl` does. A key or a keyring is its serial number or a `KEY_SPEC_` constant.
+#[cfg(all(feature = "keyring", target_os = "linux"))]
+pub(crate) enum Keyctl<'a> {
+    /// Read the serial numbers of the keys of a keyring into the buffer, as many as fit. The
+    /// result is the size in bytes of the whole list, also when the buffer is too small.
+    Read(i32, &'a mut [i32]),
+    /// Link a key (the first) into a keyring (the second).
+    Link(i32, i32),
+    /// Join a new session keyring with no name.
+    JoinNewSession,
+    /// Remove all the keys of a keyring.
+    Clear(i32),
+}
+
+/// Work on the kernel keyrings of this thread (`keyctl`).
+#[cfg(all(feature = "keyring", target_os = "linux"))]
+pub(crate) fn keyctl(op: Keyctl<'_>) -> Result<usize, Errno> {
+    use libc::{KEYCTL_CLEAR, KEYCTL_JOIN_SESSION_KEYRING, KEYCTL_LINK, KEYCTL_READ, c_long};
+    let (op, a, b, c) = match op {
+        Keyctl::Read(ring, keys) => (
+            KEYCTL_READ,
+            c_long::from(ring),
+            keys.as_mut_ptr().expose_provenance() as c_long,
+            size_of_val(keys) as c_long,
+        ),
+        Keyctl::Link(key, ring) => (KEYCTL_LINK, c_long::from(key), c_long::from(ring), 0),
+        Keyctl::JoinNewSession => (KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0),
+        Keyctl::Clear(ring) => (KEYCTL_CLEAR, c_long::from(ring), 0, 0),
+    };
+    // SAFETY: the arguments are integers (as `long`, as the variadic call needs), except two: the
+    // buffer of a read, which the borrow in `op` keeps valid for writes of its whole size during
+    // the call (any bytes are a valid i32), and the name of a join, which is null (no name).
+    let n = unsafe { libc::syscall(libc::SYS_keyctl, c_long::from(op), a, b, c) };
+    usize::try_from(n).map_err(|_| Errno::last())
 }
 
 /// The proof that the code runs in the child of a `fork`, where one thread exists (a fork copies
@@ -1022,20 +1059,6 @@ pub(crate) fn malloc_trim() {
     // SAFETY: `malloc_trim` takes no pointer, and it does not change memory that the program uses.
     unsafe {
         libc::malloc_trim(0);
-    }
-}
-
-/// Close descriptor 0 of the process, whatever it is (`close(0)`). The result is ignored.
-///
-/// This is for the server that systemd starts: tmux 3.8 passes 0 as the lock file to `server_start`,
-/// which closes it. It is not a safe `OwnedFd`, because the descriptor of the standard input is
-/// not owned by the program.
-#[cfg(systemd)]
-pub(crate) fn close_stdin() {
-    // SAFETY: `close` takes no pointer. The standard input is not used after the call: the server
-    // process does not read it, and a descriptor that is opened later can get the number 0, as in C.
-    unsafe {
-        libc::close(0);
     }
 }
 
@@ -1967,6 +1990,17 @@ mod tests {
         let release = std::fs::read("/proc/sys/kernel/osrelease").unwrap();
         assert_eq!(name.release, release.trim_ascii_end());
         assert!(!name.version.is_empty());
+    }
+
+    // Only a read: a join in a test would change the keyring of its thread.
+    #[cfg(all(feature = "keyring", target_os = "linux"))]
+    #[test]
+    fn keyctl_of_a_key_that_does_not_exist_gives_the_errno() {
+        let mut keys = [0; 4];
+        let e = keyctl(Keyctl::Read(0, &mut keys)).unwrap_err();
+        // A container can refuse the call.
+        assert!([libc::ENOKEY, libc::EPERM, libc::ENOSYS].contains(&e.0));
+        assert_eq!(keys, [0; 4]);
     }
 
     #[test]

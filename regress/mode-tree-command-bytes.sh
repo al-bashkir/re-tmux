@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the targets of a tree mode have the session ID
 # The command that a tree mode runs for an item keeps its bytes. A byte that is
 # not UTF-8 (\200) in the command of choose-tree, and the name of the item that
 # replaces %1 in it, reach the command as they are: the option that the
@@ -66,11 +67,11 @@ sleep 0.3
 $TMUX2 send-keys -t "$OUTER" Enter || fail "send-keys failed"
 picked 6180620a
 
-# The byte \351 is in the command, and the name of the item (=a:0.) is in it too.
+# The byte \351 is in the command, and the name of the item ($0:0.) is in it too.
 $TMUX set -g @picked '' || fail "set @picked failed"
 $TMUX copy-mode -q -t a:0 || fail "copy-mode -q failed"
 $TMUX choose-tree -N -w -t a:0 "$(printf 'set -g @picked "\351%%%%"')" ||
 	fail "choose-tree -w failed"
 sleep 0.3
 $TMUX2 send-keys -t "$OUTER" Enter || fail "send-keys failed"
-picked e93d613a302e0a
+picked e924303a302e0a

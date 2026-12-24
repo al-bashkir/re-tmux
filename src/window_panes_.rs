@@ -74,6 +74,10 @@ pub struct PanesMode {
 
     /// The state to make the command for the chosen pane. It leaves the data while it makes one.
     state: Option<args_command_state<'static>>,
+    /// With -P: the client that started the mode, which gets the chosen pane. Holds a reference.
+    client: Option<ClientId>,
+    /// With -P: the item that waits for the mode to end.
+    item: Option<CmdqItemId>,
     ignore_keys: bool,
     /// None with -Z (the window is left as it is); else if the window was zoomed before.
     zoomed: Option<bool>,
@@ -496,8 +500,8 @@ fn window_panes_pane_visible(wp: PaneId) -> bool {
         || window_pane_is_visible_id(wp)
 }
 
-/// The place of a pane in the preview as x, y and size. The line for the pane status is taken
-/// off the pane.
+/// The place of a pane in the preview as x, y and size. The separate borders, or else the line
+/// for the pane status, are taken off the pane.
 fn window_panes_get_geometry(
     wp: PaneId,
     root: LayoutCellId,
@@ -508,11 +512,39 @@ fn window_panes_get_geometry(
 ) -> Option<(u32, u32, u32, u32)> {
     let (w, lc) = window_panes_cell(wp)?;
     let g = layout_cell_geometry(w, lc)?;
-    let (x, mut y, sx, mut sy) = window_panes_place(&g, osx, osy, dsx, dsy)?;
+    let pane_w = pane_window_id(wp)?;
+    let separate = window_border_type_is_separate_id(pane_w);
+    // A single pane cannot be zoomed: the screen of the mode is already inside the border of the
+    // pane, so the pane fills it.
+    let zoomed_away =
+        with_state(|st| st.panes.with_any(wp, |p| p.saved_layout_cell.is_some())) == Some(true);
+    if !zoomed_away
+        && separate
+        && window_count_panes_id(pane_w, false) == 1
+        && osx != 0
+        && osy != 0
+        && dsx != 0
+        && dsy != 0
+    {
+        return Some((0, 0, dsx, dsy));
+    }
+    let (mut x, mut y, mut sx, mut sy) = window_panes_place(&g, osx, osy, dsx, dsy)?;
 
-    let status = pane_status::try_from(window_get_pane_status_id(pane_window_id(wp)?))
+    if separate {
+        let env = layout_window_env(pane_w)?;
+        let mut place = layout_geometry {
+            sx,
+            sy,
+            xoff: x as i32,
+            yoff: y as i32,
+        };
+        read_tree(w, |t| t.apply_borders(Some(root), lc, &env, &mut place));
+        (x, y, sx, sy) = (place.xoff as u32, place.yoff as u32, place.sx, place.sy);
+    }
+
+    let status = pane_status::try_from(window_get_pane_status_id(pane_w))
         .unwrap_or(pane_status::PANE_STATUS_OFF);
-    if layout_add_horizontal_border(w, Some(root), lc, status) && sy > 1 {
+    if !separate && layout_add_horizontal_border(w, Some(root), lc, status) && sy > 1 {
         if status == pane_status::PANE_STATUS_TOP {
             y += 1;
         }
@@ -690,11 +722,42 @@ fn window_panes_draw_borders(
 
     let mut borders = window_panes_borders::new(dsx, dsy);
     let (os, ds) = ((osx, osy), (dsx, dsy));
-    window_panes_each_line(window, lc, os, ds, &mut |line| borders.mark_line(line));
-    window_panes_mark_pane_status_borders(&mut borders, window, lc, osx, osy, dsx, dsy);
-    window_panes_each_line(window, lc, os, ds, &mut |line| borders.join_line(line));
+    if !window_border_type_is_separate_id(window) {
+        window_panes_each_line(window, lc, os, ds, &mut |line| borders.mark_line(line));
+        window_panes_mark_pane_status_borders(&mut borders, window, lc, osx, osy, dsx, dsy);
+        window_panes_each_line(window, lc, os, ds, &mut |line| borders.join_line(line));
+    } else if window_count_panes_id(window, false) > 1 {
+        window_panes_mark_separate_borders(&mut borders, window, lc, osx, osy, dsx, dsy);
+    }
 
     window_panes_draw_map(w, &borders, gc);
+}
+
+/// Mark a full rectangle around each tiled pane for separate borders.
+fn window_panes_mark_separate_borders(
+    borders: &mut window_panes_borders,
+    w: WindowId,
+    root: LayoutCellId,
+    osx: u32,
+    osy: u32,
+    dsx: u32,
+    dsy: u32,
+) {
+    for wp in window_pane_ids_of(w, PaneList::Panes) {
+        if window_panes_pane_floating(wp) {
+            continue;
+        }
+        let Some((x, y, sx, sy)) = window_panes_get_geometry(wp, root, osx, osy, dsx, dsy) else {
+            continue;
+        };
+        let (left, top) = (x as i32 - 1, y as i32 - 1);
+        let (right, bottom) = ((x as i32).wrapping_add(sx as i32), y as i32 + sy as i32);
+        // The lines outside the preview are not marked.
+        borders.hline(left, right + 1, top);
+        borders.hline(left, right + 1, bottom);
+        borders.vline(left, top, bottom + 1);
+        borders.vline(right, top, bottom + 1);
+    }
 }
 
 fn window_panes_draw_floating_border(
@@ -989,30 +1052,63 @@ fn window_panes_set_preview(mode: ModeId) {
     let Some(pane) = with_data(mode, |data| data.target.pane) else {
         return;
     };
+    // The screen that the pane shows now: the mode is not on the screen yet.
     let preview = with_state(|st| {
         st.panes.with_mut_any(pane, |wp| {
-            let src = &mut wp.base;
-            let (sx, sy, hsize) = (src.grid().sx, src.grid().sy, src.grid().hsize);
+            window_pane_with_shown_screen(wp, |src| {
+                let (sx, sy) = (src.grid().sx, src.grid().sy);
 
-            let mut dst = Box::new(screen_new(sx, sy, 0));
-            ScreenWriter::start(&mut dst).fast_copy(src, 0, hsize, sx, sy);
-            dst.mode = src.mode;
-            dst.cx = src.cx;
-            dst.cy = src.cy;
-            dst
+                let mut dst = Box::new(screen_new(sx, sy, 0));
+                window_panes_copy_screen(&mut ScreenWriter::start(&mut dst), src, (0, 0), sx, sy);
+                dst.mode = src.mode;
+                dst.cx = src.cx;
+                dst.cy = src.cy;
+                dst
+            })
         })
-    });
+    })
+    .flatten();
     if let Some(preview) = preview {
         with_data(mode, |data| data.preview = Some(preview));
     }
 }
 
-/// Copy `sx` by `sy` cells of the screen of a pane to the cursor: the cells as they are if the
-/// preview is not smaller than the window, else a part of them.
-fn window_panes_copy(w: &mut ScreenWriter, src: &screen, whole: bool, sx: u32, sy: u32) {
+/// Copy `sx` by `sy` cells of a screen, with its selection, to the cursor, which is at `at`.
+fn window_panes_copy_screen(w: &mut ScreenWriter, src: &screen, at: (u32, u32), sx: u32, sy: u32) {
+    w.fast_copy(src, 0, src.grid().hsize, sx, sy);
+    if src.sel.is_none() {
+        return;
+    }
+    for y in 0..sy.min(src.grid().sy) {
+        for x in 0..sx.min(src.grid().sx) {
+            if !screen_check_selection(src, x, y) {
+                continue;
+            }
+            let gc = grid_view_get_cell(src.grid(), x, y);
+            let mut sel = gc;
+            if !screen_select_cell(src, &mut sel, &gc) {
+                continue;
+            }
+            sel.flags &= !grid_flag::SELECTED;
+            w.cursormove((at.0 + x) as i32, (at.1 + y) as i32);
+            w.cell(&sel);
+        }
+    }
+    w.cursormove(at.0 as i32, at.1 as i32);
+}
+
+/// Copy `sx` by `sy` cells of the screen of a pane to the cursor, which is at `at`: the cells as
+/// they are if the preview is not smaller than the window, else a part of them.
+fn window_panes_copy(
+    w: &mut ScreenWriter,
+    src: &screen,
+    at: (u32, u32),
+    whole: bool,
+    sx: u32,
+    sy: u32,
+) {
     if whole {
-        let hsize = src.grid().hsize;
-        w.fast_copy(src, 0, hsize, sx, sy);
+        window_panes_copy_screen(w, src, at, sx, sy);
     } else {
         w.preview(src, sx, sy);
     }
@@ -1043,7 +1139,10 @@ fn window_panes_draw_pane(p: &mut PanesPaint, wp: PaneId) {
 
     p.w.cursormove(x as i32, y as i32);
     let whole = osx <= dsx && osy <= dsy;
-    let preview = if wp == p.t.pane {
+    // The pane of the mode shows the preview itself, so its own screen is drawn, or the screen
+    // that it showed before.
+    let own = wp == p.t.pane;
+    let preview = if own {
         p.preview
             .as_deref_mut()
             .filter(|preview| sx <= preview.grid().sx && sy <= preview.grid().sy)
@@ -1051,13 +1150,19 @@ fn window_panes_draw_pane(p: &mut PanesPaint, wp: PaneId) {
         None
     };
     match preview {
-        Some(preview) => window_panes_copy(&mut p.w, preview, whole, sx, sy),
+        Some(preview) => window_panes_copy(&mut p.w, preview, (x, y), whole, sx, sy),
         None => {
             // The writer calls no server code (see `ScreenWriter`), so it can read the pane inside
             // the scope.
             with_state(|st| {
                 st.panes.with_mut_any(wp, |wp| {
-                    window_panes_copy(&mut p.w, &wp.base, whole, sx, sy);
+                    if own {
+                        window_panes_copy(&mut p.w, &wp.base, (x, y), whole, sx, sy);
+                    } else {
+                        window_pane_with_shown_screen(wp, |s| {
+                            window_panes_copy(&mut p.w, s, (x, y), whole, sx, sy);
+                        });
+                    }
                 })
             });
         }
@@ -1222,15 +1327,16 @@ fn window_panes_start(mode: ModeId, item: Option<CmdqItemId>, args: Option<&args
     } else {
         (session, target.w?)
     };
+    let client = cmdq_get_client_id(item).filter(|_| args.has(b'P'));
+    let waits = args.has(b'P') && window_panes_print_waits(cmdq_get_client_id(item));
+    // With -P the pane is printed: there is no default command.
+    let template: &[u8] = if args.has(b'P') {
+        b""
+    } else {
+        b"select-pane -t \"%%%\""
+    };
     let state = cmdq_with_cmd(item, |self_| {
-        args_command_state::new(
-            self_,
-            item,
-            0,
-            Some(b"select-pane -t \"%%%\""),
-            false,
-            false,
-        )
+        args_command_state::new(self_, item, 0, Some(template), waits, false)
     })?;
 
     // The screen is needed before the zoom, which resizes the pane and so the mode.
@@ -1249,6 +1355,8 @@ fn window_panes_start(mode: ModeId, item: Option<CmdqItemId>, args: Option<&args
         preview: None,
         timer,
         state: Some(state),
+        client,
+        item: waits.then_some(item),
         ignore_keys: args.has(b'N'),
         zoomed: None,
         areas: Vec::new(),
@@ -1265,15 +1373,13 @@ fn window_panes_start(mode: ModeId, item: Option<CmdqItemId>, args: Option<&args
     .flatten();
     drop(slot);
     kept?;
+    // The free of the mode gives the reference back.
+    if let Some(client) = client {
+        with_state(|st| st.clients.with_mut_any(client, |c| c.references += 1));
+    }
 
+    window_panes_set_preview(mode);
     if !args.has(b'Z') {
-        let zoomed = with_state(|st| {
-            st.windows
-                .with_any(w, |w| w.flags.intersects(window_flag::ZOOMED))
-        }) == Some(true);
-        if !zoomed {
-            window_panes_set_preview(mode);
-        }
         let zoomed = window_switch_zoom(pane);
         with_data(mode, |data| data.zoomed = Some(zoomed));
     }
@@ -1311,6 +1417,12 @@ fn window_panes_free(mode: ModeId) {
     }
 
     drop(data.state.take());
+    if let Some(item) = data.item {
+        cmdq_continue_id(item);
+    }
+    if let Some(client) = data.client {
+        server_client_unref(client);
+    }
     if let Some(mut preview) = data.preview.take() {
         screen_free(&mut preview);
     }
@@ -1329,28 +1441,69 @@ fn window_panes_resize(mode: ModeId, sx: u32, sy: u32) {
     window_panes_draw_screen(mode);
 }
 
-/// Run the template for the pane, for the client that pressed the key.
+/// Does `display-panes -P` from this client wait until the mode ends? A client that shows no
+/// window gets the pane on its standard output.
+pub fn window_panes_print_waits(c: Option<ClientId>) -> bool {
+    c.is_none_or(|c| {
+        with_state(|st| {
+            st.clients.with_any(c, |cl| {
+                client_session_id(cl).is_none() || cl.flags.intersects(client_flag::CONTROL)
+            })
+        })
+        .unwrap_or(true)
+    })
+}
+
+/// Run the template for the pane, for the client that pressed the key (with -P, for the client
+/// that started the mode, which also gets the pane).
 fn window_panes_run_command(mode: ModeId, c: Option<ClientId>, wp: PaneId) {
+    let Some((client, mut waiting)) = with_data(mode, |data| (data.client, data.item)) else {
+        return;
+    };
+    let c = client.or(c);
     // The state leaves the data while it makes the commands (it parses them).
     let Some(mut state) = with_data(mode, |data| data.state.take()).flatten() else {
         return;
     };
     let expanded = format!("%{}", wp.0).into_bytes();
+
+    // The commands run after the print, before what follows display-panes if it waits.
+    let mut shared = None;
+    if waiting.is_some() || client.is_some() {
+        let pane = expanded.clone();
+        let print = cmdq_new_callback("window_panes_print", move |item| {
+            cmdq_print_bytes_id(item, &pane);
+            cmd_retval::CMD_RETURN_NORMAL
+        });
+        match waiting {
+            Some(item) => {
+                shared = cmdq_get_state_id(item);
+                waiting = cmdq_insert_after_id(item, print);
+            }
+            None => {
+                cmdq_append_id(c, print);
+            }
+        }
+    }
+
     let made = state.make_commands(&[&expanded]);
     let mut back = Some(state);
     with_data(mode, |data| data.state = back.take());
     drop(back);
 
-    match made {
-        Err(error) => {
-            let item = cmdq_new_callback("cmdq_error_callback", move |item| {
-                cmdq_error_bytes_id(item, &error);
-                cmd_retval::CMD_RETURN_NORMAL
-            });
-            cmdq_append_id(c, item);
+    let new = match made {
+        Err(error) => cmdq_new_callback("cmdq_error_callback", move |item| {
+            cmdq_error_bytes_id(item, &error);
+            cmd_retval::CMD_RETURN_NORMAL
+        }),
+        Ok(cmdlist) => cmdq_new_commands(&cmdlist, shared.as_ref()),
+    };
+    match waiting {
+        Some(item) => {
+            cmdq_insert_after_id(item, new);
         }
-        Ok(cmdlist) => {
-            cmdq_append_id(c, cmdq_new_commands(&cmdlist, None));
+        None => {
+            cmdq_append_id(c, new);
         }
     }
 }

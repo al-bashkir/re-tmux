@@ -2154,15 +2154,12 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
         line,
     };
 
-    #[expect(
-        clippy::manual_midpoint,
-        reason = "not really being used as midpoint calculation"
-    )]
-    if x >= (menu.width + 4) / 2 {
-        x -= (menu.width + 4) / 2;
-    } else {
-        x = 0;
-    }
+    let lines = pane_window_id(pane)
+        .and_then(|w| OptionsSource::Window(w).number("menu-border-lines"))
+        .and_then(|n| box_lines::try_from(n as i32).ok())
+        .unwrap_or(box_lines::BOX_LINES_DEFAULT);
+    let (sx, _) = menu.size(lines);
+    x = x.saturating_sub(sx / 2);
     // The menu is in window positions: the position is relative to the pane.
     x = x.wrapping_add(xoff);
     let y = y.wrapping_add(yoff);
@@ -2174,7 +2171,7 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
         x,
         y,
         client,
-        box_lines::BOX_LINES_DEFAULT,
+        lines,
         None,
         None,
         None,
@@ -2722,6 +2719,23 @@ pub fn mode_tree_expand_current_id(mode: ModeId) {
     }
 }
 
+/// Close the item on the current line, and build the tree again if it was open.
+pub fn mode_tree_collapse_current_id(mode: ModeId) {
+    let closed = mode_tree_with_mut(mode, |t| {
+        let line = t.line_list.get(t.current as usize);
+        match line.map(|line| line.item) {
+            Some(id) if t.children.get(id).expanded => {
+                t.children.get_mut(id).expanded = false;
+                true
+            }
+            _ => false,
+        }
+    });
+    if closed == Some(true) {
+        mode_tree_build_id(mode);
+    }
+}
+
 /// Make the item with a tag the current one. The result is true if the tree shows the item.
 pub fn mode_tree_set_current_id(mode: ModeId, tag: u64) -> bool {
     mode_tree_with_mut(mode, |t| t.set_current(tag)).unwrap_or(false)
@@ -2831,10 +2845,44 @@ pub fn mode_tree_run_command_bytes(
     template: &[u8],
     name: Option<&[u8]>,
 ) {
+    mode_tree_run_command(client, fs, template, name, None, None);
+}
+
+/// The same, with the commands behind the item `after` (at the end of the queue with none). It
+/// gives the last item that it queued, so that the next commands can go behind it.
+pub fn mode_tree_run_command_after(
+    client: Option<ClientId>,
+    fs: Option<&cmd_find_state>,
+    template: &[u8],
+    name: &[u8],
+    after: Option<CmdqItemId>,
+) -> Option<CmdqItemId> {
+    mode_tree_run_command(client, fs, template, Some(name), None, after)
+}
+
+/// The same for a line of the file of switch-mode -f: the commands have it as `switch_item`.
+pub fn mode_tree_run_command_item(
+    client: Option<ClientId>,
+    fs: Option<&cmd_find_state>,
+    template: &[u8],
+    name: &[u8],
+    switch_item: &[u8],
+) {
+    mode_tree_run_command(client, fs, template, Some(name), Some(switch_item), None);
+}
+
+fn mode_tree_run_command(
+    client: Option<ClientId>,
+    fs: Option<&cmd_find_state>,
+    template: &[u8],
+    name: Option<&[u8]>,
+    switch_item: Option<&[u8]>,
+    after: Option<CmdqItemId>,
+) -> Option<CmdqItemId> {
     let command = template_replace(template, name, 1);
     let command = until_nul(&command);
     if command.is_empty() {
-        return;
+        return None;
     }
     // A client that has no entry is no client.
     let client = client.filter(|&c| client_exists_any(c));
@@ -2849,10 +2897,20 @@ pub fn mode_tree_run_command_bytes(
                 }
                 status_message_set_id(Some(c), -1, 1, false, false, &error);
             }
+            None
         }
         Ok(cmdlist) => {
-            let state = Rc::new(cmdq_state::new(fs, None, cmdq_state_flags::empty()));
-            cmdq_append_list(client, &cmdlist, &state);
+            let mut state = cmdq_state::new(fs, None, cmdq_state_flags::empty());
+            if let Some(item) = switch_item {
+                state.add_format_bytes("switch_item", item);
+            }
+            let state = Rc::new(state);
+            match after {
+                Some(after) => {
+                    cmdq_insert_after_id(after, cmdq_new_commands(&cmdlist, Some(&state)))
+                }
+                None => cmdq_append_list(client, &cmdlist, &state),
+            }
         }
     }
 }

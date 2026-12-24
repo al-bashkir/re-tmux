@@ -99,25 +99,33 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
         " ",
         window_client_feature!("cstyle"),
         " ",
-        window_client_feature!("extkeys"),
-        " ",
-        window_client_feature!("focus")
+        window_client_feature!("extkeys")
     ),
     concat!(
         "              #[#{E:tree-mode-border-style},acs]x#[default] ",
+        window_client_feature!("focus"),
+        " ",
         window_client_feature!("hyperlinks"),
         " ",
         window_client_feature!("ignorefkeys"),
         " ",
-        window_client_feature!("margins"),
-        " ",
-        window_client_feature!("mouse")
+        window_client_feature!("imagescroll")
     ),
     concat!(
         "              #[#{E:tree-mode-border-style},acs]x#[default] ",
-        window_client_feature!("osc7"),
+        window_client_feature!("kittygraphics"),
         " ",
+        window_client_feature!("margins"),
+        " ",
+        window_client_feature!("mouse"),
+        " ",
+        window_client_feature!("osc7")
+    ),
+    concat!(
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
         window_client_feature!("overline"),
+        " ",
+        window_client_feature!("programstatus"),
         " ",
         window_client_feature!("progressbar"),
         " ",

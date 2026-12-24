@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::*;
@@ -33,8 +34,8 @@ pub static CMD_CONFIRM_BEFORE_ENTRY: cmd_entry = cmd_entry {
 
 /// What the prompt keeps for its callbacks. The prompt owns it (as its handler) until it goes.
 struct cmd_confirm_before_data {
-    /// The item that waits for the answer (none with -b).
-    item: Option<CmdqItemId>,
+    /// The item that waits for the answer (none with -b, and none once it went on).
+    item: Cell<Option<CmdqItemId>>,
     /// The commands that the answer yes runs.
     cmdlist: Rc<cmd_list>,
     confirm_key: u8,
@@ -81,7 +82,7 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
 
     let handler = Rc::new(cmd_confirm_before_data {
-        item: wait.then_some(item),
+        item: Cell::new(wait.then_some(item)),
         cmdlist,
         confirm_key,
         default_yes: args.has(b'y'),
@@ -99,6 +100,7 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if !wait {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
+    cmdq_set_prompt_id(item);
     cmd_retval::CMD_RETURN_WAIT
 }
 
@@ -109,7 +111,7 @@ impl PromptHandler for cmd_confirm_before_data {
         answer: Option<&[u8]>,
         _key: prompt_key_result,
     ) -> prompt_result {
-        let item = self.item;
+        let item = self.item.get();
         let mut retcode: i32 = 1;
 
         'out: {
@@ -143,19 +145,35 @@ impl PromptHandler for cmd_confirm_before_data {
         }
 
         // out:
-        if let Some(item) = item {
-            // A client that has no session (a command client) gets the status as its exit status.
-            if let Some(owner) = cmdq_get_client_id(item) {
-                with_state(|st| {
-                    st.clients.with_mut_any(owner, |c| {
-                        if c.session.is_none() {
-                            c.retval = retcode;
-                        }
-                    })
-                });
-            }
-            cmdq_continue_id(item);
-        }
+        self.finish(retcode);
         prompt_result::PROMPT_CLOSE
+    }
+}
+
+impl cmd_confirm_before_data {
+    /// Let the waiting item go on, once.
+    fn finish(&self, retcode: i32) {
+        let Some(item) = self.item.take() else {
+            return;
+        };
+        // A client that has no session (a command client) gets the status as its exit status.
+        if let Some(owner) = cmdq_get_client_id(item) {
+            with_state(|st| {
+                st.clients.with_mut_any(owner, |c| {
+                    if c.session.is_none() {
+                        c.retval = retcode;
+                    }
+                })
+            });
+        }
+        cmdq_continue_id(item);
+    }
+}
+
+/// A prompt that is freed with no answer (its client detaches or goes, another prompt replaces it)
+/// must not leave the command waiting.
+impl Drop for cmd_confirm_before_data {
+    fn drop(&mut self) {
+        self.finish(1);
     }
 }

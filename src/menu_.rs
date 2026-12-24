@@ -157,9 +157,8 @@ pub fn menu_add_item(
         key: item.key,
         command,
     });
-    if width > menu.width {
-        menu.width = width;
-    }
+    menu.item_width = menu.item_width.max(width);
+    menu.width = menu.width.max(width);
 }
 
 /// Make a menu with a title.
@@ -168,10 +167,11 @@ pub fn menu_new(title: &[u8]) -> menu {
         title: title.to_vec(),
         items: Vec::new(),
         width: format_width(title),
+        item_width: 0,
     }
 }
 
-/// The cell for a style option of a menu or a popup: the default cell with the style option on it,
+/// The cell for a style option of a menu: the default cell with the style option on it,
 /// and then the colours of the style string of the command (if any).
 pub(crate) fn menu_style_cell(
     source: OptionsSource,
@@ -219,7 +219,7 @@ fn menu_reapply_styles(id: MenuId) {
     };
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(None, s, wl, wp);
-    let source = OptionsSource::Window(w);
+    let source = OptionsSource::Window(fs.w.filter(|_| fs.is_valid()).unwrap_or(w));
     let style_gc = menu_style_cell(source, &mut ft, style.as_deref(), c"menu-style");
     let selected_style_gc = menu_style_cell(
         source,
@@ -263,16 +263,6 @@ pub fn menu_update(id: MenuId) {
             let mut out = writer.draw();
             out.clearscreen(8);
 
-            if lines != box_lines::BOX_LINES_NONE {
-                out.box_(
-                    menu.width + 4,
-                    menu.items.len() as u32 + 2,
-                    lines,
-                    Some(&border_style_gc),
-                    Some(&menu.title),
-                );
-            }
-
             menu_draw(
                 &mut out,
                 &menu,
@@ -298,35 +288,34 @@ fn menu_draw(
     choice_gc: &grid_cell,
 ) {
     let mut default_gc = *menu_gc;
-    let width = menu.width;
     let (cx, cy) = out.cursor();
 
-    out.box_(
-        menu.width + 4,
-        menu.items.len() as u32 + 2,
-        lines,
-        Some(border_gc),
-        Some(&menu.title),
-    );
+    let (border, width) = if lines == box_lines::BOX_LINES_NONE {
+        (0, menu.item_width)
+    } else {
+        let (sx, sy) = menu.size(lines);
+        out.box_(sx, sy, lines, Some(border_gc), Some(&menu.title));
+        (1, menu.width)
+    };
 
     for (i, item) in menu.items.iter().enumerate() {
         let name: &[u8] = &item.name;
-        let y = (cy + 1 + i as u32) as i32;
+        let y = (cy + border + i as u32) as i32;
         if name.is_empty() {
             out.cursormove(cx as i32, y);
-            out.hline(width + 4, 1, 1, lines, Some(border_gc));
+            out.hline(width + 2 + 2 * border, 1, 1, lines, Some(border_gc));
             continue;
         }
 
         let chosen = choice >= 0 && i as u32 == choice as u32 && !name.starts_with(b"-");
         let gc = if chosen { choice_gc } else { &default_gc };
 
-        out.cursormove(cx as i32 + 1, y);
+        out.cursormove((cx + border) as i32, y);
         for _ in 0..(width + 2) {
             out.putc(gc, b' ');
         }
 
-        out.cursormove(cx as i32 + 2, y);
+        out.cursormove((cx + border + 1) as i32, y);
         if let Some(stripped) = name.strip_prefix(b"-") {
             default_gc.attr |= grid_attr::GRID_ATTR_DIM;
             format_draw_to(out, &default_gc, width, stripped, None, false);
@@ -389,12 +378,13 @@ pub fn menu_destroy(w: WindowId) {
 pub fn menu_get_cursor(id: MenuId) -> Option<(u32, u32)> {
     with_state(|st| {
         st.menus.with(id, |md| {
+            let border = u32::from(md.border_lines != box_lines::BOX_LINES_NONE);
             let cy = if md.choice == -1 {
                 md.py
             } else {
-                md.py.wrapping_add(1).wrapping_add(md.choice as u32)
+                md.py.wrapping_add(border).wrapping_add(md.choice as u32)
             };
-            (md.px.wrapping_add(2), cy)
+            (md.px.wrapping_add(1 + border), cy)
         })
     })
 }
@@ -404,12 +394,8 @@ pub fn menu_get_cursor(id: MenuId) -> Option<(u32, u32)> {
 pub fn menu_rect(id: MenuId) -> Option<(u32, u32, u32, u32)> {
     with_state(|st| {
         st.menus.with(id, |md| {
-            (
-                md.px,
-                md.py,
-                md.menu.width + 4,
-                md.menu.items.len() as u32 + 2,
-            )
+            let (sx, sy) = md.menu.size(md.border_lines);
+            (md.px, md.py, sx, sy)
         })
     })
 }
@@ -457,10 +443,12 @@ fn menu_key_step(md: &mut menu_data, event: &key_event) -> MenuKey {
                 }
                 return MenuKey::Keep;
             }
+            let border = u32::from(md.border_lines != box_lines::BOX_LINES_NONE);
+            let (sx, _) = menu.size(md.border_lines);
             if m.x < md.px
-                || m.x > md.px + 4 + menu.width
-                || m.y < md.py + 1
-                || m.y > md.py + 1 + count as u32 - 1
+                || m.x >= md.px + sx
+                || m.y < md.py + border
+                || m.y >= md.py + border + count as u32
             {
                 if !md.flags.intersects(menu_flags::MENU_STAYOPEN) {
                     if !move_ && MOUSE_RELEASE(m.b) {
@@ -482,7 +470,7 @@ fn menu_key_step(md: &mut menu_data, event: &key_event) -> MenuKey {
             } else if !MOUSE_WHEEL(m.b) && !MOUSE_DRAG(m.b) {
                 break 'chosen;
             }
-            md.choice = m.y as i32 - (md.py as i32 + 1);
+            md.choice = m.y as i32 - (md.py + border) as i32;
             if md.choice != old {
                 return MenuKey::Redraw;
             }
@@ -738,8 +726,7 @@ pub fn menu_resize(id: MenuId, w: WindowId) {
             let mut nx = md.px;
             let mut ny = md.py;
 
-            let sx = md.menu.width + 4;
-            let sy = md.menu.items.len() as u32 + 2;
+            let (sx, sy) = md.menu.size(md.border_lines);
 
             if nx.wrapping_add(sx) > wsx {
                 if wsx <= sx {
@@ -780,15 +767,29 @@ pub fn menu_open(
     fs: Option<&cmd_find_state>,
     cb: Option<MenuChoiceCb>,
 ) {
-    let Some(w) = fs.map_or_else(|| client_window(c), |fs| fs.w) else {
+    // A menu that the mouse opens is on the current window, so that it is seen also when its
+    // target is another window. The options are those of the target.
+    let mouse = item
+        .and_then(cmdq_get_event_id)
+        .is_some_and(|event| event.m.valid);
+    let Some(w) = fs
+        .filter(|_| !mouse)
+        .map_or_else(|| client_window(c), |fs| fs.w)
+    else {
         return;
     };
+    let options_window = fs.and_then(|fs| fs.w).unwrap_or(w);
     let Some((wsx, wsy)) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy))) else {
         return;
     };
 
-    let sx = menu.width + 4;
-    let sy = menu.items.len() as u32 + 2;
+    if lines == box_lines::BOX_LINES_DEFAULT {
+        lines = OptionsSource::Window(options_window)
+            .number("menu-border-lines")
+            .and_then(|n| box_lines::try_from(n as i32).ok())
+            .unwrap_or(box_lines::BOX_LINES_SINGLE);
+    }
+    let (sx, sy) = menu.size(lines);
     if sx >= wsx {
         px = 0;
     } else if px.wrapping_add(sx) > wsx {
@@ -808,13 +809,6 @@ pub fn menu_open(
         })
     });
 
-    if lines == box_lines::BOX_LINES_DEFAULT {
-        lines = OptionsSource::Window(w)
-            .number("menu-border-lines")
-            .and_then(|n| box_lines::try_from(n as i32).ok())
-            .unwrap_or(box_lines::BOX_LINES_SINGLE);
-    }
-
     let (key, m) = item
         .and_then(cmdq_get_event_id)
         .map_or((KEYC_NONE, mouse_event::default()), |event| {
@@ -830,7 +824,7 @@ pub fn menu_open(
         None => cmd_find_state::from_window(w, cmd_find_flags::empty())
             .unwrap_or_else(|| cmd_find_state::cleared(cmd_find_flags::empty())),
     };
-    let mut s = screen_new(menu.width + 4, menu.items.len() as u32 + 2, 0);
+    let mut s = screen_new(sx, sy, 0);
     if !flags.intersects(menu_flags::MENU_NOMOUSE) {
         s.mode |= mode_flag::MODE_MOUSE_ALL | mode_flag::MODE_MOUSE_BUTTON;
     }

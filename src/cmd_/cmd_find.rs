@@ -18,12 +18,13 @@ use crate::*;
 
 static CMD_FIND_SESSION_TABLE: [[&str; 2]; 0] = [];
 
-static CMD_FIND_WINDOW_TABLE: [[&str; 2]; 5] = [
+static CMD_FIND_WINDOW_TABLE: [[&str; 2]; 6] = [
     ["{start}", "^"],
     ["{last}", "!"],
     ["{end}", "$"],
     ["{next}", "+"],
     ["{previous}", "-"],
+    ["{current}", "@"],
 ];
 
 static CMD_FIND_PANE_TABLE: [[&str; 2]; 15] = [
@@ -236,6 +237,15 @@ where
     strtonum_(std::str::from_utf8(text).ok()?, min, max).ok()
 }
 
+/// Take the prefix off the start of a part of a target. Gives false if it does not start with it.
+fn skip_prefix(part: &mut Option<&[u8]>, prefix: &[u8]) -> bool {
+    let rest = part.and_then(|part| part.strip_prefix(prefix));
+    if rest.is_some() {
+        *part = rest;
+    }
+    rest.is_some()
+}
+
 /// The result of a search for one winlink by the name of its window.
 enum NameMatch {
     None,
@@ -395,7 +405,8 @@ impl cmd_find_state {
         let __func__ = "cmd_find_get_window";
         log_debug!("{}: {}", __func__, String::from_utf8_lossy(window));
 
-        if window.starts_with(b"@") {
+        // A bare @ is the current window token, which is handled later.
+        if window.starts_with(b"@") && window.len() > 1 {
             self.w = cmd_find_parse_id(window, b'@')
                 .map(WindowId)
                 .filter(|&w| window_exists(w));
@@ -438,6 +449,12 @@ impl cmd_find_state {
         let curw = session_curw(s);
         self.wl = curw;
         self.w = curw.and_then(winlink_window);
+
+        // A bare @ is the current window. This comes before the window ID check.
+        if !exact && window == b"@" {
+            self.idx = curw.and_then(winlink_idx).unwrap_or(-1);
+            return true;
+        }
 
         if window.starts_with(b"@") {
             self.w = cmd_find_parse_id(window, b'@')
@@ -513,28 +530,34 @@ impl cmd_find_state {
             }
         }
 
-        match self.match_window_name(s, |name| name.to_bytes() == window) {
-            NameMatch::Many => return false,
-            NameMatch::One => return self.take_winlink(self.wl),
-            NameMatch::None => (),
-        }
-
-        if exact {
+        // Exact matches, then the start of a window name, then pattern matches. More than one is a
+        // failure unless the target asks for the best.
+        let Ok(window_c) = CString::new(window) else {
             return false;
+        };
+        let tests: [&dyn Fn(&CStr) -> bool; 3] = [
+            &|name| name.to_bytes() == window,
+            &|name| name.to_bytes().starts_with(window),
+            &|name| libc::fnmatch_c(&window_c, name, 0),
+        ];
+        for test in tests.into_iter().take(if exact { 1 } else { 3 }) {
+            match self.match_window_name(s, test) {
+                NameMatch::None => (),
+                NameMatch::One => return self.take_winlink(self.wl),
+                NameMatch::Many => {
+                    if !self.flags.intersects(cmd_find_flags::CMD_FIND_BEST_WINDOW) {
+                        return false;
+                    }
+                    // Current, then last used, then lowest index.
+                    let best = curw
+                        .into_iter()
+                        .chain(session_lastw_ids(s))
+                        .find(|&wl| winlink_window_name_is(wl, test));
+                    return self.take_winlink(best.or(self.wl));
+                }
+            }
         }
-        let window_c = CString::new(window).unwrap();
-
-        match self.match_window_name(s, |name| name.to_bytes().starts_with(window)) {
-            NameMatch::Many => return false,
-            NameMatch::One => return self.take_winlink(self.wl),
-            NameMatch::None => (),
-        }
-
-        match self.match_window_name(s, |name| libc::fnmatch_c(&window_c, name, 0)) {
-            NameMatch::Many => false,
-            NameMatch::One => self.take_winlink(self.wl),
-            NameMatch::None => false,
-        }
+        false
     }
 
     /// Find a pane by ID, or in the window of `current`, or as a window (its active pane).
@@ -1152,12 +1175,14 @@ impl cmd_find_state {
                 },
             }
 
-            if session.is_some_and(|s| s.first() == Some(&b'=')) {
-                session = session.map(|s| &s[1..]);
+            if skip_prefix(&mut session, b"=") || skip_prefix(&mut session, b"{exact}") {
                 self.flags |= cmd_find_flags::CMD_FIND_EXACT_SESSION;
             }
-            if window.is_some_and(|w| w.first() == Some(&b'=')) {
-                window = window.map(|w| &w[1..]);
+            if skip_prefix(&mut window, b"{best}") {
+                self.flags |= cmd_find_flags::CMD_FIND_BEST_WINDOW;
+                window_only = true;
+            }
+            if skip_prefix(&mut window, b"=") || skip_prefix(&mut window, b"{exact}") {
                 self.flags |= cmd_find_flags::CMD_FIND_EXACT_WINDOW;
             }
 

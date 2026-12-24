@@ -13,7 +13,11 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use std::{cell::RefCell, collections::BTreeMap, ops::RangeInclusive};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ops::RangeInclusive,
+};
 
 use crate::compat::vis__;
 use crate::*;
@@ -84,21 +88,21 @@ pub(crate) enum utf8_state {
 }
 
 /// Codepoints that are two cells wide unless the codepoint-widths option says otherwise.
-static UTF8_DEFAULT_WIDE: [wchar_t; 136] = [
-    0x0261D, 0x026F9, 0x0270A, 0x0270B, 0x0270C, 0x0270D, 0x1F385, 0x1F3C2, 0x1F3C3, 0x1F3C4,
-    0x1F3C7, 0x1F3CA, 0x1F3CB, 0x1F3CC, 0x1F3FB, 0x1F3FC, 0x1F3FD, 0x1F3FE, 0x1F3FF, 0x1F442,
-    0x1F443, 0x1F446, 0x1F447, 0x1F448, 0x1F449, 0x1F44A, 0x1F44B, 0x1F44C, 0x1F44D, 0x1F44E,
-    0x1F44F, 0x1F450, 0x1F466, 0x1F467, 0x1F468, 0x1F469, 0x1F46B, 0x1F46C, 0x1F46D, 0x1F46E,
-    0x1F470, 0x1F471, 0x1F472, 0x1F473, 0x1F474, 0x1F475, 0x1F476, 0x1F477, 0x1F478, 0x1F47C,
-    0x1F481, 0x1F482, 0x1F483, 0x1F485, 0x1F486, 0x1F487, 0x1F48F, 0x1F491, 0x1F4AA, 0x1F574,
-    0x1F575, 0x1F57A, 0x1F590, 0x1F595, 0x1F596, 0x1F645, 0x1F646, 0x1F647, 0x1F64B, 0x1F64C,
-    0x1F64D, 0x1F64E, 0x1F64F, 0x1F6A3, 0x1F6B4, 0x1F6B5, 0x1F6B6, 0x1F6C0, 0x1F6CC, 0x1F90C,
-    0x1F90F, 0x1F918, 0x1F919, 0x1F91A, 0x1F91B, 0x1F91C, 0x1F91D, 0x1F91E, 0x1F91F, 0x1F926,
-    0x1F930, 0x1F931, 0x1F932, 0x1F933, 0x1F934, 0x1F935, 0x1F936, 0x1F937, 0x1F938, 0x1F939,
-    0x1F93D, 0x1F93E, 0x1F977, 0x1F9B5, 0x1F9B6, 0x1F9B8, 0x1F9B9, 0x1F9BB, 0x1F9CD, 0x1F9CE,
-    0x1F9CF, 0x1F9D1, 0x1F9D2, 0x1F9D3, 0x1F9D4, 0x1F9D5, 0x1F9D6, 0x1F9D7, 0x1F9D8, 0x1F9D9,
-    0x1F9DA, 0x1F9DB, 0x1F9DC, 0x1F9DD, 0x1FAC3, 0x1FAC4, 0x1FAC5, 0x1FAF0, 0x1FAF1, 0x1FAF2,
-    0x1FAF3, 0x1FAF4, 0x1FAF5, 0x1FAF6, 0x1FAF7, 0x1FAF8,
+static UTF8_DEFAULT_WIDE: [wchar_t; 132] = [
+    0x0270A, 0x0270B, 0x1F385, 0x1F3C2, 0x1F3C3, 0x1F3C4, 0x1F3C7, 0x1F3CA, 0x1F3FB, 0x1F3FC,
+    0x1F3FD, 0x1F3FE, 0x1F3FF, 0x1F442, 0x1F443, 0x1F446, 0x1F447, 0x1F448, 0x1F449, 0x1F44A,
+    0x1F44B, 0x1F44C, 0x1F44D, 0x1F44E, 0x1F44F, 0x1F450, 0x1F466, 0x1F467, 0x1F468, 0x1F469,
+    0x1F46A, 0x1F46B, 0x1F46C, 0x1F46D, 0x1F46E, 0x1F46F, 0x1F470, 0x1F471, 0x1F472, 0x1F473,
+    0x1F474, 0x1F475, 0x1F476, 0x1F477, 0x1F478, 0x1F47C, 0x1F481, 0x1F482, 0x1F483, 0x1F485,
+    0x1F486, 0x1F487, 0x1F48F, 0x1F491, 0x1F4AA, 0x1F57A, 0x1F595, 0x1F596, 0x1F645, 0x1F646,
+    0x1F647, 0x1F64B, 0x1F64C, 0x1F64D, 0x1F64E, 0x1F64F, 0x1F6A3, 0x1F6B4, 0x1F6B5, 0x1F6B6,
+    0x1F6C0, 0x1F6CC, 0x1F90C, 0x1F90F, 0x1F918, 0x1F919, 0x1F91A, 0x1F91B, 0x1F91C, 0x1F91D,
+    0x1F91E, 0x1F91F, 0x1F926, 0x1F930, 0x1F931, 0x1F932, 0x1F933, 0x1F934, 0x1F935, 0x1F936,
+    0x1F937, 0x1F938, 0x1F939, 0x1F93C, 0x1F93D, 0x1F93E, 0x1F977, 0x1F9B5, 0x1F9B6, 0x1F9B8,
+    0x1F9B9, 0x1F9BB, 0x1F9CD, 0x1F9CE, 0x1F9CF, 0x1F9D1, 0x1F9D2, 0x1F9D3, 0x1F9D4, 0x1F9D5,
+    0x1F9D6, 0x1F9D7, 0x1F9D8, 0x1F9D9, 0x1F9DA, 0x1F9DB, 0x1F9DC, 0x1F9DD, 0x1FAC3, 0x1FAC4,
+    0x1FAC5, 0x1FAF0, 0x1FAF1, 0x1FAF2, 0x1FAF3, 0x1FAF4, 0x1FAF5, 0x1FAF6, 0x1FAF7, 0x1FAF8,
+    0x1FAF9, 0x1FAFA,
 ];
 
 /// The most characters that the intern table holds: the index has 24 bits.
@@ -208,9 +212,94 @@ fn utf8_parse_width_entry(s: &[u8]) -> Option<(RangeInclusive<wchar_t>, u32)> {
     Some((range, width))
 }
 
+/// The unicode-cluster-width option: the cells that the characters of a cluster (an Indic
+/// conjunct or a consonant with a vowel sign) share, or no cluster.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum unicode_cluster_width {
+    UNICODE_CLUSTER_NARROW,
+    UNICODE_CLUSTER_WIDE,
+    UNICODE_CLUSTER_SEPARATE,
+}
+
+impl unicode_cluster_width {
+    /// The value of the option, which is the number of the choice.
+    pub fn from_option(value: i64) -> Self {
+        match value {
+            0 => Self::UNICODE_CLUSTER_NARROW,
+            1 => Self::UNICODE_CLUSTER_WIDE,
+            _ => Self::UNICODE_CLUSTER_SEPARATE,
+        }
+    }
+}
+
+thread_local! {
+    static AMBIGUOUS_WIDE: Cell<bool> = const { Cell::new(false) };
+    static CLUSTER_WIDTH: Cell<unicode_cluster_width> =
+        const { Cell::new(unicode_cluster_width::UNICODE_CLUSTER_SEPARATE) };
+}
+
+pub fn utf8_get_cluster_width() -> unicode_cluster_width {
+    CLUSTER_WIDTH.get()
+}
+
+/// Read the code point at `*offset` of a character and move the offset after it, or none if the
+/// bytes there are no code point.
+pub fn utf8_next_codepoint(ud: &utf8_data, offset: &mut usize) -> Option<wchar_t> {
+    let bytes = ud.initialized_slice().get(*offset..)?;
+    let &first = bytes.first()?;
+    if first < 0x80 {
+        *offset += 1;
+        return Some(first as wchar_t);
+    }
+    let mut one = utf8_data::default();
+    if utf8_open(&mut one, first) != utf8_state::UTF8_MORE {
+        return None;
+    }
+    let size = usize::from(one.size);
+    one.data
+        .get_mut(..size)?
+        .copy_from_slice(bytes.get(..size)?);
+    one.have = one.size;
+    let wc = utf8_towc(&one)?;
+    *offset += size;
+    Some(wc)
+}
+
+/// Are characters with ambiguous East Asian width two cells wide?
+pub fn utf8_ambiguous_is_wide() -> bool {
+    AMBIGUOUS_WIDE.get()
+}
+
+thread_local! {
+    /// The widths of the characters seen last, by their first four bytes (no character has four
+    /// zero bytes), so that `utf8_append` does not work out a width again.
+    static WIDTH_SLOTS: [Cell<(u32, u8)>; 256] = const { [const { Cell::new((0, 0)) }; 256] };
+}
+
+/// The key of a character in `WIDTH_SLOTS` and its slot.
+fn utf8_width_slot(ud: &utf8_data) -> (u32, usize) {
+    let key = u32::from_ne_bytes([ud.data[0], ud.data[1], ud.data[2], ud.data[3]]);
+    (key, (key.wrapping_mul(2_654_435_761) >> 24) as usize)
+}
+
+/// Is the code point in a table of inclusive ranges in order?
+pub fn utf8_in_ranges(wc: wchar_t, table: &[(u32, u32)]) -> bool {
+    let wc = wc as u32;
+    let i = table.partition_point(|&(_, last)| last < wc);
+    table.get(i).is_some_and(|&(first, _)| first <= wc)
+}
+
 /// Rebuild the cache of widths from the default list and the entries of the codepoint-widths
-/// option.
-pub fn utf8_update_width_cache(entries: &[Vec<u8>]) {
+/// option, and take the ambiguous-width and unicode-cluster-width options.
+pub fn utf8_update_width_cache(
+    entries: &[Vec<u8>],
+    ambiguous_wide: bool,
+    cluster_width: unicode_cluster_width,
+) {
+    AMBIGUOUS_WIDE.set(ambiguous_wide);
+    CLUSTER_WIDTH.set(cluster_width);
+    WIDTH_SLOTS.with(|slots| slots.iter().for_each(|slot| slot.set((0, 0))));
+
     let mut cache = BTreeMap::new();
     for wc in UTF8_DEFAULT_WIDE {
         cache.insert(wc, 2);
@@ -356,6 +445,11 @@ pub fn utf8_build_one(ch: c_uchar) -> u32 {
     utf8_set_size(1) | utf8_set_width(1) | ch as u32
 }
 
+/// The byte of a character of one byte and one column, else none.
+pub fn utf8_get_one(uc: utf8_char) -> Option<u8> {
+    (utf8_get_size(uc) == 1 && utf8_get_width(uc) == 1).then_some(uc as u8)
+}
+
 /// Make `ud` the one byte character `ch` (width 1).
 pub fn utf8_set(ud: &mut utf8_data, ch: c_uchar) {
     ud.data = [0; UTF8_SIZE];
@@ -412,6 +506,13 @@ pub fn utf8_width(ud: &utf8_data) -> Option<i32> {
             width
         }
     };
+    // An entry of codepoint-widths comes first (it is in the cache above).
+    let width =
+        if width == 1 && utf8_ambiguous_is_wide() && utf8_in_ranges(wc, UTF8_AMBIGUOUS_RANGES) {
+            2
+        } else {
+            width
+        };
     (0..=0xff).contains(&width).then_some(width)
 }
 
@@ -493,6 +594,10 @@ pub fn utf8_has_whitespace(ud: &utf8_data) -> bool {
 }
 
 pub fn utf8_fromwc(wc: wchar_t, ud: &mut utf8_data) -> utf8_state {
+    // Not a Unicode scalar value (wctomb of glibc takes some of these).
+    if char::from_u32(wc as u32).is_none() {
+        return utf8_state::UTF8_ERROR;
+    }
     let size = match wcrtomb(wc, &mut ud.data) {
         Err(errno) => {
             log_debug!("UTF-8 {}, wctomb() {}", wc, errno);
@@ -552,10 +657,17 @@ pub fn utf8_append(ud: &mut utf8_data, ch: c_uchar) -> utf8_state {
     if ud.width == 0xff {
         return utf8_state::UTF8_ERROR;
     }
-    let Some(width) = utf8_width(ud) else {
-        return utf8_state::UTF8_ERROR;
-    };
-    ud.width = width as u8;
+    let (key, n) = utf8_width_slot(ud);
+    let (seen, width) = WIDTH_SLOTS.with(|slots| slots[n].get());
+    if seen == key {
+        ud.width = width;
+    } else {
+        let Some(width) = utf8_width(ud) else {
+            return utf8_state::UTF8_ERROR;
+        };
+        ud.width = width as u8;
+        WIDTH_SLOTS.with(|slots| slots[n].set((key, ud.width)));
+    }
     utf8_state::UTF8_DONE
 }
 
@@ -669,7 +781,7 @@ pub fn utf8_isvalid(mut s: &[u8]) -> bool {
     let mut ud = utf8_data::default();
     while let Some(&first) = s.first() {
         let (next, used) = utf8_decode(s, &mut ud);
-        if next == Utf8Next::Byte && !(0x20..=0x7e).contains(&first) {
+        if next == Utf8Next::Byte && !matches!(first, b'\t' | b'\n' | 0x20..=0x7e) {
             return false;
         }
         s = &s[used..];
@@ -697,14 +809,28 @@ pub fn utf8_sanitize(mut s: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The character at the start of `s` and the number of bytes that it takes, or none if no
+/// complete, valid character of more than one byte starts there.
+pub fn utf8_read(s: &[u8]) -> Option<(utf8_data, usize)> {
+    let mut ud = utf8_data::default();
+    if s.is_empty() {
+        return None;
+    }
+    let (next, used) = utf8_decode(s, &mut ud);
+    (next == Utf8Next::Char).then_some((ud, used))
+}
+
 /// The width of the bytes in cells.
 pub fn utf8_cstrwidth(mut s: &[u8]) -> u32 {
     let mut ud = utf8_data::default();
     let mut width: u32 = 0;
     while let Some(&first) = s.first() {
-        let (next, used) = utf8_decode(s, &mut ud);
+        let (next, mut used) = utf8_decode(s, &mut ud);
         match next {
-            Utf8Next::Char => width += u32::from(ud.width),
+            Utf8Next::Char => {
+                used += utf8_join_cluster(&mut ud, s.get(used..).unwrap_or_default());
+                width += u32::from(ud.width);
+            }
             Utf8Next::Byte => {
                 if first > 0x1f && first != 0x7f {
                     width += 1;
@@ -972,19 +1098,61 @@ mod tests {
     #[test]
     fn width_cache_follows_the_entries() {
         let width = |wc: wchar_t| UTF8_STORE.with(|store| store.borrow().widths.get(&wc).copied());
-        utf8_update_width_cache(&[
-            b"U+3b1=2".to_vec(),
-            b"U+3b1-U+3b2=1".to_vec(),
-            b"bad".to_vec(),
-        ]);
+        utf8_update_width_cache(
+            &[
+                b"U+3b1=2".to_vec(),
+                b"U+3b1-U+3b2=1".to_vec(),
+                b"bad".to_vec(),
+            ],
+            false,
+            unicode_cluster_width::UNICODE_CLUSTER_SEPARATE,
+        );
         assert_eq!(width(0x3b1), Some(1));
         assert_eq!(width(0x3b2), Some(1));
         assert_eq!(width(0x3b3), None);
         assert_eq!(width(0x1F1E6), Some(1));
         assert_eq!(width(0x1F385), Some(2));
-        utf8_update_width_cache(&[]);
+        utf8_update_width_cache(&[], false, unicode_cluster_width::UNICODE_CLUSTER_SEPARATE);
         assert_eq!(width(0x3b1), None);
         assert_eq!(width(0x1F1FF), Some(1));
+    }
+
+    /// A width that was worked out once is not kept past a change of the options.
+    #[test]
+    fn a_new_option_replaces_the_width_of_a_seen_character() {
+        utf8_locale();
+        let width = || utf8_read("\u{3b1}".as_bytes()).map(|(ud, _)| ud.width);
+        let update = |wide| {
+            utf8_update_width_cache(&[], wide, unicode_cluster_width::UNICODE_CLUSTER_SEPARATE);
+        };
+        update(false);
+        assert_eq!(width(), Some(1));
+        assert_eq!(width(), Some(1));
+        update(true);
+        assert_eq!(width(), Some(2));
+        update(false);
+        assert_eq!(width(), Some(1));
+    }
+
+    /// The tables are in order without overlaps, and the lookup agrees with a linear search for
+    /// every code point.
+    #[test]
+    fn range_lookup_agrees_with_a_linear_search() {
+        for table in [
+            UTF8_AMBIGUOUS_RANGES,
+            UTF8_INDIC_CONSONANTS,
+            UTF8_INDIC_EXTENDS,
+            UTF8_INDIC_SPACING_MARKS,
+        ] {
+            assert!(table.iter().all(|&(first, last)| first <= last));
+            assert!(table.windows(2).all(|w| w[0].1 < w[1].0));
+            for wc in 0..=0x10FFFF_u32 {
+                let linear = table
+                    .iter()
+                    .any(|&(first, last)| (first..=last).contains(&wc));
+                assert_eq!(utf8_in_ranges(wc as wchar_t, table), linear, "{wc:X}");
+            }
+        }
     }
 
     fn utf8_locale() {
@@ -1097,13 +1265,21 @@ mod tests {
     #[test]
     fn isvalid_takes_utf8_and_printable_ascii() {
         utf8_locale();
-        for ok in ["", "abc", "a b~", "\u{e9}", "\u{4e2d}x", "\u{1f600}"] {
+        for ok in [
+            "",
+            "abc",
+            "a b~",
+            "\t\n",
+            "\u{e9}",
+            "\u{4e2d}x",
+            "\u{1f600}",
+        ] {
             assert!(utf8_isvalid(ok.as_bytes()), "{ok:?}");
         }
         for bad in [
             &b"a\x01"[..],
             b"a\x7f",
-            b"\t",
+            b"\r",
             b"\xff",
             b"\x80",
             b"\xc3",

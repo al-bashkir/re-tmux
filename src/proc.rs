@@ -66,6 +66,8 @@ pub struct tmuxpeer {
     pub gid: gid_t,
 
     pub flags: i32,
+    /// A message of the peer was read.
+    pub heard: bool,
 
     pub dispatch: PeerDispatch,
 }
@@ -185,9 +187,17 @@ extern "C-unwind" fn proc_signal_cb(signo: i32, _events: i16, arg: *mut c_void) 
 }
 
 /// Check the protocol version of a message of the peer. A message of another version, other than
-/// `MSG_VERSION`, gets one `MSG_VERSION` answer and makes the peer bad: the result is true.
+/// `MSG_VERSION`, gets one `MSG_VERSION` answer and makes the peer bad: the result is true. The
+/// greeting of a newer server (`MSG_HELLO`, the first message) is taken.
 fn peer_check_version(id: PeerId, hdr: &ImsgHdr) -> bool {
     let version = hdr.peerid & 0xff;
+    let first = with_state(|st| {
+        st.peers
+            .with_mut(id, |peer| !std::mem::replace(&mut peer.heard, true))
+    }) == Some(true);
+    if first && hdr.type_ == msgtype::MSG_HELLO as u32 && version >= 8 {
+        return false;
+    }
     if hdr.type_ == msgtype::MSG_VERSION as u32 || version == PROTOCOL_VERSION as u32 {
         return false;
     }
@@ -386,6 +396,7 @@ pub fn proc_add_peer(fd: OwnedFd, dispatch: PeerDispatch) -> PeerId {
                 uid,
                 gid,
                 flags: 0,
+                heard: false,
                 dispatch,
             }),
             0,

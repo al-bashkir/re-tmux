@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: 3.8 takes a repeat count above 1000.
 
 # send-keys: a key name, the characters of a string (-l, or a word that is not
 # a key name), a byte in hexadecimal (-H, as strtol reads it), the repeat count
@@ -125,6 +126,10 @@ send "-N format" "aa" -N '#{?#{==:1,1},2,3}' a
 want "-N 0" "$(err send-keys -t s -N 0 a)" "repeat count too small"
 want "-N text" "$(err send-keys -t s -N x a)" "repeat count invalid"
 want "-N large" "$(err send-keys -t s -N 4294967296 a)" "repeat count too large"
+# The most is 1000, in a mode and out of one.
+want "-N 1001" "$(err send-keys -t s -N 1001 a)" "repeat count too large"
+want "-N 1001 -X" "$(err send-keys -t s -N 1001 -X cancel)" "repeat count too large"
+ok send-keys -t s -N 1000 -R
 
 # send-prefix.
 : >"$OUT/log"

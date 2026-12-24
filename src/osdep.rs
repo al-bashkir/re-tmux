@@ -178,7 +178,8 @@ pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
         static CWD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     // SAFETY: `pathinfo` is plain data that the system fills, and all zero bytes are valid for it.
-    // `proc_pidinfo` gets a buffer and its exact size. The path is read as bytes of the array that
+    // Each `proc_pidinfo` gets that buffer and its exact size; `tcgetpgrp` and `tcgetsid` take only
+    // the descriptor and fail with -1 for a bad one. The path is read as bytes of the array that
     // holds it, up to the first NUL byte and at most `PATH_MAX - 1` of them (as `strlcpy` into a
     // buffer of `PATH_MAX` bytes did), so no read goes past the array.
     unsafe {
@@ -189,13 +190,26 @@ pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
             return null_mut();
         }
 
-        let ret = libc::proc_pidinfo(
+        let mut ret = libc::proc_pidinfo(
             pgrp,
             libc::PROC_PIDVNODEPATHINFO as _,
             0,
             (&raw mut pathinfo).cast(),
             size_of::<libc::proc_vnodepathinfo>() as _,
         );
+        // The process group can give nothing: ask for the session leader of the terminal.
+        if ret != size_of::<libc::proc_vnodepathinfo>() as i32 {
+            let sid = libc::tcgetsid(fd);
+            if sid != -1 {
+                ret = libc::proc_pidinfo(
+                    sid,
+                    libc::PROC_PIDVNODEPATHINFO as _,
+                    0,
+                    (&raw mut pathinfo).cast(),
+                    size_of::<libc::proc_vnodepathinfo>() as _,
+                );
+            }
+        }
         if ret == size_of::<libc::proc_vnodepathinfo>() as i32 {
             let all = std::slice::from_raw_parts(
                 (&raw const pathinfo.pvi_cdir.vip_path).cast::<u8>(),

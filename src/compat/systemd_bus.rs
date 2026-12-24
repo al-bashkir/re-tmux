@@ -183,6 +183,8 @@ pub struct Message {
     pub member: Vec<u8>,
     reply_serial: Option<u32>,
     pub signature: Vec<u8>,
+    /// The name of an error reply.
+    error_name: Vec<u8>,
     body: Vec<u8>,
     big_endian: bool,
 }
@@ -259,6 +261,7 @@ fn decode(header: &Header, bytes: &[u8]) -> Result<Message, Errno> {
         member: Vec::new(),
         reply_serial: None,
         signature: Vec::new(),
+        error_name: Vec::new(),
         body: bytes[(16 + header.fields_len).next_multiple_of(8)..].to_vec(),
         big_endian: header.big_endian,
     };
@@ -277,8 +280,9 @@ fn decode(header: &Header, bytes: &[u8]) -> Result<Message, Errno> {
             (3, b"s") => message.member = fields.string()?.to_vec(),
             (5, b"u") => message.reply_serial = Some(fields.u32()?),
             (8, b"g") => message.signature = fields.signature()?.to_vec(),
-            // The name of an error, the destination and the sender.
-            (4 | 6 | 7, b"s") => {
+            (4, b"s") => message.error_name = fields.string()?.to_vec(),
+            // The destination and the sender.
+            (6 | 7, b"s") => {
                 fields.string()?;
             }
             // The number of descriptors.
@@ -338,10 +342,13 @@ fn encode(serial: u32, call: &Call) -> Vec<u8> {
 pub enum CallError {
     /// The connection or the time failed.
     Errno(Errno),
-    /// The service answered with an error: the text that it gave, if it gave one.
+    /// The service answered with an error: its name, and the text that it gave, if it gave one.
     // shortcut: the name of the error is not mapped to an errno (sd-bus does this for the names
     // that it knows); the caller uses its text, or EIO. Upgrade if a caller needs the errno.
-    Remote(Option<Vec<u8>>),
+    Remote {
+        name: Vec<u8>,
+        text: Option<Vec<u8>>,
+    },
 }
 
 impl CallError {
@@ -349,7 +356,7 @@ impl CallError {
     fn into_errno(self) -> Errno {
         match self {
             CallError::Errno(e) => e,
-            CallError::Remote(_) => Errno(::libc::EIO),
+            CallError::Remote { .. } => Errno(::libc::EIO),
         }
     }
 }
@@ -737,7 +744,10 @@ impl Bus {
             {
                 self.queue.push_back(message);
             } else if message.kind == ERROR {
-                return Err(CallError::Remote(message.error_message()));
+                return Err(CallError::Remote {
+                    text: message.error_message(),
+                    name: message.error_name,
+                });
             } else {
                 return Ok(message);
             }
@@ -995,6 +1005,13 @@ mod tests {
                     w.string(value.as_bytes());
                 }
             }
+            if kind == ERROR {
+                // The member of an error is its name.
+                w.begin_struct();
+                w.byte(4);
+                w.signature("s");
+                w.string(member.as_bytes());
+            }
             if let Some(serial) = reply_serial {
                 w.begin_struct();
                 w.byte(5);
@@ -1120,6 +1137,15 @@ mod tests {
         );
         drop(bus);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn an_error_reply_has_its_name_and_its_text() {
+        let bytes = bus_message(ERROR, Some(1), "x.Error.ReadOnly", "s", &string_body("no"));
+        let header = Header::parse(&bytes).unwrap();
+        let message = decode(&header, &bytes).unwrap();
+        assert_eq!(message.error_name, b"x.Error.ReadOnly");
+        assert_eq!(message.error_message(), Some(b"no".to_vec()));
     }
 
     #[test]

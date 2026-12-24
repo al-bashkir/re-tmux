@@ -27,6 +27,7 @@ starts, so for a restore the option must be in the configuration.
 | The screen text of each pane, with colours and history | The environment of a session |
 | Programs of a list (see "Programs") | Marks and paste buffers |
 | Agents, in their conversation (see "Agents") | Shell history |
+| | Images in the panes |
 
 Processes do not survive a stop: each pane gets a new shell. The saved screen
 text comes back as text above the prompt of that shell. A program that is not

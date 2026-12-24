@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the cell of the cursor is part of the prompt's width.
 
 # tmux 4a06a1f296: the label and the input of a prompt are placed together, so
 # a message-style with align=centre or align=right moves the whole prompt (and
@@ -52,15 +53,15 @@ chka() {
 LONG=abcdefghijklmnopqrstuvwxyzabcdefghijklmnop
 chk align=left abc name: 'name: abc'
 chk align=centre abc name: '               name: abc'
-chk align=right abc name: '                               name: abc'
+chk align=right abc name: '                              name: abc'
 chk align=absolute-centre abc name: '               name: abc'
 chk align=centre $LONG name: 'name: jklmnopqrstuvwxyzabcdefghijklmnop'
 chk align=right $LONG name: 'name: jklmnopqrstuvwxyzabcdefghijklmnop'
-chk align=centre '' name: '                 name:'
+chk align=centre '' name: '                name:'
 chk align=centre abc 'a long long long long long label:' ' a long long long long long label: abc'
-chk align=right,fill=blue abc name: '                               name: abc'
-chka align=centre,fill=blue abc name: '^[[44m               ^[[49mname: abc^[[44m'
-chka align=centre,bg=red,fill=green abc name: '^[[42m               ^[[41mname: abc^[[42m'
+chk align=right,fill=blue abc name: '                              name: abc'
+chka align=centre,fill=blue abc name: '^[[44m               ^[[49mname: abc ^[[44m'
+chka align=centre,bg=red,fill=green abc name: '^[[42m               ^[[41mname: abc ^[[42m'
 
 # The cursor is at the end of the text, and a click on the second character puts it before it.
 $TMUX set -g mouse on || fail "mouse"

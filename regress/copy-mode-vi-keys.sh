@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: e stops at the end of a line there
 
 . ./regress-common.inc
 
@@ -36,17 +37,14 @@ $TMUX send-keys -X previous-word
 $TMUX send-keys -X copy-selection
 [ "$($TMUX show-buffer)" = "line" ] || exit 1
 
-# Test that `next-word-end` stops at the end of the line.
+# Test that `next-word-end` wraps around indented line breaks.
 $TMUX send-keys -X next-word
 $TMUX send-keys -X next-word
 $TMUX send-keys -X begin-selection
 $TMUX send-keys -X next-word-end
 $TMUX send-keys -X next-word-end
 $TMUX send-keys -X copy-selection
-[ "$($TMUX show-buffer)" = "words" ] || exit 1
-
-# Move to the next word for the following tests.
-$TMUX send-keys -X next-word
+[ "$($TMUX show-buffer)" = "$(printf "words\n\tIndented")" ] || exit 1
 
 # Test that `next-word` wraps around un-indented line breaks.
 $TMUX send-keys -X next-word

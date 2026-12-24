@@ -33,10 +33,10 @@
 //! - Special handling for ESC inside a DCS to allow arbitrary byte sequences to
 //!   be passed to the underlying terminals.
 //!
-//! The file has no unsafe code. The parser finds the palette of its pane or popup by the ID of its
-//! owner, when it needs it. A view mode has no palette, and the parser of the test that parses
-//! random streams holds a palette of its own. The popup and the view mode give the screen to write
-//! to as a borrow that they take out of their owner for the parse.
+//! The file has no unsafe code. The parser finds the palette of its pane by the ID of its owner,
+//! when it needs it. A view mode has no palette, and the parser of the test that parses random
+//! streams holds a palette of its own. The view mode gives the screen to write to as a borrow that
+//! it takes out of its owner for the parse.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +51,7 @@ use crate::*;
 
 /// Type of request to client.
 #[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord)]
 pub enum input_request_type {
     INPUT_REQUEST_PALETTE,
     INPUT_REQUEST_CLIPBOARD,
@@ -125,7 +125,6 @@ enum input_end_type {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputOwner {
     Pane(PaneId),
-    Popup(PopupId),
     /// The view mode of a pane (an entry of the modes).
     Copy(ModeId),
 }
@@ -181,6 +180,10 @@ pub struct input_ctx {
 
     /// All input received since we were last in the ground state. Sent to control clients on connection.
     since_ground: Vec<u8>,
+
+    /// The Kitty images of the program: made at its first command, gone with the parser.
+    #[cfg(feature = "images")]
+    kitty: Option<crate::image_kitty::KittyRef>,
 }
 
 impl input_ctx {
@@ -189,11 +192,11 @@ impl input_ctx {
         self.input_buf.len().saturating_sub(1)
     }
 
-    /// The pane of the parser (none for the parser of a popup or of a view mode).
+    /// The pane of the parser (none for the parser of a view mode).
     fn pane(&self) -> Option<PaneId> {
         match self.owner {
             InputOwner::Pane(id) => Some(id),
-            InputOwner::Popup(_) | InputOwner::Copy(_) => None,
+            InputOwner::Copy(_) => None,
         }
     }
 }
@@ -225,8 +228,7 @@ fn input_with_palette<R>(
     result
 }
 
-/// Take the palette out of the pane or popup that owns a parser: an empty palette stays in its
-/// place. Nothing for a view mode, or an owner that is gone.
+/// Take the palette out of the pane that owns a parser: an empty palette stays in its place. Nothing for a view mode, or an owner that is gone.
 fn input_palette_take(owner: InputOwner) -> Option<colour_palette> {
     match owner {
         InputOwner::Pane(id) => with_state(|st| {
@@ -234,23 +236,15 @@ fn input_palette_take(owner: InputOwner) -> Option<colour_palette> {
                 std::mem::replace(&mut p.palette, colour_palette_init())
             })
         }),
-        InputOwner::Popup(id) => with_state(|st| {
-            st.popups.with_mut(id, |pd| {
-                std::mem::replace(&mut pd.palette, colour_palette_init())
-            })
-        }),
         InputOwner::Copy(_) => None,
     }
 }
 
-/// Give the palette back to the pane or popup that owns a parser (see `input_palette_take`).
+/// Give the palette back to the pane that owns a parser (see `input_palette_take`).
 fn input_palette_put(owner: InputOwner, palette: colour_palette) {
     match owner {
         InputOwner::Pane(id) => {
             with_state(|st| st.panes.with_mut_any(id, |p| p.palette = palette));
-        }
-        InputOwner::Popup(id) => {
-            with_state(|st| st.popups.with_mut(id, |pd| pd.palette = palette));
         }
         InputOwner::Copy(_) => (),
     }
@@ -326,6 +320,7 @@ static INPUT_ESC_TABLE: [input_table_entry; 15] = [
 #[repr(i32)]
 enum input_csi_type {
     INPUT_CSI_CBT,
+    INPUT_CSI_CHT,
     INPUT_CSI_CNL,
     INPUT_CSI_CPL,
     INPUT_CSI_CUB,
@@ -369,7 +364,7 @@ enum input_csi_type {
 }
 
 /// control (csi) command table.
-static INPUT_CSI_TABLE: [input_table_entry; 43] = [
+static INPUT_CSI_TABLE: [input_table_entry; 44] = [
     input_table_entry::new_csi('@', c"", input_csi_type::INPUT_CSI_ICH),
     input_table_entry::new_csi('A', c"", input_csi_type::INPUT_CSI_CUU),
     input_table_entry::new_csi('B', c"", input_csi_type::INPUT_CSI_CUD),
@@ -379,6 +374,7 @@ static INPUT_CSI_TABLE: [input_table_entry; 43] = [
     input_table_entry::new_csi('F', c"", input_csi_type::INPUT_CSI_CPL),
     input_table_entry::new_csi('G', c"", input_csi_type::INPUT_CSI_HPA),
     input_table_entry::new_csi('H', c"", input_csi_type::INPUT_CSI_CUP),
+    input_table_entry::new_csi('I', c"", input_csi_type::INPUT_CSI_CHT),
     input_table_entry::new_csi('J', c"", input_csi_type::INPUT_CSI_ED),
     input_table_entry::new_csi('K', c"", input_csi_type::INPUT_CSI_EL),
     input_table_entry::new_csi('L', c"", input_csi_type::INPUT_CSI_IL),
@@ -1027,14 +1023,10 @@ fn input_ground_timer_callback(owner: InputOwner) {
     });
 }
 
-/// The parser of a pane, a popup or a view mode. The timer of each kind of owner has its own small
+/// The parser of a pane or a view mode. The timer of each kind of owner has its own small
 /// callback, which gets the ID of the owner.
 extern "C-unwind" fn input_ground_timer_pane(_fd: c_int, _events: c_short, arg: *mut c_void) {
     input_ground_timer_callback(InputOwner::Pane(id_from_bits(arg)));
-}
-
-extern "C-unwind" fn input_ground_timer_popup(_fd: c_int, _events: c_short, arg: *mut c_void) {
-    input_ground_timer_callback(InputOwner::Popup(id_from_bits(arg)));
 }
 
 extern "C-unwind" fn input_ground_timer_copy(_fd: c_int, _events: c_short, arg: *mut c_void) {
@@ -1104,9 +1096,9 @@ const INPUT_ZERO_CELL: input_cell = input_cell {
     g1set: 0,
 };
 
-/// Make an input parser. The owner (a pane, a popup or a copy mode) holds the box, and drops it to
+/// Make an input parser. The owner (a pane or a copy mode) holds the box, and drops it to
 /// destroy the parser; its address stays the same while the owner holds it. The parser finds the
-/// palette of its pane or popup by the ID of the owner, when it needs it.
+/// palette of its pane by the ID of the owner, when it needs it.
 pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
     let mut ictx = Box::new(input_ctx {
         own_palette: None,
@@ -1139,6 +1131,8 @@ pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
         requests: BTreeSet::new(),
         request_timer: Timer::new(),
         since_ground: Vec::new(),
+        #[cfg(feature = "images")]
+        kitty: None,
     });
 
     // Only a pane asks the terminal of a client for something (a request), so only a pane has a
@@ -1149,7 +1143,6 @@ pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
             ictx.request_timer
                 .set(input_request_timer_pane, id_bits(id));
         }
-        InputOwner::Popup(id) => ictx.ground_timer.set(input_ground_timer_popup, id_bits(id)),
         InputOwner::Copy(id) => ictx.ground_timer.set(input_ground_timer_copy, id_bits(id)),
     }
 
@@ -1189,6 +1182,7 @@ fn input_reset(ictx: &mut input_ctx, clear: i32) {
     input_clear(ictx);
 
     ictx.state = &INPUT_STATE_GROUND;
+    input_ground(ictx);
     ictx.flags = input_flags::empty();
 }
 
@@ -1225,7 +1219,7 @@ fn input_set_state(
 /// The parser of an owner, taken out of the owner for a parse. The owner has no parser while the
 /// parse runs, so nothing else reaches the parser then: the readers of the parser of an owner (the
 /// timers of the parser, `input_pending` for `capture-pane -P`, `input_reset_pane` for `send-keys
-/// -R`, the free of the pane, the popup and the view mode, and the respawn of a pane) all run from
+/// -R`, the free of the pane and the view mode, and the respawn of a pane) all run from
 /// the event loop or the command queue, and a parse does not return to either: it runs the
 /// handlers of the parser, and these call only the sinks of events, the tty and the screen. The
 /// parser of an owner that has none (a pane that has no pty) gives none.
@@ -1233,9 +1227,6 @@ fn input_take(owner: InputOwner) -> Option<Box<input_ctx>> {
     match owner {
         InputOwner::Pane(id) => {
             with_state(|st| st.panes.with_mut_any(id, |p| p.ictx.take())).flatten()
-        }
-        InputOwner::Popup(id) => {
-            with_state(|st| st.popups.with_mut(id, |pd| pd.ictx.take())).flatten()
         }
         InputOwner::Copy(id) => window_copy_input_take(id),
     }
@@ -1256,22 +1247,35 @@ fn input_put(owner: InputOwner, ictx: Box<input_ctx>) {
             })
         })
         .unwrap_or(None),
-        InputOwner::Popup(id) => with_state(|st| {
-            st.popups.with_mut(id, |pd| match pd.ictx {
-                None => {
-                    pd.ictx = Some(ictx);
-                    None
-                }
-                Some(_) => Some(ictx),
-            })
-        })
-        .unwrap_or(None),
         InputOwner::Copy(id) => window_copy_input_put(id, ictx),
     };
     if let Some(ictx) = rest {
         log_debug!("input_put: the owner of the parser is gone");
         Box::leak(ictx);
     }
+}
+
+/// Collect a run of printable ASCII characters at the start of `buf` in one step. Returns the
+/// number of bytes taken: 0 if the first byte must go the normal way.
+fn input_try_multiple(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]) -> usize {
+    let set = if ictx.cell.set == 0 {
+        ictx.cell.g0set
+    } else {
+        ictx.cell.g1set
+    };
+    if ictx.utf8started != 0 || set == 1 {
+        return 0;
+    }
+
+    let n = sctx.collect_multiple(&ictx.cell.cell, buf);
+    let Some(&last) = n.checked_sub(1).and_then(|i| buf.get(i)) else {
+        return 0;
+    };
+    ictx.ch = i32::from(last);
+    utf8_set(&mut ictx.cell.cell.data, last);
+    utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
+    ictx.flags |= input_flags::INPUT_LAST;
+    n
 }
 
 /// Parse data. The writer of the parse is made for the buffer by the caller, and the caller stops it
@@ -1282,7 +1286,9 @@ fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]
     let mut found: Option<&'static input_transition> = None;
 
     // Parse the input.
-    for &byte in buf {
+    let mut off = 0;
+    while let Some(&byte) = buf.get(off) {
+        off += 1;
         let ch = byte as i32;
         ictx.ch = ch;
 
@@ -1305,13 +1311,34 @@ fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]
         found = Some(itr);
         state = Some(current);
 
+        if itr.handler_is_input_print {
+            let n = input_try_multiple(ictx, sctx, &buf[off - 1..]);
+            if n != 0 {
+                off += n - 1;
+                continue;
+            }
+        }
+
         // Any state except print stops the current collection. This is
         // an optimization to avoid checking if the attributes have
         // changed for every character. It will stop unnecessarily for
         // sequences that don't make a terminal change, but they should
-        // be the minority.
-        if !itr.handler_is_input_print {
+        // be the minority. A collection starts only in the ground state, so it
+        // is stopped where the parser leaves it.
+        if !itr.handler_is_input_print && std::ptr::eq(current, &raw const INPUT_STATE_GROUND) {
             sctx.collect_end();
+
+            // A sequence that is all here, with numbers only, is parsed at once.
+            if ch == 0x1b
+                && let Some([b'[', rest @ ..]) = buf.get(off..)
+                && !rest.is_empty()
+            {
+                let n = input_csi_parse(ictx, sctx, rest);
+                if n != 0 {
+                    off += n + 1;
+                    continue;
+                }
+            }
         }
 
         // Execute the handler, if any. Don't switch state if it
@@ -1328,7 +1355,9 @@ fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]
         }
 
         // If not in ground state, save input.
-        if !std::ptr::eq(ictx.state, &raw const INPUT_STATE_GROUND) {
+        if !std::ptr::eq(ictx.state, &raw const INPUT_STATE_GROUND)
+            && ictx.since_ground.len() < INPUT_BUFFER_SIZE.load(Ordering::Relaxed)
+        {
             ictx.since_ground.push(ictx.ch as u8);
         }
     }
@@ -1347,6 +1376,7 @@ pub fn input_parse_buffer(id: PaneId, buf: &[u8]) {
         return;
     };
     if !buf.is_empty() {
+        server_set_busy();
         input_parse_pane_buffer(&mut boxed, buf);
     }
     input_put(owner, boxed);
@@ -1398,7 +1428,7 @@ fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
     sctx.stop();
 }
 
-/// Parse given input for the screen `s` of an owner (a popup or a view mode). `target` starts the
+/// Parse given input for the screen `s` of an owner (a view mode). `target` starts the
 /// screen write context. The caller takes the screen out of its owner and puts it back after the
 /// parse, so no table is open while the parser writes (the target finds the owner by its ID).
 pub fn input_parse_screen(owner: InputOwner, s: &mut screen, target: WriteTarget, buf: &[u8]) {
@@ -1414,13 +1444,32 @@ pub fn input_parse_screen(owner: InputOwner, s: &mut screen, target: WriteTarget
     input_put(owner, ictx);
 }
 
-/// Split the parameter list (if any). An error stops the split: the parameters before it stay.
-fn input_split(ictx: &mut input_ctx) -> Result<(), ()> {
-    // The strings of the last split go.
+/// The number of a parameter, None if it is not all digits or is too large: as C, a number that
+/// is `INT_MAX / 10` or more takes no further digit.
+fn input_number(field: &[u8]) -> Option<i32> {
+    if field.is_empty() {
+        return None;
+    }
+    let mut n: i32 = 0;
+    for &b in field {
+        if !b.is_ascii_digit() || n >= i32::MAX / 10 {
+            return None;
+        }
+        n = n * 10 + i32::from(b - b'0');
+    }
+    Some(n)
+}
+
+/// Forget the parameters of the last sequence (their strings go).
+fn input_clear_params(ictx: &mut input_ctx) {
     let old = ictx.param_list_len as usize;
     ictx.param_list[..old].fill_with(|| InputParam::Missing);
     ictx.param_list_len = 0;
+}
 
+/// Split the parameter list (if any). An error stops the split: the parameters before it stay.
+fn input_split(ictx: &mut input_ctx) -> Result<(), ()> {
+    input_clear_params(ictx);
     if ictx.param_len == 0 {
         return Ok(());
     }
@@ -1429,11 +1478,12 @@ fn input_split(ictx: &mut input_ctx) -> Result<(), ()> {
     for field in ictx.param_buf[..ictx.param_len].split(|&b| b == b';') {
         let param = if field.is_empty() {
             InputParam::Missing
+        } else if let Some(number) = input_number(field) {
+            InputParam::Number(number)
         } else if field.contains(&b':') {
             InputParam::String(field.to_vec())
         } else {
-            let number = std::str::from_utf8(field).map_err(|_| ())?;
-            InputParam::Number(strtonum_(number, 0, i32::MAX).map_err(|_| ())?)
+            return Err(());
         };
         ictx.param_list[ictx.param_list_len as usize] = param;
         ictx.param_list_len += 1;
@@ -1466,11 +1516,11 @@ pub fn input_get(ictx: &input_ctx, validx: u32, minval: i32, defval: i32) -> i32
     }
 }
 
-/// Reply to a terminal query: after the requests that are open (`add`, the
-/// usual case), so that the replies are in the order of the queries.
+/// Reply to a terminal query: after the requests that are open, so that the
+/// replies are in the order of the queries.
 macro_rules! input_reply {
     ($ictx:expr, $($args:expr),* $(,)?) => {
-        crate::input::input_reply_($ictx, true, format_args!($($args),*))
+        crate::input::input_reply_($ictx, format_args!($($args),*))
     };
 }
 
@@ -1480,16 +1530,19 @@ fn input_send_reply(ictx: &input_ctx, reply: &[u8]) {
     input_write(ictx.owner, reply);
 }
 
-/// Reply to terminal query.
-fn input_reply_(ictx: &mut input_ctx, add: bool, args: std::fmt::Arguments) {
-    let reply = args.to_string().into_bytes();
-
-    if add && !ictx.requests.is_empty() {
+/// Send a reply now, or queue it behind the requests that are open.
+fn input_queue_reply(ictx: &mut input_ctx, reply: Vec<u8>) {
+    if ictx.requests.is_empty() {
+        input_send_reply(ictx, &reply);
+    } else {
         let type_ = input_request_type::INPUT_REQUEST_QUEUE;
         input_make_request(ictx, type_, None, 0, Some(reply));
-    } else {
-        input_send_reply(ictx, &reply);
     }
+}
+
+/// Reply to terminal query.
+fn input_reply_(ictx: &mut input_ctx, args: std::fmt::Arguments) {
+    input_queue_reply(ictx, args.to_string().into_bytes());
 }
 
 /// Clear saved state.
@@ -1713,6 +1766,11 @@ fn input_esc_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
 
     match input_esc_type::try_from((INPUT_ESC_TABLE[entry]).type_) {
         Ok(input_esc_type::INPUT_ESC_RIS) => {
+            if let Some(pane) = ictx.pane()
+                && window_pane_clear_program_status(pane, true)
+            {
+                input_redraw_pane_window(pane);
+            }
             input_with_palette(ictx, colour_palette_clear);
             input_reset_cell(ictx);
             sctx.reset();
@@ -1756,11 +1814,9 @@ fn input_esc_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
     0
 }
 
-/// Execute control sequence.
+/// Execute a control sequence that the state machine collected.
 fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let __func__ = "input_csi_dispatch";
-    // int i, n, m, ek;
-    let bg: u32 = ictx.cell.cell.bg as u32;
 
     if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
         return 0;
@@ -1777,11 +1833,66 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
     if input_split(&mut *ictx).is_err() {
         return 0;
     }
+    input_csi_execute(ictx, sctx);
+    0
+}
+
+/// Parse a whole control sequence whose parameters are all numbers or empty, from `buf` (the
+/// bytes after `ESC [`), without the state machine, and execute it. Returns the number of bytes
+/// used; 0 if it is not such a sequence or is not all there, so the state machine takes it.
+fn input_csi_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]) -> usize {
+    // With logging on, the state machine logs each step.
+    if log_get_level() != 0 {
+        return 0;
+    }
+    input_clear_params(ictx);
+
+    let mut nparams = 0;
+    let mut n: Option<i32> = None;
+    // The parameters fit in the buffer of the collector, as they must there.
+    for (i, &ch) in buf.iter().take(ictx.param_buf.len()).enumerate() {
+        match ch {
+            b'0'..=b'9' => {
+                let v = n.unwrap_or(0);
+                if v >= i32::MAX / 10 {
+                    return 0;
+                }
+                n = Some(v * 10 + i32::from(ch - b'0'));
+                continue;
+            }
+            b';' | b'@'..=b'~' => {}
+            _ => return 0,
+        }
+        if i != 0 || ch == b';' {
+            if nparams == INPUT_PARAMS - 1 {
+                return 0;
+            }
+            ictx.param_list[nparams] = n.map_or(InputParam::Missing, InputParam::Number);
+            nparams += 1;
+        }
+        if ch != b';' {
+            input_clear(ictx);
+            ictx.ch = i32::from(ch);
+            ictx.param_list_len = nparams as u32;
+            input_csi_execute(ictx, sctx);
+            input_ground(ictx);
+            return i + 1;
+        }
+        n = None;
+    }
+    0
+}
+
+/// Execute a control sequence: the final byte is in `ch`, the intermediates and the parameters are
+/// collected.
+fn input_csi_execute(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    let __func__ = "input_csi_execute";
+    let bg: u32 = ictx.cell.cell.bg as u32;
 
     let Ok(entry) = INPUT_CSI_TABLE.binary_search_by(|e| input_table_compare(ictx, e).reverse())
     else {
         log_debug!("{}: unknown '{}'", __func__, ictx.ch);
-        return 0;
+        return;
     };
 
     match input_csi_type::try_from(INPUT_CSI_TABLE[entry].type_) {
@@ -1799,6 +1910,25 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
                     loop {
                         cx -= 1;
                         if cx == 0 || s.tabs.as_ref().unwrap().bit_test(cx) {
+                            break;
+                        }
+                    }
+                }
+                s.cx = cx;
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_CHT) => {
+            // Find the next tab point, n times (the last column stops it).
+            let s = sctx.screen_mut();
+            let last = s.grid().sx - 1;
+            let mut cx = s.cx.min(last);
+            let mut n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                while cx < last && n > 0 {
+                    n -= 1;
+                    loop {
+                        cx += 1;
+                        if cx >= last || s.tabs.as_ref().is_some_and(|tabs| tabs.bit_test(cx)) {
                             break;
                         }
                     }
@@ -1884,13 +2014,19 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
         Ok(input_csi_type::INPUT_CSI_DA) => match input_get(ictx, 0, 0, 0) {
             -1 => (),
             0 => {
-                #[cfg(feature = "sixel")]
+                // With set-clipboard on, the reply names OSC 52 support.
+                let clip = if options_global_number("set-clipboard") == 2 {
+                    ";52"
+                } else {
+                    ""
+                };
+                #[cfg(feature = "images")]
                 {
-                    input_reply!(ictx, "\x1b[?1;2;4c");
+                    input_reply!(ictx, "\x1b[?1;2;4{clip}c");
                 }
-                #[cfg(not(feature = "sixel"))]
+                #[cfg(not(feature = "images"))]
                 {
-                    input_reply!(ictx, "\x1b[?1;2c");
+                    input_reply!(ictx, "\x1b[?1;2{clip}c");
                 }
             }
             _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch),
@@ -2047,8 +2183,12 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
         Ok(input_csi_type::INPUT_CSI_REP) => {
             let mut n = input_get(ictx, 0, 1, 1);
             if n != -1 {
+                let mut end = sctx.screen().grid().sx;
+                if sctx.screen().mode.intersects(mode_flag::MODE_WRAP) {
+                    end *= 2;
+                }
                 // After a resize in the alternate screen the cursor can be past the last column.
-                let m = sctx.screen().grid().sx.saturating_sub(sctx.screen().cx);
+                let m = end.saturating_sub(sctx.screen().cx);
                 if n as u32 > m {
                     n = m as i32;
                 }
@@ -2132,7 +2272,6 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
     }
 
     ictx.flags &= !input_flags::INPUT_LAST;
-    0
 }
 
 /// Handle CSI RM.
@@ -2260,6 +2399,7 @@ fn input_csi_dispatch_sm_private(ictx: &input_ctx, sctx: &mut screen_write_ctx<'
             2026 => {
                 if let Some(pane) = ictx.pane() {
                     screen_write_start_sync_id(pane);
+                    sctx.update_batch();
                 }
             }
             _ => log_debug!(
@@ -2272,10 +2412,10 @@ fn input_csi_dispatch_sm_private(ictx: &input_ctx, sctx: &mut screen_write_ctx<'
 }
 
 /// Handle CSI graphics SM.
-#[cfg_attr(not(feature = "sixel"), expect(unused_variables))]
-#[cfg_attr(not(feature = "sixel"), expect(clippy::needless_pass_by_ref_mut))]
+#[cfg_attr(not(feature = "images"), expect(unused_variables))]
+#[cfg_attr(not(feature = "images"), expect(clippy::needless_pass_by_ref_mut))]
 fn input_csi_dispatch_sm_graphics(ictx: &mut input_ctx) {
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     {
         use crate::image_sixel::SIXEL_COLOUR_REGISTERS;
 
@@ -2449,8 +2589,7 @@ fn input_sgr_colon_fields(s: &[u8]) -> Option<([i32; 8], usize)> {
 
     for field in s.split(|&b| b == b':') {
         if !field.is_empty() {
-            let number = std::str::from_utf8(field).ok()?;
-            p[n] = strtonum_(number, 0, i32::MAX).ok()?;
+            p[n] = input_number(field)?;
         }
         n += 1;
         if n == p.len() {
@@ -2718,9 +2857,11 @@ fn input_dcs_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: 
         return input_handle_decrqss(ictx, sctx, data);
     }
 
-    #[cfg(feature = "sixel")]
+    #[cfg(feature = "images")]
     {
-        use crate::image_sixel::sixel_parse;
+        use crate::image_grid::image_write;
+        use crate::image_sixel::{sixel_parse, sixel_to_image};
+        use crate::image_store::Limits;
 
         if let Some(pane) = ictx.pane()
             && data.first() == Some(&b'q')
@@ -2731,10 +2872,13 @@ fn input_dcs_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: 
                 return 0;
             }
             let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
-            if let Some((_, _, xpixel, ypixel)) = pixels
-                && let Some(si) = sixel_parse(data, p2, xpixel, ypixel)
-            {
-                sctx.sixelimage(si, ictx.cell.cell.bg as _);
+            if let Some((_, _, xpixel, ypixel)) = pixels {
+                let limits = Limits::from_options();
+                let image = sixel_parse(data, p2, xpixel, ypixel, limits.size)
+                    .and_then(|si| sixel_to_image(&si, &limits));
+                if let Some(image) = image {
+                    image_write(sctx, &image, ictx.cell.cell.bg as _, false);
+                }
             }
         }
     }
@@ -2811,13 +2955,7 @@ fn input_osc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: 
     match option {
         0 | 2 => input_set_title(ictx, sctx, p),
         4 => input_osc_4(ictx, sctx, p),
-        7 => {
-            if let Some(pane) = ictx.pane()
-                && screen_set_path(sctx.screen_mut(), p, true)
-            {
-                input_redraw_pane_window(pane);
-            }
-        }
+        7 => input_osc_7(ictx, sctx, p),
         8 => input_osc_8(ictx, sctx, p),
         9 => input_osc_9(ictx, sctx, p),
         10 => input_osc_10(ictx, sctx, p),
@@ -2873,10 +3011,29 @@ fn input_exit_apc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     ictx.input_buf = buf;
 }
 
-/// APC terminator (ST) received, with the string that was collected: it is the title.
-fn input_apc_bytes(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
+/// APC terminator (ST) received, with the string that was collected: it is the title, except for
+/// a command of the Kitty graphics protocol.
+#[cfg_attr(not(feature = "images"), expect(clippy::needless_pass_by_ref_mut))]
+fn input_apc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
     log_debug!("input_exit_apc: \"{}\"", _b(title));
 
+    #[cfg(feature = "images")]
+    if let Some(pane) = ictx.pane()
+        && let [b'G', command @ ..] = title
+        && !command.is_empty()
+    {
+        use crate::image_kitty::{kitty_parse_input, kitty_state_new};
+
+        let pixels = pane_window_id(pane)
+            .and_then(window_size_id)
+            .map_or((0, 0), |(_, _, xpixel, ypixel)| (xpixel, ypixel));
+        let state = ictx.kitty.get_or_insert_with(kitty_state_new);
+        let bg = ictx.cell.cell.bg as _;
+        if let Some(reply) = kitty_parse_input(state, sctx, pixels, bg, command) {
+            input_queue_reply(ictx, reply);
+        }
+        return;
+    }
     input_set_title(ictx, sctx, title);
 }
 
@@ -2966,62 +3123,38 @@ fn input_top_bit_set(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i
     0
 }
 
-/// Reply to a colour request.
-fn input_osc_colour_reply(
-    ictx: &mut input_ctx,
-    add: bool,
-    n: u32,
-    idx: i32,
-    mut c: i32,
-    end_type: input_end_type,
-) {
-    if c != -1 {
-        c = colour_force_rgb(c);
-    }
+/// The reply with the colour `c` to the query OSC `n` (`idx` is the palette entry of OSC 4). None
+/// if `c` is no colour.
+fn input_osc_colour_format(n: u32, idx: i32, c: i32, end: input_end_type) -> Option<Vec<u8>> {
+    let c = if c == -1 { c } else { colour_force_rgb(c) };
     if c == -1 {
-        return;
+        return None;
     }
     let (r, g, b) = colour_split_rgb(c);
+    let end = _b(input_end_string(end));
+    let entry = if n == 4 {
+        format!("{idx};")
+    } else {
+        String::new()
+    };
 
-    let end: &[u8] = if end_type == input_end_type::INPUT_END_BEL {
+    let reply = format!("\x1b]{n};{entry}rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{end}");
+    Some(reply.into_bytes())
+}
+
+/// The end of a reply to a query that ended with `end`.
+fn input_end_string(end: input_end_type) -> &'static [u8] {
+    if end == input_end_type::INPUT_END_BEL {
         b"\x07"
     } else {
         b"\x1b\\"
-    };
+    }
+}
 
-    if n == 4 {
-        input_reply_(
-            ictx,
-            add,
-            format_args!(
-                "\x1b]{};{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                n,
-                idx,
-                r,
-                r,
-                g,
-                g,
-                b,
-                b,
-                _b(end),
-            ),
-        );
-    } else {
-        input_reply_(
-            ictx,
-            add,
-            format_args!(
-                "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                n,
-                r,
-                r,
-                g,
-                g,
-                b,
-                b,
-                _b(end),
-            ),
-        );
+/// Reply to a colour request.
+fn input_osc_colour_reply(ictx: &mut input_ctx, n: u32, idx: i32, c: i32) {
+    if let Some(reply) = input_osc_colour_format(n, idx, c, ictx.input_end) {
+        input_queue_reply(ictx, reply);
     }
 }
 
@@ -3057,7 +3190,7 @@ fn input_osc_4(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) 
                 colour_palette_get(palette.as_deref(), idx as i32 | COLOUR_FLAG_256)
             });
             if c != -1 {
-                input_osc_colour_reply(ictx, true, 4, idx as i32, c, ictx.input_end);
+                input_osc_colour_reply(ictx, 4, idx as i32, c);
                 continue;
             }
             input_add_request(ictx, input_request_type::INPUT_REQUEST_PALETTE, idx as i32);
@@ -3206,10 +3339,49 @@ fn input_osc_9_parse(p: &[u8]) -> Option<(progress_bar_state, i32)> {
 
 /// Handle the OSC 9;4 sequence for progress bars.
 fn input_osc_9(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, arg: &[u8]) {
+    if let Some(path) = arg.strip_prefix(b"9;") {
+        input_osc_9_9(ictx, sctx, path);
+        return;
+    }
     match input_osc_9_parse(arg) {
         Some((state, progress)) => input_set_progress_bar(ictx, sctx, state, progress),
         None => log_debug!("bad OSC 9;4 {}", String::from_utf8_lossy(arg)),
     }
+}
+
+/// Handle the OSC 7 sequence for the working directory.
+fn input_osc_7(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if let Some(pane) = ictx.pane()
+        && screen_set_path(sctx.screen_mut(), p, true)
+    {
+        input_redraw_pane_window(pane);
+    }
+}
+
+/// Handle the OSC 9;9 sequence for the working directory. This is a path, which may be in double
+/// quotes, so make it a file:// URI as from OSC 7.
+fn input_osc_9_9(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let Some(host) = crate::libc::host_name() else {
+        return;
+    };
+    let p = p
+        .strip_prefix(b"\"")
+        .and_then(|p| p.strip_suffix(b"\""))
+        .unwrap_or(p);
+    if !p.starts_with(b"/") {
+        return;
+    }
+
+    let mut uri = b"file://".to_vec();
+    uri.extend_from_slice(&host);
+    for &ch in p {
+        if ch.is_ascii_alphanumeric() || b"-._~/".contains(&ch) {
+            uri.push(ch);
+        } else {
+            uri.extend_from_slice(format!("%{ch:02X}").as_bytes());
+        }
+    }
+    input_osc_7(ictx, sctx, &uri);
 }
 
 /// Handle the OSC 10 sequence for setting and querying foreground colour.
@@ -3230,7 +3402,7 @@ fn input_osc_10(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8])
                 c = defaults;
             }
         }
-        input_osc_colour_reply(ictx, true, 10, 0, c, ictx.input_end);
+        input_osc_colour_reply(ictx, 10, 0, c);
         return;
     }
 
@@ -3278,14 +3450,7 @@ fn input_osc_11(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8])
         let Some(pane) = ictx.pane() else {
             return;
         };
-        input_osc_colour_reply(
-            ictx,
-            true,
-            11,
-            0,
-            window_pane_get_bg_id(pane),
-            ictx.input_end,
-        );
+        input_osc_colour_reply(ictx, 11, 0, window_pane_get_bg_id(pane));
         return;
     }
 
@@ -3315,7 +3480,7 @@ fn input_osc_12(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8])
             if c == -1 {
                 c = sctx.screen().default_ccolour;
             }
-            input_osc_colour_reply(ictx, true, 12, 0, c, ictx.input_end);
+            input_osc_colour_reply(ictx, 12, 0, c);
         }
         return;
     }
@@ -3338,9 +3503,10 @@ fn input_osc_112(sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
 
 /// Fire an OSC 133 command event, with the status, the times and the duration of the command.
 fn input_fire_command_event(pane: PaneId, name: &str) {
-    let Some((tstart, tend, status, running)) = with_state(|st| {
+    let Some((line, tstart, tend, status, running)) = with_state(|st| {
         st.panes.with_any(pane, |wp| {
             (
+                wp.cmd_line.clone(),
                 wp.cmd_start_time,
                 wp.cmd_end_time,
                 wp.cmd_status,
@@ -3372,6 +3538,9 @@ fn input_fire_command_event(pane: PaneId, name: &str) {
     events_set_window_of_pane(&mut ep, "window", pane);
     event_payload_set_pane_id(&mut ep, "pane", pane);
 
+    if let Some(line) = line {
+        event_payload_set_string(&mut ep, "command_line", line.as_bytes());
+    }
     if status != -1 {
         event_payload_set_int(&mut ep, "command_status", status);
     }
@@ -3402,19 +3571,73 @@ fn input_time() -> time_t {
 }
 
 /// Parse the OSC 133 D exit status.
-fn input_osc_133_exit_status(s: &[u8]) -> i32 {
+fn input_osc_133_exit_status(s: &[u8]) -> Option<u8> {
     if s.get(1) != Some(&b';') || s.len() < 3 {
-        return 0;
+        return None;
     }
     let arg = &s[2..];
     let arg = &arg[..arg.iter().position(|&b| b == b';').unwrap_or(arg.len())];
     if arg.is_empty() || arg.contains(&b'=') {
-        return 0;
+        return None;
     }
     match std::str::from_utf8(arg).map(|arg| crate::compat::strtonum_(arg, 0, 255)) {
-        Ok(Ok(status)) => status,
-        _ => 255,
+        Ok(Ok(status)) => Some(status),
+        _ => Some(255),
     }
+}
+
+/// The most bytes of a decoded OSC 133 command line.
+const INPUT_COMMAND_LINE_MAX: usize = 16384;
+
+/// The command line of OSC 133 C (`C;...;cmdline_url=...`), URL decoded and escaped as a name:
+/// none if there is none, or if it is too long, has a bad escape, a NUL or bytes that a name
+/// cannot have.
+fn input_osc_133_command_line(p: &[u8]) -> Option<String> {
+    let args = p.get(1..)?.strip_prefix(b";")?;
+    let mut url = args
+        .split(|&b| b == b';')
+        .find_map(|arg| arg.strip_prefix(b"cmdline_url="))?;
+    let mut line = Vec::new();
+    while let Some((&ch, rest)) = url.split_first() {
+        if line.len() == INPUT_COMMAND_LINE_MAX {
+            return None;
+        }
+        url = rest;
+        if ch != b'%' {
+            line.push(ch);
+            continue;
+        }
+        let (hex, rest) = url.split_first_chunk::<2>()?;
+        let digit = |b: u8| char::from(b).to_digit(16);
+        let ch = (digit(hex[0])? * 16 + digit(hex[1])?) as u8;
+        if ch == 0 {
+            return None;
+        }
+        line.push(ch);
+        url = rest;
+    }
+    crate::tmux::clean_name_reversible(&line)
+}
+
+/// Record the first primary or secondary (`k=s`, `k=c`) prompt marker on a line.
+fn input_osc_133_mark_prompt(gl: &mut grid_line, col: u16, p: &[u8]) {
+    if gl
+        .flags
+        .intersects(grid_line_flag::START_PROMPT | grid_line_flag::SECOND_PROMPT)
+    {
+        return;
+    }
+    let second = p.windows(3).enumerate().any(|(i, w)| {
+        w == b";k="
+            && matches!(p.get(i + 3), Some(b's' | b'c'))
+            && matches!(p.get(i + 4), None | Some(b';'))
+    });
+    gl.flags |= if second {
+        grid_line_flag::SECOND_PROMPT
+    } else {
+        grid_line_flag::START_PROMPT
+    };
+    gl.osc133_data.prompt_col = col;
 }
 
 /// Handle the OSC 133 sequence.
@@ -3435,39 +3658,37 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
 
     match p.first().copied().unwrap_or(0) {
         b'A' | b'N' => {
-            on_line(sctx, &mut |gl, cx| {
-                gl.osc133_data = osc133_data::default();
-                gl.osc133_data.prompt_col = cx;
-                gl.flags |= grid_line_flag::START_PROMPT;
-            });
+            on_line(sctx, &mut |gl, cx| input_osc_133_mark_prompt(gl, cx, p));
             if let Some(pane) = pane {
+                if p[0] == b'A' && window_pane_clear_program_status(pane, false) {
+                    input_redraw_pane_window(pane);
+                }
                 let now = input_time();
                 with_state(|st| st.panes.with_mut_any(pane, |wp| wp.last_prompt_time = now));
                 events_fire_pane("pane-shell-prompt", pane);
             }
         }
-        b'P' => on_line(sctx, &mut |gl, cx| {
-            match p.windows(4).position(|w| w == b";k=s") {
-                Some(i) if matches!(p.get(i + 4), None | Some(b';')) => {
-                    gl.flags |= grid_line_flag::SECOND_PROMPT;
-                }
-                _ => gl.flags |= grid_line_flag::START_PROMPT,
-            }
-            gl.osc133_data.prompt_col = cx;
-        }),
+        b'P' => on_line(sctx, &mut |gl, cx| input_osc_133_mark_prompt(gl, cx, p)),
+        // The first marker of a line stays.
         b'B' | b'I' => on_line(sctx, &mut |gl, cx| {
-            gl.flags |= grid_line_flag::START_COMMAND;
-            gl.osc133_data.cmd_col = cx;
+            if !gl.flags.intersects(grid_line_flag::START_COMMAND) {
+                gl.flags |= grid_line_flag::START_COMMAND;
+                gl.osc133_data.cmd_col = cx;
+            }
         }),
         b'C' => {
             on_line(sctx, &mut |gl, cx| {
-                gl.flags |= grid_line_flag::START_OUTPUT;
-                gl.osc133_data.out_start_col = cx;
+                if !gl.flags.intersects(grid_line_flag::START_OUTPUT) {
+                    gl.flags |= grid_line_flag::START_OUTPUT;
+                    gl.osc133_data.out_start_col = cx;
+                }
             });
             if let Some(pane) = pane {
                 let now = input_time();
+                let line = input_osc_133_command_line(p);
                 with_state(|st| {
                     st.panes.with_mut_any(pane, |wp| {
+                        wp.cmd_line = line;
                         wp.cmd_start_time = now;
                         wp.cmd_end_time = 0;
                         wp.flags |= window_pane_flags::PANE_CMDRUNNING;
@@ -3485,15 +3706,17 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
                     st.panes.with_mut_any(pane, |wp| {
                         wp.cmd_end_time = now;
                         wp.flags &= !window_pane_flags::PANE_CMDRUNNING;
-                        wp.cmd_status = status;
+                        wp.cmd_status = status.map_or(0, i32::from);
                     })
                 });
                 input_fire_command_event(pane, "pane-command-finished");
             }
             on_line(sctx, &mut |gl, cx| {
                 gl.flags |= grid_line_flag::END_OUTPUT;
+                gl.flags
+                    .set(grid_line_flag::END_OUTPUT_STATUS, status.is_some());
                 gl.osc133_data.out_end_col = cx;
-                gl.osc133_data.exit_status = status as u8;
+                gl.osc133_data.exit_status = status.unwrap_or(0);
             });
         }
         _ => (),
@@ -3505,14 +3728,94 @@ fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
 /// and all three kinds). Else the program reports its state to the agents of the pane.
 fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
     if payload == b"?" {
-        let end: &[u8] = if ictx.input_end == input_end_type::INPUT_END_BEL {
-            b"\x07"
-        } else {
-            b"\x1b\\"
-        };
-        input_reply_(ictx, true, format_args!("\x1b]7501;?{}", _b(end)));
+        input_reply!(ictx, "\x1b]7501;?{}", _b(input_end_string(ictx.input_end)));
     } else if let Some(pane) = ictx.pane() {
         agents_program_status(pane, payload);
+        input_program_status(pane, payload);
+    }
+}
+
+/// The message of a program status: base64 of at most 2048 bytes without a NUL, cleaned as a name.
+fn input_program_message(value: &[u8]) -> Option<String> {
+    if value.len() > 2732 {
+        return None;
+    }
+    let mut encoded = value.to_vec();
+    if !value.contains(&b'=') {
+        encoded.resize(value.len().next_multiple_of(4), b'=');
+    }
+    let decoded = b64_pton(&encoded)?;
+    if decoded.len() > 2048 || decoded.contains(&0) {
+        return None;
+    }
+    clean_name_reversible(&decoded)
+}
+
+/// The status of a report `key=value:...`. `Err` is a report that changes nothing, `Ok(None)` is
+/// `state=clear`.
+fn input_program_status_parse(payload: &[u8]) -> Result<Option<program_status>, ()> {
+    let (mut state, mut kind, mut name, mut message) = (None, None, None, None);
+    for pair in payload.split(|&b| b == b':') {
+        let mut pair = pair.splitn(2, |&b| b == b'=');
+        let key = pair.next().unwrap_or_default().trim_ascii();
+        if key == b"id" {
+            return Err(());
+        }
+        let Some(value) = pair.next() else {
+            continue;
+        };
+        let value = value.trim_ascii();
+        match key {
+            b"state" => state = Some(value),
+            b"kind" => {
+                kind = if value.is_empty() || value.len() > 32 {
+                    None
+                } else {
+                    clean_name_reversible(value)
+                };
+            }
+            b"app" => {
+                if value.len() > 32 {
+                    return Err(());
+                }
+                name = clean_name_reversible(value);
+            }
+            b"msg" => message = Some(input_program_message(value).ok_or(())?),
+            _ => (),
+        }
+    }
+    let state = match state.ok_or(())? {
+        b"idle" => "idle",
+        b"working" => "working",
+        b"done" => "done",
+        b"blocked" => "blocked",
+        b"error" => "error",
+        b"clear" => return Ok(None),
+        _ => return Err(()),
+    };
+    if state != "blocked" {
+        kind = None;
+    }
+    Ok(Some(program_status {
+        state,
+        kind,
+        name,
+        message,
+    }))
+}
+
+/// Keep the program status of a pane (OSC 7501), for the formats and the terminal of a client.
+fn input_program_status(pane: PaneId, payload: &[u8]) {
+    let Ok(status) = input_program_status_parse(payload) else {
+        return;
+    };
+    let same = with_state(|st| {
+        st.panes
+            .with_any(pane, |p| p.program.as_deref() == status.as_ref())
+    });
+    if same == Some(false) {
+        window_pane_set_program_status(pane, status);
+        input_redraw_pane_window(pane);
     }
 }
 
@@ -3526,88 +3829,49 @@ fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
         let Some(buf) = paste_top_data() else {
             return;
         };
-        if ictx.input_end == input_end_type::INPUT_END_BEL {
-            input_reply_clipboard(ictx.owner, &buf, b"\x07", clip);
-        } else {
-            input_reply_clipboard(ictx.owner, &buf, b"\x1b\\", clip);
+        if let Some(reply) = input_clipboard_format(&buf, ictx.input_end, clip) {
+            input_queue_reply(ictx, reply);
         }
         return;
     }
-    input_add_request(
-        ictx,
-        input_request_type::INPUT_REQUEST_CLIPBOARD,
-        ictx.input_end as i32,
-    );
+    input_add_request(ictx, input_request_type::INPUT_REQUEST_CLIPBOARD, 0);
 }
 
-/// Parse and decode OSC 52 clipboard data. Returns None on failure or if handled as a query. On
-/// success, returns the decoded data and fills clip.
-fn input_osc_52_parse(ictx: &mut input_ctx, p: &[u8], clip: &mut [u8; 13]) -> Option<Vec<u8>> {
-    let __func__ = "input_osc_52_parse";
-
-    let allow = b"cpqs01234567";
-    let mut j = 0;
-
+/// Handle the OSC 52 sequence for setting or querying the clipboard.
+fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
+    let Some(pane) = ictx.pane() else {
+        return;
+    };
     if options_global_number("set-clipboard") != 2 {
-        return None;
+        return;
     }
 
     // The clipboards are before the first semicolon, and the data is after it.
-    let semi = p.iter().position(|&b| b == b';')?;
-    let end = &p[semi + 1..];
-    if end.is_empty() {
-        return None;
-    }
-    log_debug!("{}: {}", __func__, _b(end));
-
-    for &b in &p[..=semi] {
-        if allow.contains(&b) && !clip[..j].contains(&b) {
-            clip[j] = b;
-            j += 1;
-        }
-    }
-    // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, clip);
-
-    if end == b"?" {
-        input_osc_52_reply(ictx, clip[0]);
-        return None;
-    }
-
-    b64_pton(end)
-}
-
-/// Handle the OSC 52 sequence for setting the clipboard.
-fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
-    let mut clip: [u8; 13] = [0; 13];
-
-    let Some(out) = input_osc_52_parse(ictx, p, &mut clip) else {
+    let Some(semi) = p.iter().position(|&b| b == b';') else {
         return;
     };
+    let data = &p[semi + 1..];
+    if data.is_empty() {
+        return;
+    }
+    log_debug!("input_osc_52: {}", _b(data));
 
-    if let Some(pane) = ictx.pane() {
-        // Normal window.
+    let mut clip: [u8; 13] = [0; 13];
+    let mut n = 0;
+    for &b in &p[..semi] {
+        if b"cpqs01234567".contains(&b) && !clip[..n].contains(&b) {
+            clip[n] = b;
+            n += 1;
+        }
+    }
+
+    if data == b"?" {
+        input_osc_52_reply(ictx, clip[0]);
+    } else if let Some(out) = b64_pton(data) {
         screen_write_pane_setselection_clip(pane, &clip, &out);
         events_fire_pane("pane-set-clipboard", pane);
         paste_add_bytes(b"buffer", &out);
-    } else {
-        // Popup window.
-        if !input_client_selection(ictx, until_nul(&clip), &out) {
-            return;
-        }
-        paste_add_bytes(b"buffer", &out);
     }
-}
-
-/// Send the clipboard to the terminal of the client of the parser (the client of a popup). False
-/// if the parser has no client.
-fn input_client_selection(ictx: &input_ctx, clip: &[u8], data: &[u8]) -> bool {
-    let InputOwner::Popup(id) = ictx.owner else {
-        return false;
-    };
-    let Some(client) = with_state(|st| st.popups.with(id, |pd| pd.c.id())) else {
-        return false;
-    };
-    with_client_tty(client, |tty| tty_set_selection_(tty, Some(clip), data)).is_some()
 }
 
 /// Handle the OSC 104 sequence for unsetting (multiple) palette entries.
@@ -3648,14 +3912,15 @@ fn input_osc_104(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]
     }
 }
 
-/// Reply to a clipboard query: the clipboard `buf` as OSC 52 data, with the end that the query had.
-pub fn input_reply_clipboard(owner: InputOwner, buf: &[u8], end: &[u8], clip: u8) {
+/// The reply to a clipboard query: the clipboard `buf` as OSC 52 data, with the end that the query
+/// had. None if `buf` is too large.
+fn input_clipboard_format(buf: &[u8], end: input_end_type, clip: u8) -> Option<Vec<u8>> {
     let mut reply = b"\x1b]52;".to_vec();
 
     let mut encoded = Vec::new();
     if !buf.is_empty() {
-        if buf.len() >= (i32::MAX as usize * 3 / 4) - 1 {
-            return;
+        if buf.len() > (i32::MAX as usize / 4 - 4) * 3 {
+            return None;
         }
         encoded = b64_ntop(buf);
     }
@@ -3665,20 +3930,14 @@ pub fn input_reply_clipboard(owner: InputOwner, buf: &[u8], end: &[u8], clip: u8
     }
     reply.push(b';');
     reply.extend_from_slice(&encoded);
-    reply.extend_from_slice(end);
-    input_write(owner, &reply);
+    reply.extend_from_slice(input_end_string(end));
+    Some(reply)
 }
 
-/// Write a reply to what the owner of the parser reads from: the pty of a pane or the job of a
-/// popup. A view mode has no program to write to, and an owner that is gone gets nothing.
+/// Write a reply to what the owner of the parser reads from: the pty of a pane. A view mode has no program to write to, and an owner that is gone gets nothing.
 fn input_write(owner: InputOwner, reply: &[u8]) {
     match owner {
         InputOwner::Pane(id) => window_pane_write_id(id, reply),
-        InputOwner::Popup(id) => {
-            if let Some(Some(job)) = with_state(|st| st.popups.with(id, |pd| pd.job)) {
-                job_write_id(job, reply);
-            }
-        }
         InputOwner::Copy(_) => (),
     }
 }
@@ -3701,13 +3960,14 @@ extern "C-unwind" fn input_request_timer_pane(_fd: c_int, _events: c_short, arg:
     );
 }
 
-/// Request timer. Remove any requests that are too old.
+/// Request timer. Remove any requests that are too old, and send the replies that waited for them.
 fn input_request_timer_callback(ictx: &mut input_ctx) {
     let t = monotonic_ms();
 
-    // The oldest request is the first one, so the first that is not too old ends the walk.
-    let too_old = |ir: &input_request| ir.t < t.saturating_sub(INPUT_REQUEST_TIMEOUT);
-    while let Some(ir) = input_take_first_request(ictx, too_old) {
+    // The oldest request is the first one, so the first that still waits ends the walk.
+    let done =
+        |ir: &input_request| ir.data.is_some() || t.saturating_sub(ir.t) >= INPUT_REQUEST_TIMEOUT;
+    while let Some(ir) = input_take_first_request(ictx, done) {
         if let Some(data) = ir.data {
             input_send_reply(ictx, &data);
         }
@@ -3722,9 +3982,9 @@ fn input_request_timer_callback(ictx: &mut input_ctx) {
 /// make thousands of them at once.
 pub struct RequestStore {
     requests: BTreeMap<RequestId, input_request>,
-    /// The requests that ask a client. The IDs only grow, so those of one client are in the order
-    /// in which they were made.
-    clients: BTreeSet<(ClientId, RequestId)>,
+    /// The requests that ask a client, by client and type. The IDs only grow, so those of one
+    /// client and type are in the order in which they were made.
+    clients: BTreeSet<(ClientId, input_request_type, RequestId)>,
 }
 
 impl RequestStore {
@@ -3737,7 +3997,7 @@ impl RequestStore {
 
     fn insert(&mut self, id: RequestId, ir: input_request) {
         if let Some(c) = ir.c {
-            self.clients.insert((c, id));
+            self.clients.insert((c, ir.type_, id));
         }
         self.requests.insert(id, ir);
     }
@@ -3745,17 +4005,38 @@ impl RequestStore {
     fn remove(&mut self, id: RequestId) -> Option<input_request> {
         let ir = self.requests.remove(&id)?;
         if let Some(c) = ir.c {
-            self.clients.remove(&(c, id));
+            self.clients.remove(&(c, ir.type_, id));
         }
         Some(ir)
     }
 
-    /// The oldest request that waits for a reply of a client.
-    fn first_of_client(&self, c: ClientId) -> Option<(RequestId, &input_request)> {
-        let first = (c, RequestId(0));
-        let &(owner, id) = self.clients.range(first..).next()?;
-        (owner == c).then_some(())?;
+    /// A request has its reply: no client is asked any more, and the reply waits for its turn.
+    fn answer(&mut self, id: RequestId, data: Vec<u8>) {
+        if let Some(ir) = self.requests.get_mut(&id) {
+            if let Some(c) = ir.c.take() {
+                self.clients.remove(&(c, ir.type_, id));
+            }
+            ir.data = Some(data);
+        }
+    }
+
+    /// The oldest request of the type that waits for a reply of a client.
+    fn first_of_client(
+        &self,
+        c: ClientId,
+        type_: input_request_type,
+    ) -> Option<(RequestId, &input_request)> {
+        let first = (c, type_, RequestId(0));
+        let &(owner, found, id) = self.clients.range(first..).next()?;
+        (owner == c && found == type_).then_some(())?;
         Some((id, self.requests.get(&id)?))
+    }
+
+    /// A request that waits for a reply of a client, of any type.
+    fn any_of_client(&self, c: ClientId) -> Option<RequestId> {
+        let first = (c, input_request_type::INPUT_REQUEST_PALETTE, RequestId(0));
+        let &(owner, _, id) = self.clients.range(first..).next()?;
+        (owner == c).then_some(id)
     }
 }
 
@@ -3770,6 +4051,9 @@ fn input_take_first_request(
         take.then(|| store.remove(id)).flatten()
     })?;
     ictx.requests.remove(&id);
+    if ictx.requests.is_empty() {
+        ictx.request_timer.del();
+    }
     Some(ir)
 }
 
@@ -3780,8 +4064,9 @@ fn input_start_request_timer(ictx: &input_ctx) {
         tv_usec: 100000,
     };
 
-    ictx.request_timer.del();
-    ictx.request_timer.add(Some(&tv));
+    if !ictx.request_timer.pending() {
+        ictx.request_timer.add(Some(&tv));
+    }
 }
 
 /// Create a request to the client `c`, or a reply (`data`) that waits for the requests before it.
@@ -3792,34 +4077,41 @@ fn input_make_request(
     idx: i32,
     data: Option<Vec<u8>>,
 ) {
+    // A queued reply does not time out: it waits for the requests before it.
+    let waits = type_ != input_request_type::INPUT_REQUEST_QUEUE;
     let id = take_next_request_id();
     let ir = input_request {
         c,
         owner: ictx.owner,
         type_,
         idx,
-        t: monotonic_ms(),
+        t: if waits { monotonic_ms() } else { 0 },
         end: ictx.input_end,
         data,
     };
     with_requests_mut(|store| store.insert(id, ir));
 
     ictx.requests.insert(id);
-    if ictx.requests.len() == 1 {
+    if waits {
         input_start_request_timer(ictx);
     }
 }
 
 /// True if a request waits for a reply of the client.
 pub fn input_client_has_requests(cid: ClientId) -> bool {
-    with_requests(|store| store.first_of_client(cid).is_some())
+    with_requests(|store| store.any_of_client(cid).is_some())
 }
 
-/// Free a request. The caller has no reference to the parser.
+/// Free a request and send the replies that waited for it. The caller has no reference to the
+/// parser.
 fn input_free_request(id: RequestId) {
     if let Some(ir) = with_requests_mut(|store| store.remove(id)) {
         input_with_owner(ir.owner, |ictx| {
             ictx.requests.remove(&id);
+            if ictx.requests.is_empty() {
+                ictx.request_timer.del();
+            }
+            input_flush_queue(ictx);
         });
     }
 }
@@ -3879,26 +4171,17 @@ fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) 
     0
 }
 
-/// Handle a palette reply.
-fn input_request_palette_reply(ictx: &mut input_ctx, ir: &input_request, idx: i32, c: i32) {
-    input_osc_colour_reply(ictx, false, 4, idx, c, ir.end);
-}
-
-/// Handle a clipboard reply.
-fn input_request_clipboard_reply(ir: &input_request, buf: &[u8], clip: u8) {
+/// The reply for the pane to a clipboard reply of a client, none if the option stops it.
+fn input_request_clipboard_reply(end: input_end_type, buf: &[u8], clip: u8) -> Option<Vec<u8>> {
     let state = options_global_number("get-clipboard");
     if state == 0 || state == 1 {
-        return;
+        return None;
     }
     if state == 3 {
         paste_add_bytes(b"buffer", buf);
     }
 
-    if ir.idx == input_end_type::INPUT_END_BEL as i32 {
-        input_reply_clipboard(ir.owner, buf, b"\x07", clip);
-    } else {
-        input_reply_clipboard(ir.owner, buf, b"\x1b\\", clip);
-    }
+    input_clipboard_format(buf, end, clip)
 }
 
 /// The reply of a client to a request that a pane made.
@@ -3916,56 +4199,51 @@ pub fn input_request_reply(c: ClientId, reply: InputReply<'_>) {
         InputReply::Clipboard { .. } => input_request_type::INPUT_REQUEST_CLIPBOARD,
     };
 
-    // Requests of the client before the one that is answered are dropped.
-    let (found, owner) = loop {
-        let Some((id, owner, answered)) = with_requests(|store| {
-            let (id, ir) = store.first_of_client(c)?;
-            let answered = ir.type_ == type_
-                && match reply {
-                    InputReply::Palette { idx, .. } => idx == ir.idx,
-                    InputReply::Clipboard { .. } => true,
-                };
-            Some((id, ir.owner, answered))
+    // Requests of the same type before the one that is answered are dropped. Those of the other
+    // type stay: the replies can come in either order.
+    let (id, owner, end) = loop {
+        let Some((id, owner, end, answered)) = with_requests(|store| {
+            let (id, ir) = store.first_of_client(c, type_)?;
+            let answered = match reply {
+                InputReply::Palette { idx, .. } => idx == ir.idx,
+                InputReply::Clipboard { .. } => true,
+            };
+            Some((id, ir.owner, ir.end, answered))
         }) else {
             return;
         };
         if answered {
-            break (id, owner);
+            break (id, owner, end);
         }
         input_free_request(id);
     };
-    // The parser that holds a request is alive: it frees its requests when it goes. The caller runs
-    // no code of a parser, and the store is not open.
-    input_with_owner(owner, |ictx| {
-        // Send the queued replies before it, then its own reply and the queued
-        // replies that follow it.
-        let mut complete = false;
-        while let Some(&id) = ictx.requests.first() {
-            let Some(ir) = input_take_first_request(ictx, |ir| {
-                !complete || ir.type_ == input_request_type::INPUT_REQUEST_QUEUE
-            }) else {
-                break;
-            };
-            if let Some(data) = ir.data {
-                input_send_reply(ictx, &data);
-            } else if id == found {
-                match reply {
-                    InputReply::Palette { idx, c } => {
-                        input_request_palette_reply(ictx, &ir, idx, c);
-                    }
-                    InputReply::Clipboard { buf, clip } => {
-                        input_request_clipboard_reply(&ir, buf, clip);
-                    }
-                }
-                complete = true;
-            }
+    let data = match reply {
+        InputReply::Palette { idx, c } => input_osc_colour_format(4, idx, c, end),
+        InputReply::Clipboard { buf, clip } => input_request_clipboard_reply(end, buf, clip),
+    };
+    let Some(data) = data else {
+        input_free_request(id);
+        return;
+    };
+    // The reply waits for the requests before it. The parser that holds a request is alive: it
+    // frees its requests when it goes.
+    with_requests_mut(|store| store.answer(id, data));
+    input_with_owner(owner, input_flush_queue);
+}
+
+/// Send the replies at the head of the queue of a parser: up to the first request that still
+/// waits for a client.
+fn input_flush_queue(ictx: &mut input_ctx) {
+    while let Some(ir) = input_take_first_request(ictx, |ir| ir.data.is_some()) {
+        if let Some(data) = ir.data {
+            input_send_reply(ictx, &data);
         }
-    });
+    }
 }
 
 /// Cancel pending requests for client.
 pub fn input_cancel_requests(c: ClientId) {
-    while let Some(id) = with_requests(|store| Some(store.first_of_client(c)?.0)) {
+    while let Some(id) = with_requests(|store| store.any_of_client(c)) {
         input_free_request(id);
     }
 }
@@ -3978,11 +4256,11 @@ fn input_report_current_theme(ictx: &mut input_ctx) {
     match input_update_last_theme(pane) {
         client_theme::THEME_DARK => {
             log_debug!("input_report_current_theme: %{} dark theme", pane.0);
-            input_reply_(ictx, false, format_args!("\x1b[?997;1n"));
+            input_reply!(ictx, "\x1b[?997;1n");
         }
         client_theme::THEME_LIGHT => {
             log_debug!("input_report_current_theme: %{} light theme", pane.0);
-            input_reply_(ictx, false, format_args!("\x1b[?997;2n"));
+            input_reply!(ictx, "\x1b[?997;2n");
         }
         client_theme::THEME_UNKNOWN => {
             log_debug!("input_report_current_theme: %{} unknown theme", pane.0);
@@ -4009,24 +4287,91 @@ mod tests {
 
     use super::*;
 
+    /// Parse the chunks into a new screen of 20 by 4 cells. Gives the screen and the cursor.
+    fn parse_chunks(chunks: &[&[u8]]) -> (screen, u32, u32) {
+        // Not `screen_new`: it reads global options.
+        let mut s = screen {
+            grid: Some(grid_create(20, 4, 0)),
+            rlower: 3,
+            mode: mode_flag::MODE_CURSOR | mode_flag::MODE_WRAP,
+            ..Default::default()
+        };
+        screen_reset_tabs(&mut s);
+        let mut ictx = input_new(InputOwner::Pane(PaneId(u32::MAX - 1)));
+        let mut sctx = screen_write_start_screen(&mut s, WriteTarget::None);
+        for chunk in chunks {
+            input_parse(&mut ictx, &mut sctx, chunk);
+        }
+        sctx.stop();
+        let (cx, cy) = (s.cx, s.cy);
+        (s, cx, cy)
+    }
+
+    /// A control sequence that is all in the buffer does the same as one that the state machine
+    /// reads byte by byte, at the limits of both.
+    #[test]
+    fn a_control_sequence_parsed_at_once_does_what_the_state_machine_does() {
+        let params = |n: usize| format!("ab\x1b[{}31mX\x1b[2CY", "0;".repeat(n - 1));
+        let long = |digits: usize| format!("ab\x1b[{}3CY", "0".repeat(digits));
+        let mut cases: Vec<Vec<u8>> = [
+            "ab\x1b[3CY",
+            "ab\x1b[mX\x1b[;mY\x1b[1;31;mZ",
+            "\x1b[2;3Hk\x1b[;HJ\x1b[3;;Hq",
+            "a\x1b[214748364CY",
+            "a\x1b[214748365CY",
+            "a\x1b[2147483647bY",
+            "a\x1b[3:1CY\x1b[38:5:2mZ",
+            "a\x1b[?3CY\x1b[ 3CZ\x1b[3 CW",
+            "a\x1b[3\nCY\x1b[3\x18CZ\x1b[3\x1aCW\x1b[3\x1b[2CV",
+            "a\x1b[3\x7fCY\x1b[\u{e9}Z\x1b[",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        // The most parameters and the longest parameter text, and one more of each.
+        cases.extend(
+            [params(23), params(24), params(25), long(62), long(63)].map(String::into_bytes),
+        );
+
+        for case in &cases {
+            let bytes: Vec<&[u8]> = case.chunks(1).collect();
+            let (want, wx, wy) = parse_chunks(&bytes);
+            for at in 0..=case.len() {
+                let (got, x, y) = parse_chunks(&[&case[..at], &case[at..]]);
+                assert!(
+                    grid_compare(want.grid(), got.grid()) && (x, y) == (wx, wy),
+                    "{case:?} cut at {at}: ({x}, {y}), want ({wx}, {wy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn osc_133_command_line_has_a_length_limit() {
+        let seq = |n| [b"C;cmdline_url=".to_vec(), vec![b'a'; n]].concat();
+        let line = |n| input_osc_133_command_line(&seq(n)).map(|line| line.len());
+        assert_eq!(line(INPUT_COMMAND_LINE_MAX), Some(INPUT_COMMAND_LINE_MAX));
+        assert_eq!(line(INPUT_COMMAND_LINE_MAX + 1), None);
+    }
+
     #[test]
     fn osc_133_exit_status() {
         for (seq, want) in [
-            (&b"D"[..], 0),
-            (b"D;", 0),
-            (b"D;0", 0),
-            (b"D;7", 7),
-            (b"D;255", 255),
-            (b"D;7;aid=1", 7),
-            (b"D;;x", 0),
-            (b"D;=1", 0),
-            (b"D;7=1", 0),
-            (b"D;aid=1", 0),
-            (b"D;256", 255),
-            (b"D;-1", 255),
-            (b"D;x", 255),
-            (b"D;\xff", 255),
-            (b"Dx7", 0),
+            (&b"D"[..], None),
+            (b"D;", None),
+            (b"D;0", Some(0)),
+            (b"D;7", Some(7)),
+            (b"D;255", Some(255)),
+            (b"D;7;aid=1", Some(7)),
+            (b"D;;x", None),
+            (b"D;=1", None),
+            (b"D;7=1", None),
+            (b"D;aid=1", None),
+            (b"D;256", Some(255)),
+            (b"D;-1", Some(255)),
+            (b"D;x", Some(255)),
+            (b"D;\xff", Some(255)),
+            (b"Dx7", None),
         ] {
             assert_eq!(input_osc_133_exit_status(seq), want, "{seq:?}");
         }
@@ -4155,7 +4500,17 @@ mod tests {
         assert_eq!(split(&mut ictx, b"1;"), (0, vec![Number(1), Missing]));
         assert_eq!(split(&mut ictx, b";5"), (0, vec![Missing, Number(5)]));
         assert_eq!(split(&mut ictx, b"007"), (0, vec![Number(7)]));
-        assert_eq!(split(&mut ictx, b"2147483647"), (0, vec![Number(i32::MAX)]));
+        // The largest number that is taken: the next digit would need `INT_MAX / 10` or more.
+        assert_eq!(
+            split(&mut ictx, b"2147483639"),
+            (0, vec![Number(2_147_483_639)])
+        );
+        assert_eq!(
+            split(&mut ictx, b"214748365"),
+            (0, vec![Number(214_748_365)])
+        );
+        assert_eq!(split(&mut ictx, b"2147483640"), (-1, vec![]));
+        assert_eq!(split(&mut ictx, b"2147483647"), (-1, vec![]));
     }
 
     #[test]

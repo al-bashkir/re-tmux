@@ -85,19 +85,27 @@ pub struct cmd_parse_state<'a> {
     /// The text of the first error.
     pub error: Option<Vec<u8>>,
 
-    /// The flag of each %if that is open: the last one is the one that the commands are in.
-    pub scopes: Vec<bool>,
+    /// The %if blocks that are open: the last one is the one that the commands are in.
+    pub scopes: Vec<cmd_parse_scope>,
+}
+
+/// One %if block.
+pub struct cmd_parse_scope {
+    /// The branch that the commands are in is taken.
+    pub flag: bool,
+    /// This branch or one before it was taken: no later branch is.
+    pub taken: bool,
 }
 
 impl cmd_parse_state<'_> {
     /// True if the commands here are taken: no %if is open, or the one that is open is true.
     pub fn scope_true(&self) -> bool {
-        self.scopes.last().is_none_or(|flag| *flag)
+        self.scopes.last().is_none_or(|scope| scope.flag)
     }
 
     /// True if every %if that is open is true.
     pub fn scopes_true(&self) -> bool {
-        self.scopes.iter().all(|flag| *flag)
+        self.scopes.iter().all(|scope| scope.flag)
     }
 
     /// The line of the input.
@@ -294,8 +302,8 @@ pub fn cmd_parse_build_command(
     }
 }
 
-/// Make the list of the commands: one group for each line, or one group for all of them with the
-/// flag `CMD_PARSE_ONEGROUP`.
+/// Make the list of the commands: one sequence for each line, or one sequence for all of them with
+/// the flag `CMD_PARSE_ONESEQUENCE`.
 pub fn cmd_parse_build_commands(
     cmds: &mut [cmd_parse_command],
     pi: &cmd_parse_input,
@@ -309,13 +317,10 @@ pub fn cmd_parse_build_commands(
     }
     cmd_parse_log_commands(cmds, "cmd_parse_build_commands");
 
-    // Parse each command into a command list. Create a new command list
-    // for each line (unless the flag is set) so they get a new group (so
-    // the queue knows which ones to remove if a command fails when
-    // executed).
+    // By default, an error skips only the rest of the current line.
     let mut result = cmd_list_new();
     for cmd in cmds {
-        if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP) && cmd.line != line {
+        if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_ONESEQUENCE) && cmd.line != line {
             if let Some(mut current) = current.take() {
                 cmd_parse_print_commands(pi, &current);
                 result.move_from(&mut current);
@@ -352,13 +357,13 @@ pub fn cmd_parse_file<'a>(
     cmd_parse_build_commands(&mut cmds, pi).map(Rc::new)
 }
 
-/// The list of the commands in a command string, all in one group. The bytes that are not valid
+/// The list of the commands in a command string, all in one sequence. The bytes that are not valid
 /// UTF-8 stay as they are.
 pub fn cmd_parse_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> Result<Rc<cmd_list>, Vec<u8>> {
     let input = cmd_parse_input::default();
     let pi = pi.unwrap_or(&input);
 
-    pi.add_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP);
+    pi.add_flags(cmd_parse_input_flags::CMD_PARSE_ONESEQUENCE);
     cmd_parse_buffer(s, Some(pi))
 }
 
@@ -986,13 +991,6 @@ fn yylex_token(ps: &mut cmd_parse_state, first: u8) -> Option<Vec<u8>> {
 
 /// Do the escape that follows a `\` and add its bytes to `buf`. False for an error.
 fn yylex_token_escape(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
-    #[cfg(not(target_os = "macos"))]
-    const SIZEOF_M: usize = libc::_SC_MB_LEN_MAX as usize;
-
-    // TODO determine a more stable way to get this value on mac
-    #[cfg(target_os = "macos")]
-    const SIZEOF_M: usize = 6; // compiled and printed constant from C
-
     let Some(ch) = yylex_getc(ps) else {
         return false;
     };
@@ -1048,17 +1046,16 @@ fn yylex_token_escape(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
         digits = digits.wrapping_mul(16).wrapping_add(digit);
     }
 
-    let mut m = [0u8; SIZEOF_M];
-    match wcrtomb(digits as i32, &mut m) {
-        Ok(mlen) if mlen > 0 => {
-            buf.extend_from_slice(&m[..mlen]);
-            true
-        }
-        _ => {
-            yyerror!(ps, "invalid \\{} argument", type_);
-            false
-        }
+    // NUL and a code point that is not a character are errors. A character with no width is
+    // kept: `utf8_fromwc` fails for it but gives its bytes.
+    let mut ud = utf8_data::default();
+    if digits == 0 || (utf8_fromwc(digits as i32, &mut ud) != utf8_state::UTF8_DONE && ud.size == 0)
+    {
+        yyerror!(ps, "invalid \\{} argument", type_);
+        return false;
     }
+    buf.extend_from_slice(&ud.data[..ud.size as usize]);
+    true
 }
 
 #[cfg(test)]

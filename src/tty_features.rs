@@ -98,6 +98,10 @@ static TTY_FEATURE_256: tty_feature = tty_feature::new(
     term_flags::TERM_256COLOURS,
 );
 
+/// Terminal supports the separate resets of ECMA-48 third edition.
+static TTY_FEATURE_ECMASGR: tty_feature =
+    tty_feature::new("ecmasgr", &["Esgr"], term_flags::empty());
+
 /// Terminal supports overline.
 static TTY_FEATURE_OVERLINE_CAPABILITIES: &[&str] = &["Smol=\\E[53m"];
 static TTY_FEATURE_OVERLINE: tty_feature = tty_feature::new(
@@ -109,7 +113,7 @@ static TTY_FEATURE_OVERLINE: tty_feature = tty_feature::new(
 /// Terminal supports underscore styles.
 static TTY_FEATURE_USSTYLE_CAPABILITIES: &[&str] = &[
     "Smulx=\\E[4::%p1%dm",
-    "Setulc=\\E[58::2::%p1%{65536}%/%d::%p1%{256}%/%{255}%&%d::%p1%{255}%&%d%;m",
+    "Setulc=\\E[58::2::%p1%{65536}%/%d::%p1%{256}%/%{255}%&%d::%p1%{255}%&%dm",
     "Setulc1=\\E[58::5::%p1%dm",
     "ol=\\E[59m",
 ];
@@ -223,6 +227,14 @@ static TTY_FEATURE_SIXEL: tty_feature = tty_feature::new(
     term_flags::TERM_SIXEL,
 );
 
+/// Terminal supports the Kitty graphics protocol.
+static TTY_FEATURE_KITTYGRAPHICS: tty_feature =
+    tty_feature::new("kittygraphics", &[], term_flags::TERM_KITTYGRAPHICS);
+
+/// Terminal moves images with scroll regions.
+static TTY_FEATURE_IMAGESCROLL: tty_feature =
+    tty_feature::new("imagescroll", &["Iscrl"], term_flags::empty());
+
 /// Terminal supports the OSC 9;4 progress bar.
 static TTY_FEATURE_PROGRESSBAR_CAPABILITIES: &[&str] = &["Spb=\\E]9;4;%p1%d;%p2%d\\E\\\\"];
 static TTY_FEATURE_PROGRESSBAR: tty_feature = tty_feature::new(
@@ -231,25 +243,42 @@ static TTY_FEATURE_PROGRESSBAR: tty_feature = tty_feature::new(
     term_flags::empty(),
 );
 
+/// Terminal supports OSC 7501 program status.
+static TTY_FEATURE_PROGRAMSTATUS: tty_feature =
+    tty_feature::new("programstatus", &[], term_flags::TERM_PROGRAMSTATUS);
+
+/// Terminal supports setting the mouse pointer shape with OSC 22.
+static TTY_FEATURE_POINTER_CAPABILITIES: &[&str] = &["Spt=\\E]22;%p1%s\\a"];
+static TTY_FEATURE_POINTER: tty_feature = tty_feature::new(
+    "pointer",
+    TTY_FEATURE_POINTER_CAPABILITIES,
+    term_flags::empty(),
+);
+
 /// Terminal supports UTF-8.
 static TTY_FEATURE_UTF8: tty_feature = tty_feature::new("utf8", &[], term_flags::empty());
 
 /// Available terminal features.
-static TTY_FEATURES: [&tty_feature; 23] = [
+static TTY_FEATURES: [&tty_feature; 28] = [
     &TTY_FEATURE_256,
     &TTY_FEATURE_APPESC,
     &TTY_FEATURE_BPASTE,
     &TTY_FEATURE_CCOLOUR,
     &TTY_FEATURE_CLIPBOARD,
-    &TTY_FEATURE_HYPERLINKS,
     &TTY_FEATURE_CSTYLE,
+    &TTY_FEATURE_ECMASGR,
     &TTY_FEATURE_EXTKEYS,
     &TTY_FEATURE_FOCUS,
+    &TTY_FEATURE_HYPERLINKS,
     &TTY_FEATURE_IGNOREFKEYS,
+    &TTY_FEATURE_IMAGESCROLL,
+    &TTY_FEATURE_KITTYGRAPHICS,
     &TTY_FEATURE_MARGINS,
     &TTY_FEATURE_MOUSE,
     &TTY_FEATURE_OSC7,
     &TTY_FEATURE_OVERLINE,
+    &TTY_FEATURE_PROGRAMSTATUS,
+    &TTY_FEATURE_POINTER,
     &TTY_FEATURE_PROGRESSBAR,
     &TTY_FEATURE_RECTFILL,
     &TTY_FEATURE_RGB,
@@ -379,6 +408,9 @@ pub fn tty_apply_features(feat: i32, term: &mut tty_term) -> AppliedFeatures {
             tty_term_apply(term, capability.as_bytes(), true, tf.flags);
         }
         term.flags |= tf.flags & !term_flags::TERM_NOREPLACE;
+        if std::ptr::eq(tf, &raw const TTY_FEATURE_RGB) {
+            term.flags |= term_flags::TERM_DIRECTRGB;
+        }
         if std::ptr::eq(tf, &raw const TTY_FEATURE_UTF8) {
             applied.utf8 = true;
         }
@@ -401,7 +433,7 @@ pub fn tty_default_features(enabled: &mut i32, disabled: &mut i32, name: &CStr, 
     }
     macro_rules! TTY_FEATURES_BASE_MODERN_XTERM {
         () => {
-            "256,RGB,bpaste,clipboard,mouse,strikethrough,title"
+            "256,RGB,bpaste,clipboard,ecmasgr,mouse,strikethrough,title"
         };
     }
 
@@ -411,15 +443,16 @@ pub fn tty_default_features(enabled: &mut i32, disabled: &mut i32, name: &CStr, 
         entry { name: c"mintty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",appesc,ccolour,cstyle,extkeys,margins,overline,usstyle"), version: 0, },
         entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,usstyle,hyperlinks,progressbar"), version: 0, },
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
-        entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,progressbar"), version: 0, },
-        entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks"), version: 0, },
-        entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,margins,usstyle"), version: 0, },
-        entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,margins,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
+        entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,pointer,progressbar"), version: 0, },
+        entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks,pointer"), version: 0, },
+        entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,imagescroll,overline,sixel,sync,usstyle"), version: 0, },
+        entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,imagescroll,kittygraphics,margins,osc7,overline,progressbar,sync,usstyle"), version: 0, },
+        entry { name: c"kitty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,imagescroll,kittygraphics,osc7,pointer,progressbar,sync,usstyle"), version: 0, },
         entry { name: c"Rio", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be
         // disabled so not set it here - they will be added if
         // secondary DA shows VT420.
-        entry { name: c"XTerm", features: concat!(TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus"), version: 0, },
+        entry { name: c"XTerm", features: concat!(TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,pointer"), version: 0, },
     ];
 
     for e in TABLE {
@@ -589,15 +622,16 @@ mod tests {
             "extkeys",
             "focus",
             "hyperlinks",
-            "margins",
+            "overline",
+            "sync",
             "usstyle",
         ] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
-        // No overline in the list of WezTerm.
+        // The margins of WezTerm do not work.
         assert!(
-            !features.split(',').any(|x| x == "overline"),
-            "overline in {features}"
+            !features.split(',').any(|x| x == "margins"),
+            "margins in {features}"
         );
     }
 
@@ -651,6 +685,56 @@ mod tests {
             !features.split(',').any(|x| x == "extkeys"),
             "extkeys in {features}"
         );
+    }
+
+    // The whole table of tty-features.c of tmux, in the order of the feature list.
+    #[test]
+    fn every_terminal_has_the_features_of_tmux() {
+        let table = [
+            (
+                "mintty",
+                "256,appesc,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,margins,mouse,overline,RGB,strikethrough,title,usstyle",
+            ),
+            (
+                "tmux",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,hyperlinks,mouse,overline,progressbar,RGB,strikethrough,title,usstyle",
+            ),
+            (
+                "rxvt-unicode",
+                "256,bpaste,ccolour,cstyle,ignorefkeys,mouse,title",
+            ),
+            (
+                "iTerm2",
+                "256,bpaste,clipboard,cstyle,ecmasgr,extkeys,hyperlinks,margins,mouse,osc7,pointer,progressbar,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "foot",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,hyperlinks,mouse,osc7,pointer,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "WezTerm",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,hyperlinks,imagescroll,mouse,overline,RGB,sixel,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "ghostty",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,hyperlinks,imagescroll,kittygraphics,margins,mouse,osc7,overline,progressbar,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "kitty",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,hyperlinks,imagescroll,kittygraphics,mouse,osc7,pointer,progressbar,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "Rio",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,focus,hyperlinks,mouse,osc7,overline,progressbar,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "XTerm",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,mouse,pointer,RGB,strikethrough,title",
+            ),
+        ];
+        for (name, features) in table {
+            assert_eq!(default_features(name), features, "{name}");
+        }
     }
 
     // A nested tmux asks the outer one for extended keys.

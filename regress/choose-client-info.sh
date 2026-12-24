@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the rows of the feature table differ.
 
 # choose-client -i (and the i key in the mode) shows a summary of the terminal
 # of the client instead of the preview of its window (tmux bf187170b1). The
@@ -40,6 +41,14 @@ for text in 'Client Name' 'Terminal Type' 'TERM ' 'Bytes Written' 'Features' 'es
 done
 [ "$(count 'TERM .*xterm-256color')" = 1 ] || fail "i: no TERM value"
 [ "$(count BBBB)" = 0 ] || fail "i: preview shown"
+# The rows of the feature table.
+[ "$(count 'extkeys.*focus')" = 0 ] || fail "i: focus on the clipboard row"
+for text in 'focus  *hyperlinks  *ignorefkeys  *imagescroll' \
+    'kittygraphics  *margins  *mouse  *osc7' \
+    'overline  *programstatus  *progressbar  *rectfill' \
+    'sixel  *strikethrough  *sync  *title' 'usstyle  *utf8'; do
+	[ "$(count "$text")" = 1 ] || fail "i: no row '$text'"
+done
 $TMUX send-keys -t %1 i
 sleep 1
 [ "$(count 'view: preview')" = 1 ] || fail "i again: not the preview view"

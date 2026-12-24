@@ -22,7 +22,7 @@ pub static CMD_LIST_CLIENTS_ENTRY: cmd_entry = cmd_entry {
     alias: Some("lsc"),
 
     args: args_parse::new("F:f:O:rt:", 0, 0, None),
-    usage: "[-F format] [-f filter] [-O order][-t target-session]",
+    usage: "[-r] [-F format] [-f filter] [-O order] [-t target-session]",
 
     target: cmd_entry_flag::new(
         b't',

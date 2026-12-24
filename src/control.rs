@@ -304,6 +304,8 @@ impl Ctl<'_> {
             _b(self.name()),
             pane
         );
+        // The offsets move over the data of the queued blocks: they must not be read later.
+        self.cs.discard_pane(pane);
         if let Some(cp) = self.cs.panes.get_mut(&pane) {
             buffer.advance(&mut cp.offset, usize::MAX);
             buffer.advance(&mut cp.queued, usize::MAX);
@@ -757,7 +759,7 @@ pub fn control_wait_exit(fd: std::os::fd::BorrowedFd<'_>) {
             continue; // drain buffered lines first
         }
 
-        if let Err(error) = sys::wait_readable(fd) {
+        if let Err(error) = sys::wait_readable(fd, -1) {
             if error.0 == EINTR {
                 continue;
             }

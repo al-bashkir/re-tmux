@@ -2,8 +2,8 @@
 
 # In the alternate screen a pane that becomes narrower keeps its cursor column,
 # so the cursor can be past the last column. REP (CSI b) with a large count
-# then writes nothing, and the server answers at once. ICH, DCH and ECH also
-# have no columns to change there.
+# then writes nothing without wrap (DECAWM off), and the server answers at once.
+# ICH, DCH and ECH also have no columns to change there.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -32,7 +32,7 @@ print()
 
 i=0
 (cd $DIR && $TMUX -f/dev/null new -d -x80 -y5 "stty raw -echo; exec cat $DIR/in") || exit 1
-print '\033[?1049h\033[1;71H'
+print '\033[?7l\033[?1049h\033[1;71H'
 # REP needs the character directly before it, so no title follows this one.
 printf 'a' >&3
 n=0

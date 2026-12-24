@@ -1,7 +1,8 @@
 #!/bin/sh
 
-# When a search finds nothing the marks are cleared, and the search count of
-# the earlier search is cleared with them.
+# Fails on tmux 3.8 on purpose: a search that finds nothing has the count 0.
+
+# When a search finds nothing the count of the earlier search is replaced.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -20,7 +21,7 @@ sleep 0.5
 [ "$($TMUX display -p '#{search_count}')" = 3 ] || fail "count after a match: '$($TMUX display -p '#{search_count}')'"
 $TMUX send-keys -X search-backward zzz || exit 1
 sleep 0.5
-[ -z "$($TMUX display -p '#{search_count}')" ] || fail "count after no match: '$($TMUX display -p '#{search_count}')'"
+[ "$($TMUX display -p '#{search_count}')" = 0 ] || fail "count after no match: '$($TMUX display -p '#{search_count}')'"
 
 $TMUX kill-server 2>/dev/null
 exit 0

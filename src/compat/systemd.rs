@@ -218,7 +218,8 @@ pub struct CgroupRequest {
     runtime_dir: Option<Vec<u8>>,
     /// The slice of the server (`sd_pid_get_user_slice`), if it has one.
     user_slice: Option<Vec<u8>>,
-    /// The unit of the server (`sd_pid_get_user_unit`, or else `sd_pid_get_unit`), if it has one.
+    /// The unit of the user manager that the server is in (`sd_pid_get_user_unit`), if it is in
+    /// one. A unit of the system manager cannot be named to the user manager.
     unit: Option<Vec<u8>>,
 }
 
@@ -234,7 +235,7 @@ impl CgroupRequest {
             address: var("DBUS_SESSION_BUS_ADDRESS"),
             runtime_dir: var("XDG_RUNTIME_DIR"),
             user_slice: path.and_then(|p| cgroup::user_slice(p).ok()),
-            unit: path.and_then(|p| cgroup::user_unit(p).or_else(|_| cgroup::unit(p)).ok()),
+            unit: path.and_then(|p| cgroup::user_unit(p).ok()),
         }
     }
 
@@ -253,36 +254,46 @@ impl CgroupRequest {
             .and_then(|()| bus.add_match(JOB_REMOVED_MATCH))
             .map_err(|e| fail("failed to create match signal", e))?;
 
-        let uuid = random_uuid().map_err(|e| fail("failed to generate uuid", e))?;
         let (pid, parent_pid) = (std::process::id(), std::os::unix::process::parent_id());
-        let body = transient_unit_body(
-            &scope_name(&uuid),
-            &format!("tmux child pane {pid} launched by process {parent_pid}"),
-            self.user_slice.as_deref().unwrap_or(b"app-tmux.slice"),
-            pid,
-            self.unit.as_deref(),
-        );
-        let reply = bus
-            .call(
-                &Call {
-                    destination: "org.freedesktop.systemd1",
-                    path: "/org/freedesktop/systemd1",
-                    interface: "org.freedesktop.systemd1.Manager",
-                    member: "StartTransientUnit",
-                    signature: "ssa(sv)a(sa(sv))",
-                    body,
-                },
-                Duration::from_secs(1),
-            )
-            .map_err(|e| match e {
-                CallError::Remote(Some(text)) => {
-                    [&b"StartTransientUnit call failed: "[..], &text].concat()
+        // systemd before 253 refuses OOMPolicy on a scope as an unknown property: then the call
+        // is made again without it.
+        let mut oom_policy = true;
+        let reply = loop {
+            let uuid = random_uuid().map_err(|e| fail("failed to generate uuid", e))?;
+            let body = transient_unit_body(
+                &scope_name(&uuid),
+                &format!("tmux child pane {pid} launched by process {parent_pid}"),
+                self.user_slice.as_deref().unwrap_or(b"app-tmux.slice"),
+                pid,
+                oom_policy,
+                self.unit.as_deref(),
+            );
+            let call = Call {
+                destination: "org.freedesktop.systemd1",
+                path: "/org/freedesktop/systemd1",
+                interface: "org.freedesktop.systemd1.Manager",
+                member: "StartTransientUnit",
+                signature: "ssa(sv)a(sa(sv))",
+                body,
+            };
+            match bus.call(&call, Duration::from_secs(1)) {
+                Ok(reply) => break reply,
+                Err(CallError::Remote { name, .. })
+                    if oom_policy && name == b"org.freedesktop.DBus.Error.PropertyReadOnly" =>
+                {
+                    oom_policy = false;
                 }
-                CallError::Remote(None) => {
-                    fail("StartTransientUnit call failed", Errno(::libc::EIO))
+                Err(CallError::Remote {
+                    text: Some(text), ..
+                }) => {
+                    return Err([&b"StartTransientUnit call failed: "[..], &text].concat());
                 }
-                CallError::Errno(e) => fail("StartTransientUnit call failed", e),
-            })?;
+                Err(CallError::Remote { text: None, .. }) => {
+                    return Err(fail("StartTransientUnit call failed", Errno(::libc::EIO)));
+                }
+                Err(CallError::Errno(e)) => return Err(fail("StartTransientUnit call failed", e)),
+            }
+        };
 
         // The job (an object path) of the reply.
         let parse_error = |e| fail("failed to parse method reply", e);
@@ -357,15 +368,16 @@ fn scope_name(id: &[u8; 16]) -> String {
     name + ".scope"
 }
 
-/// The body of `StartTransientUnit`, in the order of tmux 3.8: the name, the mode, the properties
-/// (`Description`, `SendSIGHUP`, `Slice`, `PIDs`, `CollectMode`, and `Before` and `PartOf` if the
-/// server has a unit) and the aux units, which are none.
+/// The body of `StartTransientUnit`, in the order of tmux: the name, the mode, the properties
+/// (`Description`, `SendSIGHUP`, `Slice`, `PIDs`, `OOMPolicy` if `oom_policy`, `CollectMode`, and
+/// `Before` and `PartOf` if the server has a unit) and the aux units, which are none.
 #[cfg(cgroups)]
 fn transient_unit_body(
     name: &str,
     description: &str,
     slice: &[u8],
     pid: u32,
+    oom_policy: bool,
     unit: Option<&[u8]>,
 ) -> Vec<u8> {
     // One property: the name, and the value as a variant (its type, then the value).
@@ -385,6 +397,11 @@ fn transient_unit_body(
         property(w, "SendSIGHUP", "b", |w| w.bool(true));
         property(w, "Slice", "s", |w| w.string(slice));
         property(w, "PIDs", "au", |w| w.array(4, |w| w.u32(pid)));
+        // A pane is a session like a login: when the OOM killer takes one process of it, the
+        // other processes stay (systemd takes "stop" for a scope).
+        if oom_policy {
+            property(w, "OOMPolicy", "s", |w| w.string(b"continue"));
+        }
         // Clean up the scope even if it fails.
         property(w, "CollectMode", "s", |w| w.string(b"inactive-or-failed"));
         // The scope is part of the unit of the server, and starts before it, so that systemd does
@@ -544,8 +561,8 @@ mod tests {
     #[test]
     fn the_call_that_makes_a_scope_has_the_properties_in_the_order_of_tmux() {
         use super::super::systemd_bus::Reader;
-        for unit in [Some(&b"u.service"[..]), None] {
-            let body = transient_unit_body("n.scope", "d", b"app.slice", 77, unit);
+        for (unit, oom_policy) in [(Some(&b"u.service"[..]), true), (None, false)] {
+            let body = transient_unit_body("n.scope", "d", b"app.slice", 77, oom_policy, unit);
             let mut r = Reader::new(&body);
             assert_eq!(r.string().unwrap(), b"n.scope");
             assert_eq!(r.string().unwrap(), b"fail");
@@ -559,6 +576,9 @@ mod tests {
                 (b"PIDs", b"au"),
                 (b"CollectMode", b"s"),
             ];
+            if oom_policy {
+                keys.insert(4, (b"OOMPolicy", b"s"));
+            }
             if unit.is_some() {
                 keys.extend([(&b"Before"[..], &b"as"[..]), (b"PartOf", b"as")]);
             }
@@ -573,6 +593,7 @@ mod tests {
                     (b"PIDs", _) => {
                         assert_eq!((r.u32().unwrap(), r.u32().unwrap()), (4, 77));
                     }
+                    (b"OOMPolicy", _) => assert_eq!(r.string().unwrap(), b"continue"),
                     (b"CollectMode", _) => assert_eq!(r.string().unwrap(), b"inactive-or-failed"),
                     _ => {
                         assert_eq!(r.u32().unwrap(), 4 + 9 + 1);

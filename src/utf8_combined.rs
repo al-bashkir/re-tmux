@@ -13,7 +13,161 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::{utf8_data, utf8_towc, wchar_t};
+use crate::{
+    UTF8_INDIC_CONSONANTS, UTF8_INDIC_EXTENDS, UTF8_INDIC_SPACING_MARKS, UTF8_SIZE,
+    unicode_cluster_width, utf8_data, utf8_get_cluster_width, utf8_in_ranges, utf8_next_codepoint,
+    utf8_read, utf8_towc, wchar_t,
+};
+
+fn is_indic_consonant(wc: wchar_t) -> bool {
+    utf8_in_ranges(wc, UTF8_INDIC_CONSONANTS)
+}
+
+/// Is this an Indic extend (`Indic_Conjunct_Break=Extend`)?
+fn is_indic_extend(wc: wchar_t) -> bool {
+    utf8_in_ranges(wc, UTF8_INDIC_EXTENDS)
+}
+
+fn is_indic_spacing_mark(wc: wchar_t) -> bool {
+    utf8_in_ranges(wc, UTF8_INDIC_SPACING_MARKS)
+}
+
+/// Is this an Indic linker (`Indic_Conjunct_Break=Linker`): the virama of Devanagari, Bengali,
+/// Gujarati, Oriya, Telugu or Malayalam?
+fn is_indic_linker(wc: wchar_t) -> bool {
+    matches!(wc, 0x094D | 0x09CD | 0x0ACD | 0x0B4D | 0x0C4D | 0x0D4D)
+}
+
+/// The first code point of the character if it is in U+0900 to U+0D7F.
+fn first_indic(ud: &utf8_data) -> Option<wchar_t> {
+    match ud.initialized_slice() {
+        [0xe0, 0xa4..=0xb5, _, ..] => utf8_next_codepoint(ud, &mut 0),
+        _ => None,
+    }
+}
+
+/// Does the character start with an Indic base character?
+fn is_indic_letter(ud: &utf8_data) -> bool {
+    first_indic(ud).is_some_and(|wc| {
+        !is_indic_linker(wc) && !is_indic_extend(wc) && !is_indic_spacing_mark(wc)
+    })
+}
+
+/// Is there a consonant and a linker in `last` before the consonant `wc` (UAX #29 rule `GB9c`)?
+fn is_indic_conjunct(last: &utf8_data, wc: wchar_t) -> bool {
+    let mut offset = 0;
+    if !is_indic_consonant(wc)
+        || !utf8_next_codepoint(last, &mut offset).is_some_and(is_indic_consonant)
+    {
+        return false;
+    }
+    let mut linked = false;
+    while offset < last.initialized_slice().len() {
+        let Some(wc) = utf8_next_codepoint(last, &mut offset) else {
+            return false;
+        };
+        if is_indic_consonant(wc) {
+            if !linked {
+                return false;
+            }
+            linked = false;
+        } else if is_indic_linker(wc) {
+            linked = true;
+        } else if !is_indic_extend(wc) {
+            return false;
+        }
+    }
+    linked
+}
+
+/// Could this character start an Indic cluster?
+pub fn utf8_starts_cluster(ud: &utf8_data) -> bool {
+    utf8_get_cluster_width() != unicode_cluster_width::UNICODE_CLUSTER_SEPARATE
+        && is_indic_letter(ud)
+}
+
+/// Join the next character `ud` to the cell `last`? The first code point of `ud` decides. Gives the
+/// width of the joined cell.
+pub fn utf8_join(last: &utf8_data, ud: &utf8_data) -> Option<u8> {
+    let mode = utf8_get_cluster_width();
+    if mode == unicode_cluster_width::UNICODE_CLUSTER_SEPARATE {
+        return None;
+    }
+    let wc = first_indic(ud)?;
+    if !is_indic_conjunct(last, wc) && !(is_indic_spacing_mark(wc) && is_indic_letter(last)) {
+        return None;
+    }
+    let wide = mode == unicode_cluster_width::UNICODE_CLUSTER_WIDE;
+    Some(if last.width == 1 && wide {
+        2
+    } else {
+        last.width
+    })
+}
+
+/// How many of the items share the first cell, and the width of that cell. No item of no size is
+/// taken.
+pub fn utf8_cellwidth(items: &[utf8_data]) -> (usize, u32) {
+    let Some(&first) = items.first().filter(|ud| ud.size != 0) else {
+        return (0, 0);
+    };
+    let mut cell = first;
+    if items.len() == 1 || !utf8_starts_cluster(&cell) {
+        return (1, u32::from(cell.width));
+    }
+    let mut width = cell.width;
+    let mut used = 1;
+    while let Some(next) = items.get(used).filter(|ud| ud.size != 0) {
+        let (start, size) = (usize::from(cell.size), usize::from(next.size));
+        if start + size > UTF8_SIZE {
+            break;
+        }
+        match utf8_join(&cell, next) {
+            Some(joined) => width = joined,
+            None if next.width != 0 || utf8_is_vs(next) => break,
+            None => (),
+        }
+        cell.data[start..start + size].copy_from_slice(next.initialized_slice());
+        cell.size += next.size;
+        cell.have = cell.size;
+        cell.width = width;
+        used += 1;
+    }
+    (used, u32::from(width))
+}
+
+/// Add to `ud` the characters at the start of `s` that share its cell. Gives the bytes of `s` that
+/// are used: they are more than the bytes added if a character of no width does not fit.
+pub fn utf8_join_cluster(ud: &mut utf8_data, s: &[u8]) -> usize {
+    if !utf8_starts_cluster(ud) {
+        return 0;
+    }
+    let mut used = 0;
+    let mut at = 0;
+    while let Some((next, len)) = utf8_read(s.get(at..).unwrap_or_default()) {
+        at += len;
+        let joined = utf8_join(ud, &next);
+        let width = match joined {
+            Some(width) => width,
+            None if next.width != 0 || utf8_is_vs(&next) => break,
+            None => ud.width,
+        };
+        let (start, size) = (usize::from(ud.size), usize::from(next.size));
+        if start + size > UTF8_SIZE {
+            if joined.is_some() {
+                break;
+            }
+            used = at;
+            continue;
+        }
+        ud.data[start..start + size].copy_from_slice(next.initialized_slice());
+        ud.size += next.size;
+        ud.have = ud.size;
+        ud.width = width;
+        used = at;
+    }
+    used
+}
 
 /// Does the character end with a zero width joiner (U+200D)?
 pub fn utf8_has_zwj(ud: &utf8_data) -> bool {
@@ -42,33 +196,47 @@ fn should_combine(with: wchar_t, add: wchar_t) -> bool {
         return true;
     }
 
-    // Emoji skin tone modifiers.
-    matches!(add, 0x1F44B..=0x1F450
-        | 0x1F466..=0x1F469
-        | 0x1F46E
-        | 0x1F470..=0x1F478
+    // Emoji modifier bases, with a skin tone modifier.
+    matches!(add, 0x261D
+        | 0x26F9
+        | 0x270A..=0x270D
+        | 0x1F385
+        | 0x1F3C2..=0x1F3C4
+        | 0x1F3C7
+        | 0x1F3CA..=0x1F3CC
+        | 0x1F442..=0x1F443
+        | 0x1F446..=0x1F450
+        | 0x1F466..=0x1F478
         | 0x1F47C
         | 0x1F481..=0x1F483
         | 0x1F485..=0x1F487
+        | 0x1F48F
+        | 0x1F491
         | 0x1F4AA
-        | 0x1F575
+        | 0x1F574..=0x1F575
         | 0x1F57A
         | 0x1F590
-        | 0x1F595
-        | 0x1F596
+        | 0x1F595..=0x1F596
         | 0x1F645..=0x1F647
         | 0x1F64B..=0x1F64F
+        | 0x1F6A3
         | 0x1F6B4..=0x1F6B6
+        | 0x1F6C0
+        | 0x1F6CC
+        | 0x1F90C
+        | 0x1F90F
+        | 0x1F918..=0x1F91F
         | 0x1F926
-        | 0x1F937..=0x1F939
-        | 0x1F93D
-        | 0x1F93E
-        | 0x1F9B5
-        | 0x1F9B6
-        | 0x1F9B8
-        | 0x1F9B9
+        | 0x1F930..=0x1F939
+        | 0x1F93C..=0x1F93E
+        | 0x1F977
+        | 0x1F9B5..=0x1F9B6
+        | 0x1F9B8..=0x1F9B9
+        | 0x1F9BB
         | 0x1F9CD..=0x1F9CF
-        | 0x1F9D1..=0x1F9DF)
+        | 0x1F9D1..=0x1F9DD
+        | 0x1FAC3..=0x1FAC5
+        | 0x1FAF0..=0x1FAFA)
         && matches!(with, 0x1F3FB..=0x1F3FF)
 }
 
@@ -81,6 +249,11 @@ fn utf8_regional_count(data: &[u8]) -> usize {
 
 /// Should these two characters combine?
 pub fn utf8_should_combine(with: &utf8_data, add: &utf8_data) -> bool {
+    // Only a regional indicator or a skin tone modifier can match: check the bytes before the
+    // conversion.
+    if !matches!(with.initialized_slice(), [0xf0, 0x9f, 0x87 | 0x8f, _, ..]) {
+        return false;
+    }
     let Some(w) = utf8_towc(with) else {
         return false;
     };
@@ -226,10 +399,11 @@ mod tests {
     fn skin_tone_follows_the_tone_as_with() {
         // As in upstream at this commit: "with" is the tone and "add" the base.
         assert!(should_combine(0x1F3FB, 0x1F44D));
-        assert!(should_combine(0x1F3FF, 0x1F9DF));
+        assert!(should_combine(0x1F3FF, 0x1F9DD));
+        assert!(!should_combine(0x1F3FF, 0x1F9DF));
         assert!(!should_combine(0x1F3FA, 0x1F44D));
         assert!(!should_combine(0x1F400, 0x1F44D));
-        assert!(!should_combine(0x1F3FB, 0x1F44A));
+        assert!(!should_combine(0x1F3FB, 0x1F451));
         assert!(!should_combine(0x1F44D, 0x1F3FB));
         // U+1F483 takes a tone since upstream 1f2210a3; U+1F484 does not.
         assert!(should_combine(0x1F3FC, 0x1F483));
@@ -342,6 +516,29 @@ mod tests {
             hanguljamo_check_state(&cho, &a),
             HANGULJAMO_STATE_NOT_HANGULJAMO
         );
+    }
+
+    /// A variation selector ends the cluster in a text and in a prompt, whatever its width is.
+    /// Another character of no width joins.
+    #[test]
+    fn a_variation_selector_does_not_join_a_cluster() {
+        crate::libc::set_utf8_locale();
+        crate::utf8_update_width_cache(&[], false, unicode_cluster_width::UNICODE_CLUSTER_WIDE);
+        let ka = utf8_data::new(*"\u{915}".as_bytes().first_chunk::<3>().unwrap(), 3, 3, 1);
+        let nukta = utf8_data::new(*"\u{93c}".as_bytes().first_chunk::<3>().unwrap(), 3, 3, 0);
+        for width in [0, 1] {
+            let vs = utf8_data::new(*b"\xef\xb8\x8f", 3, 3, width);
+            assert_eq!(utf8_cellwidth(&[ka, vs]), (1, 1), "width {width}");
+            assert_eq!(utf8_cellwidth(&[ka, nukta, vs]), (2, 1), "width {width}");
+        }
+        let mut cell = ka;
+        assert_eq!(utf8_join_cluster(&mut cell, "\u{fe0f}".as_bytes()), 0);
+        let mut cell = ka;
+        assert_eq!(
+            utf8_join_cluster(&mut cell, "\u{93c}\u{fe0f}".as_bytes()),
+            3
+        );
+        assert_eq!(cell.initialized_slice(), "\u{915}\u{93c}".as_bytes());
     }
 
     #[test]

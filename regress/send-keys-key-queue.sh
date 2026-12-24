@@ -40,6 +40,14 @@ chk 'F5 F6' abz
 chk 'F6 F5 F6' babz
 chk '-N 2 F5 F6' ababz
 
+# A key sent to the client that has no binding goes to the pane.
+$TMUX respawn-pane -k cat || exit 1
+sleep 0.5
+$TMUX send-keys -K -c "$C" q Up C-a Enter || fail "send-keys to the pane failed"
+sleep 0.5
+got=$($TMUX capture-pane -p | sed -n 1p)
+[ "$got" = 'q^[[A^A' ] || fail "send-keys -K: the pane has '$got', want 'q^[[A^A'"
+
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null
 exit 0

@@ -1,9 +1,9 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: an age that is too big wraps there.
 
 # The age of pause-after is a number of seconds that the server keeps in
 # milliseconds in an unsigned int. A number of seconds that is too big for it
-# wraps, as it does in tmux 3.8, and the server goes on: 4294968 seconds is
-# 4294968000 milliseconds, which is 704 after the wrap, and shows as 0 seconds.
+# is not taken, and the server goes on: 4294968 seconds does not fit.
 
 PATH=/bin:/usr/bin
 LC_ALL=C.UTF-8
@@ -60,8 +60,8 @@ check()
 
 check "in range" "pause-after=4294967" \
 	"attached,focused,control-mode,pause-after=4294967,UTF-8"
-check "wrapped" "pause-after=4294968" \
-	"attached,focused,control-mode,pause-after=0,UTF-8"
+check "too big" "pause-after=4294968" \
+	"attached,focused,control-mode,UTF-8"
 
 $TMUX has-session -t t || fail "the server has gone"
 exit 0

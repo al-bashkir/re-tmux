@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: a search that finds nothing is still present.
+
 # A search of copy mode ignores the case only if no byte of the search string
 # is an ASCII upper case letter and no byte is 0x80 or more. The rule follows
 # the tmux 3.8 binary on x86_64: window_copy_is_lowercase compares a signed
@@ -69,18 +71,18 @@ check()
 
 for cmd in search-forward-text search-forward; do
 	check "$cmd upper case pane" 1:0:1 $cmd 'XAB' 'ab'
-	check "$cmd upper case pane and e acute" 0:0:0 $cmd 'XAB\303\251' 'ab\303\251'
-	check "$cmd upper case pane and 200" 0:0:0 $cmd 'XAB\200' 'ab\200'
+	check "$cmd upper case pane and e acute" 0:0:1 $cmd 'XAB\303\251' 'ab\303\251'
+	check "$cmd upper case pane and 200" 0:0:1 $cmd 'XAB\200' 'ab\200'
 	check "$cmd lower case pane and e acute" 1:0:1 $cmd 'Xab\303\251' 'ab\303\251'
 done
 for cmd in search-backward-text search-backward; do
 	check "$cmd upper case pane" 1:0:1 $cmd 'XAB' 'ab'
-	check "$cmd upper case pane and e acute" 0:0:0 $cmd 'XAB\303\251' 'ab\303\251'
-	check "$cmd upper case pane and 200" 0:0:0 $cmd 'XAB\200' 'ab\200'
+	check "$cmd upper case pane and e acute" 0:0:1 $cmd 'XAB\303\251' 'ab\303\251'
+	check "$cmd upper case pane and 200" 0:0:1 $cmd 'XAB\200' 'ab\200'
 	check "$cmd lower case pane and e acute" 1:0:1 $cmd 'Xab\303\251' 'ab\303\251'
 done
 # An upper case letter in the search string makes it case sensitive too.
-check "upper case search" 0:0:0 search-forward-text 'Xab' 'AB'
+check "upper case search" 0:0:1 search-forward-text 'Xab' 'AB'
 
 stop_server $TMUX || fail "the server does not stop"
 exit 0

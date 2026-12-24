@@ -1,11 +1,12 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: there the common start can end inside a UTF-8 character.
 
 # Tab completion of a command in a prompt works on the bytes of the word and
 # of the command aliases, also when they are not valid UTF-8 (here 0x80, 0xe9
 # and the lead byte 0xc3 of a character that is cut): a word matches an alias
 # with the same bytes, the completion has the bytes of the alias, and the
-# common start of two aliases is cut as bytes. The text of the prompt reaches
-# the command as %1.
+# common start of two aliases ends at a whole UTF-8 character. The text of the
+# prompt reaches the command as %1.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -81,7 +82,7 @@ t "typed word, alias with a byte" "" z 'z\200y'
 t "word with a byte, alias with the byte" 'z\200' "" 'z\200y'
 t "word that ends in a lead byte" 'q\351' "" 'q\351z'
 t "common start of two aliases" "" xb 'xb\200'
-t "common start ends in a character" "" xa 'xa-\303'
+t "common start ends in a character" "" xa 'xa-'
 
 $TMUX display -p alive >/dev/null 2>&1 || fail "the server exited"
 $TMUX kill-server 2>/dev/null

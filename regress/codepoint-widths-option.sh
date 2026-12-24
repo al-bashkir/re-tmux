@@ -13,11 +13,11 @@ $TMUX kill-server 2>/dev/null
 
 $TMUX new -d -x40 -y10 cat || exit 1
 $TMUX set -g @greek 'αβγδ' || exit 1
-$TMUX set -g @hand '☝' || exit 1
+$TMUX set -g @hand '✊' || exit 1
 width() { $TMUX display -p "#{w:@$1}"; }
 
 [ "$(width greek)" = 4 ] || { echo "default greek: $(width greek)"; exit 1; }
-# U+261D is wide in the default list.
+# U+270A is wide in the default list.
 [ "$(width hand)" = 2 ] || { echo "default hand: $(width hand)"; exit 1; }
 
 # A character and a U+ number.
@@ -29,7 +29,7 @@ $TMUX set -ag codepoint-widths 'U+03b3=0' || exit 1
 [ "$(width greek)" = 5 ] || { echo "zero: $(width greek)"; exit 1; }
 
 # An entry overrides a default one.
-$TMUX set -ag codepoint-widths 'U+261D=1' || exit 1
+$TMUX set -ag codepoint-widths 'U+270A=1' || exit 1
 [ "$(width hand)" = 1 ] || { echo "default override: $(width hand)"; exit 1; }
 
 # A range: U+hex-U+hex.

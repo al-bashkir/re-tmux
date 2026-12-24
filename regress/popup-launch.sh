@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: display-popup is a pane after tmux 3.8, so its error names pane-border-lines.
+#
 # display-popup: what the popup runs and how it is shown. A command in one
 # string or in arguments, -e sets variables, -d sets the directory (it is
 # expanded), -T gives the title (it is expanded), -E closes the popup when the
@@ -138,7 +140,7 @@ gone "-EE 0"
 
 # Errors.
 out=$($TMUX display-popup -c "$C" -b nonsense 'sleep 100' 2>&1) && fail "-b nonsense: no error"
-want "-b nonsense" "$out" "popup-border-lines unknown value: nonsense"
+want "-b nonsense" "$out" "pane-border-lines unknown value: nonsense"
 $TMUX2 kill-server
 
 exit 0

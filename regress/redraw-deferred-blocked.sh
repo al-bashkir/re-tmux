@@ -36,18 +36,22 @@ sleep 1
 outer=$($TMUX2 display -p '#{pid}')
 [ -n "$outer" ] || fail "no outer pid"
 
-# Stop the outer server and write much to the pane, to the screen and in the history.
+# Stop the outer server while the pane writes. The client is blocked when the outer server reads
+# again, and only as long as the pane still writes, so the pane does not stop.
 kill -STOP "$outer" || fail "kill -STOP"
-$TMUX respawn-pane -k -t main:0.0 'seq 1 200000 | while read n; do printf "line %d abcdefghijklmnopqrstuvwxyz\\r\\n" $n; done; sleep 100' || fail "respawn-pane"
-sleep 5
+$TMUX respawn-pane -k -t main:0.0 'while :; do printf "line abcdefghijklmnopqrstuvwxyz\\r\\n"; done' || fail "respawn-pane"
+sleep 2
 kill -CONT "$outer" || fail "kill -CONT"
 outer=
-sleep 2
 
 log=$(ls "$DIR"/tmux-server-*.log 2>/dev/null | head -n 1)
 [ -n "$log" ] || fail "no server log"
-grep -q "redraw deferred" "$log" || fail "no deferred redraw at all"
-grep -q "redraw deferred (blocked)" "$log" || fail "no 'redraw deferred (blocked)' in the log"
+i=0
+until grep -q "redraw deferred (blocked)" "$log"; do
+	i=$((i + 1))
+	[ $i -lt 20 ] || fail "no 'redraw deferred (blocked)' in the log"
+	sleep 0.2
+done
 
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null

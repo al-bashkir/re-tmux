@@ -164,29 +164,21 @@ impl LayoutTree {
         let available: u32 = self.resize_check(lc, type_, env);
 
         // Work out the minimum size of this cell and the new size
-        // proportionate to the previous size.
-        let mut min: u32 = (PANE_MINIMUM + 1) * (count_left - 1);
-        let mut new_size: u32 = if type_ == layout_type::LAYOUT_LEFTRIGHT {
-            if g.sx - available > min {
-                min = g.sx - available;
-            }
-            (g.sx * size) / previous
+        // proportionate to the previous size. The C sums are unsigned: cells that are smaller
+        // than their borders make them wrap.
+        let old = if type_ == layout_type::LAYOUT_LEFTRIGHT {
+            g.sx
         } else {
-            if g.sy - available > min {
-                min = g.sy - available;
-            }
-            (g.sy * size) / previous
+            g.sy
         };
+        let min = ((PANE_MINIMUM + 1) * (count_left - 1)).max(old.wrapping_sub(available));
+        let new_size = old.wrapping_mul(size).checked_div(previous).unwrap_or(0);
 
         // Check against the maximum and minimum size.
-        let max: u32 = size_left - min;
-        if new_size > max {
-            new_size = max;
-        }
-        if new_size < PANE_MINIMUM {
-            new_size = PANE_MINIMUM;
-        }
+        let max: u32 = size_left.wrapping_sub(min);
         new_size
+            .min(max)
+            .max(self.cell_minimum(lc, self.root(), type_, env))
     }
 
     /// Check if the cell and all its children can be resized to a specific size.
@@ -203,7 +195,7 @@ impl LayoutTree {
 
         // Cells with no children must just be bigger than minimum
         if cell.type_ == layout_type::LAYOUT_WINDOWPANE {
-            return size >= PANE_MINIMUM as i32;
+            return size >= self.cell_minimum(lc, self.root(), type_, env) as i32;
         }
         let mut available = size as u32;
 
@@ -274,6 +266,7 @@ impl LayoutTree {
         }
         // The cell itself does not change in the loops: only the cells below it.
         let (type_, g, n) = (cell.type_, cell.g, cell.cells.len());
+        self.next_generation(lc);
 
         // What is the current size used?
         let mut count: u32 = 0;
@@ -295,7 +288,10 @@ impl LayoutTree {
                 previous += child.g.sy;
             }
         }
-        previous = previous.wrapping_add(count.wrapping_sub(1));
+        if count == 0 {
+            return;
+        }
+        previous = previous.wrapping_add(count - 1);
 
         // And how much is available?
         let mut available: u32 = 0;
@@ -362,6 +358,10 @@ impl LayoutTree {
         }
 
         // Insert the old cell.
+        if let Some(parent) = parent {
+            self.next_generation(parent);
+        }
+        self.forget_saved(lc);
         self.set_parent(lc, Some(lcparent));
         self.insert_head(lcparent, lc);
 
@@ -380,19 +380,31 @@ impl LayoutTree {
             fatalx("floating cells cannot be split");
         }
 
+        let borders = self.separate_borders(self.root(), lc, type_, env);
+        // With separate borders: two panes, the line between them, one more border and the
+        // borders of the cell.
+        let separate = (PANE_MINIMUM * 2 + 2).wrapping_add(borders);
+
         match type_ {
             layout_type::LAYOUT_LEFTRIGHT => {
-                let minimum = if env.sb_always {
-                    (PANE_MINIMUM * 2)
-                        .wrapping_add(env.sb_width)
-                        .wrapping_add(env.sb_pad)
+                let scrollbar = env.sb_width.wrapping_add(env.sb_pad);
+                let minimum = if borders != 0 {
+                    if env.sb_always {
+                        separate.wrapping_add(scrollbar.wrapping_mul(2))
+                    } else {
+                        separate
+                    }
+                } else if env.sb_always {
+                    (PANE_MINIMUM * 2).wrapping_add(scrollbar)
                 } else {
                     PANE_MINIMUM * 2 + 1
                 };
                 sx >= minimum
             }
             layout_type::LAYOUT_TOPBOTTOM => {
-                let minimum = if self.add_horizontal_border(self.root(), lc, env.status) {
+                let minimum = if borders != 0 {
+                    separate
+                } else if self.add_horizontal_border(self.root(), lc, env.status) {
                     PANE_MINIMUM * 2 + 2
                 } else {
                     PANE_MINIMUM * 2 + 1
@@ -412,6 +424,7 @@ impl LayoutTree {
         size: i32,
         before: bool,
         type_: layout_type,
+        env: &LayoutEnv,
     ) -> (u32, u32, u32) {
         let ss = self.get(lc).map_or(0, |cell| {
             if type_ == layout_type::LAYOUT_LEFTRIGHT {
@@ -429,10 +442,27 @@ impl LayoutTree {
         } else {
             size as u32
         };
-        if s2 < PANE_MINIMUM {
-            s2 = PANE_MINIMUM;
-        } else if s2 > ss.saturating_sub(2) {
-            s2 = ss.saturating_sub(2);
+        let (mut min1, mut min2) = (PANE_MINIMUM, PANE_MINIMUM);
+        let borders = self.separate_borders(self.root(), lc, type_, env);
+        if borders != 0 {
+            if type_ == layout_type::LAYOUT_LEFTRIGHT && env.sb_always {
+                let room = env.scrollbar_room(self.get(lc).and_then(|c| c.wp));
+                min1 = min1.wrapping_add(room);
+                min2 = min2.wrapping_add(room);
+            }
+            // The size of -l is the size inside the borders.
+            min1 = min1.wrapping_add(1);
+            min2 = min2.wrapping_add(borders);
+            if size >= 0 && before {
+                s2 = ss.wrapping_sub(size as u32).wrapping_sub(2);
+            } else if size >= 0 {
+                s2 = (size as u32).wrapping_add(borders);
+            }
+        }
+        if s2 < min2 {
+            s2 = min2;
+        } else if let Some(max) = ss.checked_sub(min1.wrapping_add(1)) {
+            s2 = s2.min(max);
         }
         let s1 = ss.saturating_sub(1).saturating_sub(s2);
 
@@ -469,7 +499,7 @@ impl LayoutTree {
 
         // Calculate new cell sizes. size is the target size or -1 for middle
         // split, size1 is the size of the top/left and size2 the bottom/right.
-        let (size1, size2, saved_size) = self.split_sizes(lc, size, before, type_);
+        let (size1, size2, saved_size) = self.split_sizes(lc, size, before, type_, env);
 
         // Which size are we using?
         let new_size = if before { size2 } else { size1 };
@@ -571,8 +601,13 @@ impl LayoutTree {
         Some(lcnew)
     }
 
-    /// Remove a cell from the tiled layout by giving the space of the cell to the nearest
-    /// neighbour. Return false for a floating cell.
+    /// The generation of a cell.
+    fn generation_of(&self, id: LayoutCellId) -> u32 {
+        self.get(id).map_or(0, |c| c.generation)
+    }
+
+    /// Save the tiled geometry of a cell and give its space to the nearest neighbour. Return
+    /// false for a floating cell.
     pub fn remove_cell_tile(&mut self, lc: LayoutCellId, env: &LayoutEnv) -> bool {
         let Some(cell) = self.get(lc) else {
             return false;
@@ -580,7 +615,14 @@ impl LayoutTree {
         if cell.flags & LAYOUT_CELL_FLOATING != 0 {
             return false;
         }
-        let (g, parent) = (cell.g, cell.parent);
+        let (g, parent, generation) = (cell.g, cell.parent, cell.generation);
+        let previous = parent.map(|p| self.generation_of(p));
+        if let Some(c) = self.get_mut(lc) {
+            c.saved.g = g;
+            if let Some(previous) = previous {
+                c.saved.previous = previous;
+            }
+        }
 
         match self.neighbour(lc) {
             None => {
@@ -589,11 +631,7 @@ impl LayoutTree {
                 }
             }
             Some(lcneighbour) => {
-                let type_ = self
-                    .get(lcneighbour)
-                    .and_then(|n| n.parent)
-                    .and_then(|p| self.get(p))
-                    .map(|p| p.type_);
+                let type_ = parent.and_then(|p| self.get(p)).map(|p| p.type_);
                 if let Some(type_) = type_ {
                     // Adding the size of the layout cell plus its border to the neighbour.
                     let change = if type_ == layout_type::LAYOUT_TOPBOTTOM {
@@ -608,15 +646,50 @@ impl LayoutTree {
 
         // Zeroing out the cell geometry until the cell is retiled unless this is the top level
         // node.
-        if parent.is_some() {
+        if let Some(parent) = parent {
             self.set_size(lc, 0, 0, 0, 0);
+            let parent_generation = self.generation_of(parent);
+            if let Some(c) = self.get_mut(lc) {
+                c.generation = generation;
+                c.saved.generation = parent_generation;
+            }
         }
         true
     }
 
-    /// Insert a cell back into the tiled layout by taking half the space from its nearest
-    /// neighbour. `wsize` is the size of the window. `scrollbar` gives the width and the padding
-    /// of the scrollbar of a pane. Return false if the cell is tiled already or there is no space.
+    /// Grow a tiled cell by `needed`, taking from its siblings and those of its parents before the
+    /// root grows. Return true if the root grew.
+    fn grow_cell(
+        &mut self,
+        lc: LayoutCellId,
+        type_: layout_type,
+        mut needed: u32,
+        env: &LayoutEnv,
+    ) -> bool {
+        let mut grew = false;
+        while needed != 0 {
+            let Some(parent) = self.get(lc).and_then(|c| c.parent) else {
+                self.resize_adjust(lc, type_, needed as i32, env);
+                return true;
+            };
+            if self.get(parent).is_some_and(|p| p.type_ == type_) {
+                let change = self.resize_pane_grow(lc, type_, needed as i32, true, env);
+                if change != 0 {
+                    needed = needed.saturating_sub(change as u32);
+                    continue;
+                }
+            }
+            let before = self.size_of(lc, type_);
+            grew |= self.grow_cell(parent, type_, needed, env);
+            needed = needed.saturating_sub(self.size_of(lc, type_).saturating_sub(before));
+        }
+        grew
+    }
+
+    /// Put a cell back into the tiled layout: at its saved place if nothing changed, else by
+    /// taking half the space from its nearest neighbour, which grows first if it is too small.
+    /// `wsize` is the size of the window. `scrollbar` gives the width and the padding of the
+    /// scrollbar of a pane. Return true if the root grew.
     pub fn insert_cell_tile(
         &mut self,
         lc: LayoutCellId,
@@ -631,15 +704,21 @@ impl LayoutTree {
             return false;
         }
 
-        let Some(lcparent) = cell.parent else {
+        let (parent, generation, saved) = (cell.parent, cell.generation, cell.saved);
+        let Some(lcparent) = parent else {
             // Only pane in the layout.
+            self.set_floating(lc, false);
             self.set_size(lc, wsize.0, wsize.1, 0, 0);
-            return true;
-        };
-
-        let Some(mut type_) = self.get(lcparent).map(|p| p.type_) else {
+            self.forget_saved(lc);
             return false;
         };
+
+        let Some(type_) = self.get(lcparent).map(|p| p.type_) else {
+            return false;
+        };
+        let mut changed =
+            saved.g.sx == u32::MAX || saved.generation != self.generation_of(lcparent);
+        let mut grew = false;
         if let Some(lcneighbour) = self.neighbour(lc) {
             // If the neighbour is a node, a tiled child in the subtree of the neighbour is needed
             // to check for space.
@@ -656,40 +735,67 @@ impl LayoutTree {
             let split_env = LayoutEnv {
                 sb_width,
                 sb_pad,
-                ..*env
+                ..env.clone()
             };
-            if !self.split_check_space(lcneighbour, type_, &split_env) {
-                return false;
+            while !env.separate && !self.split_check_space(lcneighbour, type_, &split_env) {
+                grew |= self.grow_cell(lcneighbour, type_, 1, env);
             }
-            let (size1, size2, _) = self.split_sizes(lcneighbour, -1, false, type_);
-            self.resize_set_size(lc, type_, size1, env);
-            self.resize_set_size(lcneighbour, type_, size2, env);
-        } else {
-            // This will become the only visible cell in the parent. Tile the parent, then set the
-            // child's 'split' size.
-            self.insert_cell_tile(lcparent, env, wsize, scrollbar);
-            let g = self.get(lcparent).map_or(layout_geometry_init(), |p| p.g);
-            let size1 = if type_ == layout_type::LAYOUT_LEFTRIGHT {
-                g.sx
+            let mut size = if type_ == layout_type::LAYOUT_LEFTRIGHT {
+                saved.g.sx
             } else {
-                g.sy
+                saved.g.sy
             };
-            self.resize_set_size(lc, type_, size1, env);
-        }
-
-        // Setting opposite of the 'split' size to that of the parent.
-        let g = self.get(lcparent).map_or(layout_geometry_init(), |p| p.g);
-        let parent_type = self.get(lcparent).map_or(type_, |p| p.type_);
-        let size1 = if parent_type == layout_type::LAYOUT_LEFTRIGHT {
-            type_ = layout_type::LAYOUT_TOPBOTTOM;
-            g.sy
+            let minimum = self.pane_minimum(lc, self.root(), type_, env);
+            let mut available = self.resize_check(lcneighbour, type_, env);
+            if env.separate {
+                // Fit both panes with their borders and scrollbars.
+                if changed {
+                    size = self.size_of(lcneighbour, type_) / 2;
+                }
+                if size < available {
+                    available = size + 1;
+                }
+                self.resize_adjust(lcneighbour, type_, (available as i32).wrapping_neg(), env);
+            } else if changed || size < minimum || size >= available {
+                let (size1, size2, _) = self.split_sizes(lcneighbour, -1, false, type_, env);
+                size = size1;
+                self.resize_set_size(lcneighbour, type_, size2, env);
+                changed = true;
+            } else {
+                self.resize_adjust(lcneighbour, type_, (size as i32 + 1).wrapping_neg(), env);
+            }
+            let g = self.get(lcparent).map_or(layout_geometry_init(), |p| p.g);
+            if type_ == layout_type::LAYOUT_LEFTRIGHT {
+                self.set_size(lc, size, g.sy, 0, 0);
+            } else {
+                self.set_size(lc, g.sx, size, 0, 0);
+            }
         } else {
-            type_ = layout_type::LAYOUT_LEFTRIGHT;
-            g.sx
-        };
-        self.resize_set_size(lc, type_, size1, env);
+            // This will become the only visible cell in the parent. Tile the parent, then take its
+            // size.
+            grew |= self.insert_cell_tile(lcparent, env, wsize, scrollbar);
+            let g = self.get(lcparent).map_or(layout_geometry_init(), |p| p.g);
+            self.set_size(lc, g.sx, g.sy, 0, 0);
+        }
+        self.set_floating(lc, false);
 
-        true
+        if changed {
+            self.next_generation(lcparent);
+        } else {
+            // The split of a node that has its old size again did not change.
+            let same = self.get(lc).is_some_and(|c| {
+                (c.type_ == layout_type::LAYOUT_LEFTRIGHT && c.g.sx == saved.g.sx)
+                    || (c.type_ == layout_type::LAYOUT_TOPBOTTOM && c.g.sy == saved.g.sy)
+            });
+            if same && let Some(c) = self.get_mut(lc) {
+                c.generation = generation;
+            }
+            if let Some(p) = self.get_mut(lcparent) {
+                p.generation = saved.previous;
+            }
+        }
+        self.forget_saved(lc);
+        grew
     }
 
     /// Destroy a cell and redistribute the space (C `layout_destroy_cell`). `root` is the root of
@@ -718,6 +824,9 @@ impl LayoutTree {
             return;
         };
 
+        if tiled || self.has_tiled_child(lc) {
+            self.next_generation(lcparent);
+        }
         if !tiled {
             self.remove_from(lcparent, lc);
             self.free_cell(lc, false, panes);
@@ -755,6 +864,7 @@ impl LayoutTree {
         {
             self.remove_from(lcparent, lc);
 
+            self.forget_saved(lc);
             self.set_parent(lc, grandparent);
             match grandparent {
                 None => {
@@ -773,87 +883,74 @@ impl LayoutTree {
         }
     }
 
+    /// The smallest size of a cell that is spread; from top to bottom it counts the status line.
+    fn spread_minimum(&self, lc: LayoutCellId, type_: layout_type, env: &LayoutEnv) -> u32 {
+        if env.separate {
+            return self.tree_minimum(lc, self.root(), type_, env);
+        }
+        if type_ == layout_type::LAYOUT_LEFTRIGHT {
+            return PANE_MINIMUM;
+        }
+        self.pane_minimum(lc, self.root(), type_, env)
+    }
+
     /// Spread cells evenly within a parent cell. Return true if a cell changed its size.
     pub fn spread_cell(&mut self, parent: LayoutCellId, env: &LayoutEnv) -> bool {
         let Some(cell) = self.get(parent) else {
             return false;
         };
-        let (type_, g, n) = (cell.type_, cell.g, cell.cells.len());
-
-        // Count number of tiled cells
-        let number = cell
+        let (type_, g) = (cell.type_, cell.g);
+        let cells: Vec<LayoutCellId> = cell
             .cells
             .iter()
-            .filter(|child| self.is_tiled(child.id))
-            .count() as u32;
+            .map(|child| child.id)
+            .filter(|&child| self.takes_part(child))
+            .collect();
+        let number = cells.len() as u32;
         if number <= 1 {
             return false;
         }
 
-        // Calculate available size
         let size = match type_ {
             layout_type::LAYOUT_LEFTRIGHT => g.sx,
-            layout_type::LAYOUT_TOPBOTTOM => {
-                if self.add_horizontal_border(self.root(), parent, env.status) {
-                    g.sy - 1
-                } else {
-                    g.sy
-                }
-            }
+            layout_type::LAYOUT_TOPBOTTOM => g.sy,
             _ => return false,
         };
-
         if size < number - 1 {
             return false;
         }
 
-        let each = (size - (number - 1)) / number;
-        if each == 0 {
+        // Keep every cell at its smallest size, then share the space that is left.
+        let available = size - (number - 1);
+        let total: u32 = cells
+            .iter()
+            .map(|&lc| self.spread_minimum(lc, type_, env))
+            .fold(0, u32::wrapping_add);
+        if available < total {
             return false;
         }
-        // Remaining space after assigning that which can be evenly distributed.
-        // (C relies on unsigned wrap here: the first subtraction can go below zero.)
-        let mut remainder = size.wrapping_sub(number * (each + 1)).wrapping_add(1);
+        let extra = (available - total) / number;
+        let mut remainder = (available - total) % number;
 
         let mut changed = false;
-        for i in 0..n {
-            let Some(lc) = self.child_at(parent, i) else {
-                break;
-            };
-            if !self.is_tiled(lc) {
-                continue;
-            }
+        for lc in cells {
+            let minimum = self.spread_minimum(lc, type_, env);
             let Some(lcg) = self.get(lc).map(|c| c.g) else {
                 continue;
             };
-            let change = match type_ {
-                layout_type::LAYOUT_LEFTRIGHT => {
-                    let mut change = each as i32 - lcg.sx as i32;
-                    if remainder > 0 {
-                        change += 1;
-                        remainder -= 1;
-                    }
-                    self.resize_adjust(lc, layout_type::LAYOUT_LEFTRIGHT, change, env);
-                    change
-                }
-                layout_type::LAYOUT_TOPBOTTOM => {
-                    let mut this = if self.add_horizontal_border(self.root(), lc, env.status) {
-                        each + 1
-                    } else {
-                        each
-                    };
-                    if remainder > 0 {
-                        this += 1;
-                        remainder -= 1;
-                    }
-                    let change = this as i32 - lcg.sy as i32;
-                    self.resize_adjust(lc, layout_type::LAYOUT_TOPBOTTOM, change, env);
-                    change
-                }
-                _ => 0,
+            let mut this = minimum + extra;
+            if remainder > 0 {
+                this += 1;
+                remainder -= 1;
+            }
+            let old = if type_ == layout_type::LAYOUT_LEFTRIGHT {
+                lcg.sx
+            } else {
+                lcg.sy
             };
-
+            let change = this.wrapping_sub(old) as i32;
             if change != 0 {
+                self.resize_adjust(lc, type_, change, env);
                 changed = true;
             }
         }
@@ -1166,6 +1263,8 @@ mod tests {
         sb_always: false,
         sb_width: 0,
         sb_pad: 0,
+        pane_sb: Vec::new(),
+        separate: false,
     };
 
     /// A tree with a root that is a node of the type, and tiled leaves of the widths and heights.

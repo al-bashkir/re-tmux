@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: it has no mouse-pointer option, so "mou" is mouse there.
 
 # set-option and show-options accept the start of an option name if it is
 # only the start of one name, and an exact name that is also the start of
@@ -50,14 +51,15 @@ out 5 show -gv history-limit
 # An exact name wins over the start of another name.
 out on show -gv status
 out 'invalid option: invalidopt' set -g invalidopt 1
-out 'invalid option: ambiguous' set -g ambiguous 1
+out 'invalid option: histories' set -g histories 1
 out '' set -gq invalidopt 1
 out 'invalid option: @nosuch' show -gv @nosuch
 out '' show -gqv @nosuch
 
 out '' set -g mouse on
-out 'mouse on' show -g mou
-out on show -gv mous
+out 'ambiguous option: mou' show -g mou
+out on show -gv mouse
+out off show -gv mouse-p
 
 # A user option, with the key that an option which is not an array can take
 # on reading but not on writing.

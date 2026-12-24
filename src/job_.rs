@@ -436,28 +436,6 @@ pub fn job_free_id(id: JobId) {
     drop(job.fd);
 }
 
-/// Set the size of the pty of a job. Nothing happens if the job has no pty.
-pub fn job_resize_id(id: JobId, sx: c_uint, sy: c_uint) {
-    let Some(flags) = with_state(|s| s.jobs.with(id, |job| job.flags)) else {
-        return;
-    };
-    if !flags.intersects(job_flag::JOB_PTY) {
-        return;
-    }
-    log_debug!("resize job {:p}: {}x{}", job_log_addr(id), sx, sy);
-    let ws = winsize {
-        ws_row: sy as u16,
-        ws_col: sx as u16,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-
-    let result = with_state(|s| s.jobs.with(id, |job| sys::tiocswinsz(job.fd.as_fd(), &ws)));
-    if let Some(Err(_)) = result {
-        fatal("ioctl failed");
-    }
-}
-
 extern "C-unwind" fn job_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
     let id: JobId = id_from_bits(data);
     if let Some(handler) = job_handler(id) {
@@ -638,20 +616,6 @@ pub fn job_output_id(id: JobId) -> Vec<u8> {
     with_state(|s| s.jobs.with(id, |job| job.event.input().data().to_vec())).unwrap_or_default()
 }
 
-/// Take what the job has written and nobody read yet: a copy of the input of its buffered event,
-/// which is drained. It gives nothing if the job is gone.
-pub fn job_take_output_id(id: JobId) -> Vec<u8> {
-    with_state(|s| {
-        s.jobs.with(id, |job| {
-            let mut input = job.event.input();
-            let data = input.data().to_vec();
-            input.drain(data.len());
-            data
-        })
-    })
-    .unwrap_or_default()
-}
-
 /// Take `len` bytes off the front of what the job has written and nobody read yet. Nothing happens
 /// if the job is gone.
 pub fn job_drain_id(id: JobId, len: usize) {
@@ -662,13 +626,6 @@ pub fn job_drain_id(id: JobId, len: usize) {
 /// gone.
 pub fn job_write_id(id: JobId, data: &[u8]) {
     with_state(|s| s.jobs.with(id, |job| job.event.write(data)));
-}
-
-/// Write a key to a job as the keys of a pane are written (`input_key`): the bytes depend on the
-/// mode of the screen `s` that the job draws on. Nothing happens if the job is gone. It reaches
-/// the table of jobs only, so a caller may hold a scope of another table.
-pub fn job_send_key(id: JobId, s: &screen, key: key_code) {
-    with_state(|st| st.jobs.with(id, |job| input_key(s, &job.event, key)));
 }
 
 /// Take the first line that the job has written and nobody read yet (`evbuffer_readline`: any run

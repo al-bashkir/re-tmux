@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: 3.8 sends no space for the cell at the cursor.
 
 # The format #{prompt_input} gives the bytes of the input of the prompt: a byte
 # that is not valid UTF-8 is not changed to the replacement character. Capture
@@ -77,6 +78,8 @@ t()
 	settle
 	got=$(cat -v "$DIR/log" | tr '\n' '|' | grep -a -o '\[24d[^|]*' | head -1 | sed 's/\^\[.*//')
 	$INNER send-keys -K -c "$client" C-c || fail "$name: no C-c"
+	# Then comes the space at the cursor.
+	want="$want "
 	[ "$got" = "[24d$want" ] || fail "$name: drew '$got', want '[24d$want'"
 }
 

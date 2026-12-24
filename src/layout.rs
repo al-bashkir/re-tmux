@@ -41,12 +41,6 @@ pub(crate) fn read_tree<R>(w: WindowId, f: impl FnOnce(&LayoutTree) -> R) -> Opt
     with_state(|st| st.windows.with_any(w, |win| f(&win.layout)))
 }
 
-/// Make the cached redraw scenes of a window out of date (the safe form of
-/// `redraw_invalidate_scene`).
-fn invalidate_scene(win: &mut window) {
-    win.redraw_scene_generation = win.redraw_scene_generation.wrapping_add(1);
-}
-
 /// The window of a pane and the cell of the pane, if it has both.
 pub fn layout_pane_cell(wp: PaneId) -> Option<(WindowId, LayoutCellId)> {
     with_state(|st| st.panes.with_any(wp, |p| p.window_id.zip(p.layout_cell))).flatten()
@@ -166,15 +160,7 @@ pub fn layout_set_cell_floating_geometry(w: WindowId, lc: LayoutCellId, fg: layo
 
 /// Set or clear the flag of a floating cell.
 pub fn layout_set_cell_floating(w: WindowId, lc: LayoutCellId, floating: bool) {
-    with_tree(w, |t| {
-        if let Some(c) = t.get_mut(lc) {
-            if floating {
-                c.flags |= LAYOUT_CELL_FLOATING;
-            } else {
-                c.flags &= !LAYOUT_CELL_FLOATING;
-            }
-        }
-    });
+    with_tree(w, |t| t.set_floating(lc, floating));
 }
 
 /// Make the cell of a pane name the pane (the cell can be the cell of another pane before).
@@ -229,12 +215,39 @@ pub(crate) fn layout_window_env(w: WindowId) -> Option<LayoutEnv> {
     let (sb, active) = with_state(|st| st.windows.with_any(w, |win| (win.sb, win.active_id)))?;
     let (sb_width, sb_pad) = pane_scrollbar_size(active);
     let status = window_get_pane_status_id(w);
+    let sb_always = sb == PANE_SCROLLBARS_ALWAYS;
+    let pane_sb = if sb_always {
+        window_pane_ids_of(w, PaneList::Panes)
+            .into_iter()
+            .map(|wp| {
+                let (width, pad) = pane_scrollbar_size(Some(wp));
+                (wp, width.wrapping_add(pad))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Some(LayoutEnv {
         status: pane_status::try_from(status).unwrap(),
-        sb_always: sb == PANE_SCROLLBARS_ALWAYS,
+        sb_always,
         sb_width,
         sb_pad,
+        pane_sb,
+        separate: window_border_type_is_separate_id(w),
     })
+}
+
+/// With separate borders, make the layout of a window big enough (see `LayoutTree::fit`). Return
+/// the root of the whole layout and true if a size changed.
+pub(crate) fn layout_fit(w: WindowId) -> (Option<LayoutCellId>, bool) {
+    // With joined borders there is nothing to fit, and no environment to make.
+    if !window_border_type_is_separate_id(w) {
+        return (layout_unzoomed_root(w), false);
+    }
+    match layout_window_env(w) {
+        Some(env) => with_tree(w, |t| t.fit(&env)).unwrap_or((None, false)),
+        None => (None, false),
+    }
 }
 
 /// The panes of a window in order, each with its cell (if it has one).
@@ -369,93 +382,131 @@ pub fn layout_add_horizontal_border(
     read_tree(w, |t| t.add_horizontal_border(root, lc, status)) == Some(true)
 }
 
-/// Update pane offsets and sizes based on their cells.
-pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) {
+/// The size code environment of a window with separate borders, none with joined borders.
+fn layout_separate_env(w: WindowId) -> Option<LayoutEnv> {
+    window_border_type_is_separate_id(w)
+        .then(|| layout_window_env(w))
+        .flatten()
+}
+
+/// The place of the contents of a pane: its cell without borders, status line and scrollbar. With
+/// `unzoomed` it is the place in the layout that a zoom saved. None if the pane has no cell.
+pub fn layout_get_pane_geometry(wp: PaneId, unzoomed: bool) -> Option<layout_geometry> {
+    let w = pane_window_id(wp)?;
+    layout_place_pane(w, wp, unzoomed, layout_separate_env(w).as_ref())
+}
+
+/// `layout_get_pane_geometry` with the environment of `layout_separate_env`.
+fn layout_place_pane(
+    w: WindowId,
+    wp: PaneId,
+    unzoomed: bool,
+    env: Option<&LayoutEnv>,
+) -> Option<layout_geometry> {
+    let (lc, saved) = if unzoomed {
+        let (_, lc, saved) = layout_pane_unzoomed_cell(wp)?;
+        (lc, saved)
+    } else {
+        (layout_pane_cell(wp)?.1, false)
+    };
+    let root = if unzoomed {
+        layout_unzoomed_root(w)
+    } else {
+        layout_root(w)
+    };
+    let mut g = layout_cell_geometry(w, lc)?;
+
+    // A mode that fills the zoomed window has no borders.
+    if let Some(env) = env
+        && (unzoomed || !window_is_zoomed_id(w) || !pane_mode_fills_window(wp))
+    {
+        read_tree(w, |t| t.apply_borders(root, lc, env, &mut g));
+    }
+
+    let (status, reserve) = if saved {
+        let always =
+            with_state(|st| st.windows.with_any(w, |win| win.sb)) == Some(PANE_SCROLLBARS_ALWAYS);
+        let alternate = with_state(|st| st.panes.with_any(wp, |p| p.base.saved_grid.is_some()));
+        (
+            window_get_pane_status_id(w),
+            always && alternate == Some(false),
+        )
+    } else {
+        (
+            window_pane_get_pane_status_id(wp),
+            window_pane_scrollbar_reserve_id(wp),
+        )
+    };
+    let status = pane_status::try_from(status).unwrap_or(pane_status::PANE_STATUS_OFF);
+    let floating = layout_cell_flags(w, lc).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0);
+    // With separate borders the status line is on the border.
+    if env.is_none() && !floating && layout_add_horizontal_border(w, root, lc, status) {
+        if status == pane_status::PANE_STATUS_TOP {
+            g.yoff += 1;
+        }
+        if g.sy > 1 {
+            g.sy -= 1;
+        }
+    }
+    if reserve {
+        let style = with_state(|st| {
+            st.panes
+                .with_any(wp, |p| (p.scrollbar_style.width, p.scrollbar_style.pad))
+        });
+        let (width, pad) = style?;
+        let mut width = width.max(1).wrapping_add(pad.max(0));
+        if (g.sx as i32).wrapping_sub(width) < PANE_MINIMUM as i32 {
+            width = (g.sx as i32).wrapping_sub(PANE_MINIMUM as i32);
+        }
+        g.sx = g.sx.wrapping_sub(width as u32);
+        if with_state(|st| st.windows.with_any(w, |win| win.sb_pos)) == Some(PANE_SCROLLBARS_LEFT) {
+            g.xoff = g.xoff.wrapping_add(width);
+        }
+    }
+    Some(g)
+}
+
+/// Update pane offsets and sizes based on their cells. True if a pane moved or changed size.
+pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) -> bool {
     assert_no_scope("layout_fix_panes");
     if !window_exists_any(wid) {
-        return;
+        return false;
     }
-    let root = layout_root(wid);
     let mut changed = false;
+    // Only separate borders need the environment here.
+    let env = layout_separate_env(wid);
 
     for wp in window_pane_ids_of(wid, PaneList::Panes) {
-        let Some(lc) = with_state(|st| st.panes.with_any(wp, |p| p.layout_cell)).flatten() else {
-            continue;
-        };
-        let Some(g) = layout_cell_geometry(wid, lc) else {
-            continue;
-        };
         if Some(wp) == skip {
             continue;
         }
-
-        let Some((old_xoff, old_yoff, old_sx, old_sy)) = with_state(|st| {
+        let Some(g) = layout_place_pane(wid, wp, false, env.as_ref()) else {
+            continue;
+        };
+        let Some(moved) = with_state(|st| {
             st.panes.with_mut_any(wp, |p| {
-                let old = (p.xoff, p.yoff, p.sx, p.sy);
+                let moved = p.xoff != g.xoff || p.yoff != g.yoff || p.sx != g.sx || p.sy != g.sy;
                 p.xoff = g.xoff;
                 p.yoff = g.yoff;
-                old
+                moved
             })
         }) else {
             continue;
         };
-        let mut sx = g.sx;
-        let mut sy = g.sy;
 
-        let status: pane_status =
-            pane_status::try_from(window_pane_get_pane_status_id(wp)).unwrap();
-        let floating = layout_cell_flags(wid, lc).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0);
-        if !floating && layout_add_horizontal_border(wid, root, lc, status) {
-            if status == pane_status::PANE_STATUS_TOP {
-                with_state(|st| st.panes.with_mut_any(wp, |p| p.yoff += 1));
+        window_pane_resize_id(wp, g.sx, g.sy);
+
+        if moved {
+            if window_pane_scrollbar_reserve_id(wp) {
+                window_pane_set_flags_id(wp, window_pane_flags::PANE_REDRAWSCROLLBAR);
             }
-            if sy > 1 {
-                sy -= 1;
-            }
-        }
-
-        if window_pane_scrollbar_reserve_id(wp) {
-            let sb_pos = with_state(|st| st.windows.with_any(wid, |w| w.sb_pos));
-            with_state(|st| {
-                st.panes.with_mut_any(wp, |p| {
-                    let sb_w = p.scrollbar_style.width.max(1);
-                    let sb_pad = p.scrollbar_style.pad.max(0);
-                    if sb_pos == Some(PANE_SCROLLBARS_LEFT) {
-                        if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32
-                        {
-                            p.xoff = p.xoff.wrapping_add(sx as i32 - PANE_MINIMUM as i32);
-                            sx = PANE_MINIMUM;
-                        } else {
-                            sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
-                            p.xoff += sb_w + sb_pad;
-                        }
-                    } else if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad)
-                        < PANE_MINIMUM as i32
-                    {
-                        // sb_pos == PANE_SCROLLBARS_RIGHT
-                        sx = PANE_MINIMUM;
-                    } else {
-                        sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
-                    }
-                    p.flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
-                })
-            });
-        }
-
-        window_pane_resize_id(wp, sx, sy);
-
-        let moved = with_state(|st| {
-            st.panes.with_any(wp, |p| {
-                p.xoff != old_xoff || p.yoff != old_yoff || p.sx != old_sx || p.sy != old_sy
-            })
-        });
-        if moved == Some(true) {
             changed = true;
         }
     }
     if changed {
         redraw_invalidate_scene_id(wid);
     }
+    changed
 }
 
 /// Calculate how much size is available to be removed from a cell.
@@ -560,11 +611,7 @@ pub fn layout_resize(wid: WindowId, sx: c_uint, sy: c_uint) {
     };
     // The size of the root now (it changes when the layout is adjusted).
     let root_size = || layout_cell_geometry(wid, lc).map_or((0, 0), |g| (g.sx, g.sy));
-    let floating_leaf = read_tree(wid, |t| {
-        t.get(lc).is_some_and(|c| {
-            c.type_ == layout_type::LAYOUT_WINDOWPANE && c.flags & LAYOUT_CELL_FLOATING != 0
-        })
-    }) == Some(true);
+    let only_floating = read_tree(wid, |t| !t.takes_part(lc)) == Some(true);
 
     // Adjust horizontally. Do not attempt to reduce the layout lower than
     // the minimum (more than the amount returned by layout_resize_check).
@@ -577,7 +624,15 @@ pub fn layout_resize(wid: WindowId, sx: c_uint, sy: c_uint) {
     // Instead, spread the difference between the minimum and the new size
     // out proportionately - this should leave the layout fitting the new
     // window size.
-    if floating_leaf {
+    if only_floating {
+        // Only floating panes: the root takes the size of the window.
+        with_tree(wid, |t| {
+            if t.get(lc)
+                .is_some_and(|c| c.type_ != layout_type::LAYOUT_WINDOWPANE)
+            {
+                t.set_size(lc, sx, sy, 0, 0);
+            }
+        });
         layout_clamp_floating_panes(wid, sx, sy);
         layout_fix_panes(wid, None);
         return;
@@ -629,9 +684,14 @@ pub fn layout_resize_pane_to(wp: PaneId, type_: layout_type, new_size: u32) {
     let Some((w, lc)) = layout_pane_cell(wp) else {
         return;
     };
+    let Some(env) = layout_window_env(w) else {
+        return;
+    };
     let change = read_tree(w, |t| {
         // Find next parent of the same type
         let lc = t.child_of_type(lc, type_)?;
+        // The size of -x and -y is the size inside the borders.
+        let new_size = new_size.wrapping_add(t.separate_borders(t.root(), lc, type_, &env));
 
         // Work out the size adjustment
         let g = t.get(lc)?.g;
@@ -642,9 +702,9 @@ pub fn layout_resize_pane_to(wp: PaneId, type_: layout_type, new_size: u32) {
         };
 
         Some(if t.is_last_tiled(lc) {
-            size as i32 - new_size as i32
+            (size as i32).wrapping_sub(new_size as i32)
         } else {
-            new_size as i32 - size as i32
+            (new_size as i32).wrapping_sub(size as i32)
         })
     })
     .flatten();
@@ -697,7 +757,7 @@ pub fn layout_resize_floating_pane_to(
             };
             if *current != size {
                 *current = size;
-                invalidate_scene(win);
+                redraw_invalidate_scene(win);
             }
         })
     });
@@ -758,7 +818,7 @@ pub fn layout_resize_floating_pane(
                 cell.g.sx = new_size as u32;
                 cell.g.xoff = new_off;
             }
-            invalidate_scene(win);
+            redraw_invalidate_scene(win);
             Ok(())
         })
     })
@@ -1019,7 +1079,7 @@ pub fn layout_get_floating_cell(
 
     layout_push_zoom(
         wid,
-        flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM),
+        flags.intersects(spawn_flags::SPAWN_ALWAYSONTOP),
         flags.intersects(SPAWN_ZOOM),
     );
     layout_floating_pane(wid, Some(wpid), fg).ok_or_else(|| "no space for a new pane".to_string())
@@ -1092,24 +1152,34 @@ pub fn layout_remove_tile(w: WindowId, lc: LayoutCellId) -> bool {
     with_tree(w, |t| t.remove_cell_tile(lc, &env)).unwrap_or(false)
 }
 
-/// Inserts a cell back into the tiled layout by taking half the space from its nearest neighbour.
-/// Return false if the cell is tiled already or there is no space.
-pub fn layout_insert_tile(w: WindowId, lc: Option<LayoutCellId>) -> bool {
+/// Put a floating cell back into the tiled layout (see `LayoutTree::insert_cell_tile`). The
+/// window grows if the panes or their separate borders need the room.
+pub fn layout_insert_tile(w: WindowId, lc: LayoutCellId) {
     assert_no_scope("layout_insert_tile");
-    let Some(lc) = lc else {
-        fatalx("layout cell cannot be null when tiling");
-    };
     let Some(env) = layout_window_env(w) else {
-        return false;
+        return;
     };
-    with_state(|st| {
+    let grew = with_state(|st| {
         st.windows.with_mut_any(w, |win| {
             let size = (win.sx, win.sy);
             win.layout
                 .insert_cell_tile(lc, &env, size, &|wp| pane_scrollbar_size(Some(wp)))
         })
-    })
-    .unwrap_or(false)
+    }) == Some(true);
+
+    let root = if env.separate {
+        layout_fit(w).0
+    } else if grew {
+        layout_root(w)
+    } else {
+        return;
+    };
+    if let Some(g) = root.and_then(|root| layout_cell_geometry(w, root))
+        && let Some((sx, sy)) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy)))
+        && (g.sx > sx || g.sy > sy)
+    {
+        window_resize_id(w, g.sx, g.sy, -1, -1);
+    }
 }
 
 /// Spread out a pane and its parent cells
@@ -1143,7 +1213,15 @@ mod tests {
         let mut tree = LayoutTree::new();
         let id = tree.create(None);
         tree.set_size(id, sx, sy, 0, 0);
-        tree.split_sizes(id, size, before, type_)
+        let env = LayoutEnv {
+            status: pane_status::PANE_STATUS_OFF,
+            sb_always: false,
+            sb_width: 0,
+            sb_pad: 0,
+            pane_sb: Vec::new(),
+            separate: false,
+        };
+        tree.split_sizes(id, size, before, type_, &env)
     }
 
     #[test]

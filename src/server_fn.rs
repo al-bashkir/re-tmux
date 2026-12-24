@@ -290,15 +290,12 @@ fn server_client_control_flag(next: &[u8]) -> Option<(client_flag, Option<u32>)>
     if next == b"pause-after" {
         return Some((client_flag::CONTROL_PAUSEAFTER, Some(0)));
     }
-    if let Some(age) = CString::new(next)
-        .ok()
-        .and_then(|next| crate::libc::sscanf_pause_after(&next))
+    if let Some(age) = next
+        .strip_prefix(b"pause-after=")
+        .and_then(crate::libc::scan_whole_uint)
+        .filter(|&age| age <= u32::MAX / 1000)
     {
-        // The product wraps as an unsigned int does in C.
-        return Some((
-            client_flag::CONTROL_PAUSEAFTER,
-            Some(age.wrapping_mul(1000)),
-        ));
+        return Some((client_flag::CONTROL_PAUSEAFTER, Some(age * 1000)));
     }
     Some(match next {
         b"no-output" => (client_flag::CONTROL_NOOUTPUT, None),
@@ -375,19 +372,6 @@ pub fn tty_clipboard_query_id(c: ClientId) {
     with_client_tty(c, tty_clipboard_query);
 }
 
-/// Make a table the key table of a client: the client takes a reference to the new table and gives
-/// up the one of the old table.
-pub fn server_client_replace_key_table_id(c: ClientId, table: KeyTableId) {
-    if with_client(c, |_| ()).is_none() || key_table_name_any(table).is_none() {
-        return;
-    }
-    key_tables_ref(table);
-    if let Some(old) = with_client(c, |c| c.keytable).flatten() {
-        key_tables_unref(old);
-    }
-    with_state(|st| st.clients.with_mut_any(c, |c| c.keytable = Some(table)));
-}
-
 /// Detach a client: it has a session and is not one that never detaches. The client then exits with
 /// the name of its session. A client that is gone does nothing.
 pub fn server_client_detach_id(c: ClientId, msgtype: msgtype) {
@@ -420,7 +404,8 @@ pub fn server_client_suspend_id(c: ClientId) {
     let Some((Some(_), flags)) = with_client(c, |c| (c.session, c.flags)) else {
         return;
     };
-    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+    // A control client has no terminal to suspend.
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL) {
         return;
     }
     with_state(|st| {
@@ -494,7 +479,7 @@ pub fn server_kill_pane_id(wp: PaneId) {
         server_kill_window_id(w, true);
         recalculate_sizes();
     } else {
-        server_push_zoom(w, flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM));
+        server_push_zoom(w, flags.intersects(window_pane_flags::PANE_ALWAYSONTOP));
         server_client_remove_pane_id(wp);
         layout_close_pane(wp);
         window_remove_pane_id(w, wp);
@@ -676,6 +661,7 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
     })
     .unwrap_or_default();
 
+    screen_write_flush_batch(wp);
     server_close_pane_files(wp);
 
     let Some((flags, status, remain_on_exit)) = with_state(|st| {
@@ -688,6 +674,12 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
     };
     if !flags.intersects(window_pane_flags::PANE_STATUSREADY) {
         return;
+    }
+    if window_pane_clear_program_status(wp, false)
+        && let Some(w) = pane_window_id(wp)
+    {
+        server_status_window_id(w);
+        server_redraw_window_borders_id(w);
     }
     'out: {
         match remain_on_exit {
@@ -732,6 +724,8 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
                         p.flags |= window_pane_flags::PANE_REDRAW;
                     })
                 });
+                // Here the output of the pane is read: what waits for the pane goes on.
+                window_pane_wait_finish_id(wp);
                 return;
             }
             _ => (),
@@ -747,7 +741,7 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
         return;
     };
     let flags = with_state(|st| st.panes.with_any(wp, |p| p.flags)).unwrap_or(flags);
-    server_push_zoom(w, flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM));
+    server_push_zoom(w, flags.intersects(window_pane_flags::PANE_ALWAYSONTOP));
     server_client_remove_pane_id(wp);
     layout_close_pane(wp);
     window_remove_pane_id(w, wp);

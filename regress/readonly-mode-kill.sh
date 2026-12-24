@@ -129,6 +129,10 @@ wait_until panes_are 1 || fail "cursor-up removed the kill flag"
 
 # A client that can write gets what tmux does.
 new_session
+panes_mode
+control '' 'copy-mode -t s:0.1'
+wait_until panes_are 1 || fail "copy-mode over display-panes -k kept the pane"
+new_session
 control '' 'copy-mode -k -t s:0.1'
 mode_is copy-mode "copy-mode -k"
 control '' 'send-keys -X -t s:0.1 cancel'

@@ -1,21 +1,72 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: a pane with a scrollbar is not at the edge of the window.
 
-# #{pane_at_top} and #{pane_at_bottom} are 1 or 0, so #{?...} can test them.
+. ./regress-common.inc
+
+# pane_at_left/right include reserved scrollbar width and padding, but not
+# overlay scrollbars. Use current geometry when a pane is zoomed.
 
 PATH=/bin:/usr/bin
 TERM=screen
+export TERM
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-TMUX="$TEST_TMUX -Ltest"
-$TMUX kill-server 2>/dev/null
+TMUX="$TEST_TMUX -LtestA$$ -f/dev/null"
+trap 'stop_server $TMUX || exit 1' 0
+trap 'exit 1' 1 2 15
 
-$TMUX -f/dev/null new -d -x80 -y24 || exit 1
-$TMUX splitw -v || exit 1
-F='#{pane_at_top}#{pane_at_bottom} #{?pane_at_top,top,-} #{?pane_at_bottom,bottom,-}'
-top=$($TMUX display -p -t:.0 "$F")
-bottom=$($TMUX display -p -t:.1 "$F")
-$TMUX kill-server 2>/dev/null
+fail()
+{
+	echo "$*" >&2
+	exit 1
+}
 
-[ "$top" = "10 top -" ] || { echo "top pane: [$top]"; exit 1; }
-[ "$bottom" = "01 - bottom" ] || { echo "bottom pane: [$bottom]"; exit 1; }
+check_edges()
+{
+	got=$($TMUX display-message -p -t "$1" \
+	    '#{pane_at_left} #{pane_at_right}') || exit 1
+	[ "$got" = "$2" ] ||
+		fail "$tag: $1: expected '$2', got '$got'"
+}
+
+$TMUX new-session -d -s edges -x 90 -y 30 'cat' || exit 1
+$TMUX set -g status off || exit 1
+$TMUX set -g window-size manual || exit 1
+
+for position in left right; do
+	$TMUX set -g pane-scrollbars-position "$position" || exit 1
+	for style in width=1,pad=0 width=3,pad=2; do
+		$TMUX set -g pane-scrollbars-style "$style" || exit 1
+		for mode in off on modal auto-hide; do
+			tag="$position/$style/$mode"
+			$TMUX set -g pane-scrollbars "$mode" || exit 1
+			check_edges edges:0.0 '1 1'
+
+			$TMUX split-window -dh -t edges:0.0 'cat' || exit 1
+			$TMUX split-window -dh -t edges:0.0 'cat' || exit 1
+			check_edges edges:0.0 '1 0'
+			check_edges edges:0.1 '0 0'
+			check_edges edges:0.2 '0 1'
+
+			for pane in 0 1 2; do
+				$TMUX resize-pane -Z -t edges:0.$pane || exit 1
+				check_edges edges:0.$pane '1 1'
+				$TMUX resize-pane -Z -t edges:0.$pane || exit 1
+				check_edges edges:0.0 '1 0'
+				check_edges edges:0.1 '0 0'
+				check_edges edges:0.2 '0 1'
+			done
+
+			# Modal scrollbars overlay the pane in copy mode, so they
+			# must not change which window edges it touches.
+			if [ "$mode" = modal ]; then
+				$TMUX copy-mode -t edges:0.2 || exit 1
+				check_edges edges:0.2 '0 1'
+				$TMUX send-keys -t edges:0.2 -X cancel || exit 1
+			fi
+			$TMUX kill-pane -a -t edges:0.0 || exit 1
+		done
+	done
+done
+
 exit 0

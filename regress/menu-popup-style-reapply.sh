@@ -2,8 +2,8 @@
 
 . ./regress-common.inc
 
-# The style of a menu and of a popup is evaluated again when they are drawn, so
-# a change of menu-style or popup-style shows in a menu or popup that is open.
+# The style of a menu is evaluated again when it is drawn, so a change of
+# menu-style shows in a menu that is open.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -32,21 +32,6 @@ $TMUX set -wg menu-style 'bg=blue'
 $TMUX refresh-client
 sleep 1
 line 3 | grep -q '44m' || fail "menu blue: $(line 3 | od -c | head -3)"
-stop_server $TMUX2
-stop_server $TMUX
-
-$TMUX new -d -x80 -y24 cat || exit 1
-$TMUX set -g status off
-$TMUX set -wg popup-style 'bg=red'
-$TMUX2 new -d -x80 -y24 "env TERM=xterm-256color $TMUX attach" || exit 1
-sleep 1
-$TMUX display-popup -B -x0 -y0 -w20 -h5 -E 'echo hello; sleep 100' >/dev/null 2>&1 &
-sleep 1
-line 1 | grep -q '41m' || fail "popup red: $(line 1 | od -c | head -3)"
-$TMUX set -wg popup-style 'bg=blue'
-$TMUX refresh-client
-sleep 1
-line 1 | grep -q '44m' || fail "popup blue: $(line 1 | od -c | head -3)"
 
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null

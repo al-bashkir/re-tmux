@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the targets of a tree mode have the session ID
 # When the current item of a mode tree is removed from the end of the list,
 # the cursor moves to the new last item and does not jump back to the first.
 
@@ -22,5 +23,5 @@ $TMUX new -d -s s3 cat || exit 1
  sleep 1) | $TMUX -C attach -t s1 >/dev/null
 out=$($TMUX show -gv @pick)
 $TMUX kill-server 2>/dev/null
-[ "$out" = "=s2:" ] || { echo "got: $out"; exit 1; }
+[ "$out" = '$1:' ] || { echo "got: $out"; exit 1; }
 exit 0

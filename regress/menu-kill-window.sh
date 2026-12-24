@@ -26,8 +26,9 @@ sleep 1
 
 $TMUX choose-tree -k -t s:0.0 -w || exit 1
 sleep 1
-# Right button on the second line of the tree opens the menu.
-$TMUX2 send-keys -l "$(printf '\033[<2;5;2M\033[<2;5;2m')"
+# Right button on the second line of the tree opens the menu. No release: one
+# that comes in the same input goes to the menu and closes it.
+$TMUX2 send-keys -l "$(printf '\033[<2;5;2M')"
 sleep 1
 $TMUX2 capture-pane -p | grep -q 'Select' || fail "no menu"
 $TMUX2 send-keys q

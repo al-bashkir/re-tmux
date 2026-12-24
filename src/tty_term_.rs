@@ -47,8 +47,12 @@ impl tty_term {
             seq: 0,
             name: Vec::new(),
             applied_features: 0,
+            italics: tty_code_code::TTYC_SMSO,
+            separate_reset: grid_attr::empty(),
             acs: [[0; 2]; c_uchar::MAX as usize + 1],
             codes: vec![TtyCode::None; TTY_TERM_CODES.len()],
+            setaf: Vec::new(),
+            setab: Vec::new(),
             expand_context: std::cell::RefCell::new(ExpandContext::new()),
             flags: term_flags::empty(),
         }
@@ -68,13 +72,13 @@ impl tty_term_code_entry {
 }
 
 #[rustfmt::skip]
-static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
-    let mut tmp: [tty_term_code_entry; 236] = [const {
+static TTY_TERM_CODES: [tty_term_code_entry; 240] = const {
+    let mut tmp: [tty_term_code_entry; 240] = [const {
         tty_term_code_entry {
             type_: tty_code_type::None,
             name: c"",
         }
-    }; 236];
+    }; 240];
 
     tmp[tty_code_code::TTYC_ACSC as usize] = tty_term_code_entry::new(tty_code_type::String, c"acsc");
     tmp[tty_code_code::TTYC_AM as usize] = tty_term_code_entry::new(tty_code_type::Flag, c"am");
@@ -124,6 +128,7 @@ static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
     tmp[tty_code_code::TTYC_ENESC as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enesc");
     tmp[tty_code_code::TTYC_ENFCS as usize] =tty_term_code_entry::new(tty_code_type::String, c"Enfcs");
     tmp[tty_code_code::TTYC_ENMG as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enmg");
+    tmp[tty_code_code::TTYC_ESGR as usize] = tty_term_code_entry::new(tty_code_type::Flag, c"Esgr");
     tmp[tty_code_code::TTYC_FSL as usize] = tty_term_code_entry::new(tty_code_type::String, c"fsl");
     tmp[tty_code_code::TTYC_HLS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Hls");
     tmp[tty_code_code::TTYC_HOME as usize] = tty_term_code_entry::new(tty_code_type::String, c"home");
@@ -135,6 +140,7 @@ static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
     tmp[tty_code_code::TTYC_IND as usize] = tty_term_code_entry::new(tty_code_type::String, c"ind");
     tmp[tty_code_code::TTYC_INDN as usize] = tty_term_code_entry::new(tty_code_type::String, c"indn");
     tmp[tty_code_code::TTYC_INVIS as usize] = tty_term_code_entry::new(tty_code_type::String, c"invis");
+    tmp[tty_code_code::TTYC_ISCRL as usize] = tty_term_code_entry::new(tty_code_type::Flag, c"Iscrl");
     tmp[tty_code_code::TTYC_KCBT as usize] = tty_term_code_entry::new(tty_code_type::String, c"kcbt");
     tmp[tty_code_code::TTYC_KCUB1 as usize] = tty_term_code_entry::new(tty_code_type::String, c"kcub1");
     tmp[tty_code_code::TTYC_KCUD1 as usize] = tty_term_code_entry::new(tty_code_type::String, c"kcud1");
@@ -273,6 +279,7 @@ static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
     tmp[tty_code_code::TTYC_KUP6 as usize] = tty_term_code_entry::new(tty_code_type::String, c"kUP6");
     tmp[tty_code_code::TTYC_KUP7 as usize] = tty_term_code_entry::new(tty_code_type::String, c"kUP7");
     tmp[tty_code_code::TTYC_MS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Ms");
+    tmp[tty_code_code::TTYC_NCV as usize] = tty_term_code_entry::new(tty_code_type::Number, c"ncv");
     tmp[tty_code_code::TTYC_NOBR as usize] = tty_term_code_entry::new(tty_code_type::String, c"Nobr");
     tmp[tty_code_code::TTYC_OL as usize] = tty_term_code_entry::new(tty_code_type::String, c"ol");
     tmp[tty_code_code::TTYC_OP as usize] = tty_term_code_entry::new(tty_code_type::String, c"op");
@@ -304,6 +311,7 @@ static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
     tmp[tty_code_code::TTYC_SMUL as usize] = tty_term_code_entry::new(tty_code_type::String, c"smul");
     tmp[tty_code_code::TTYC_SMXX as usize] = tty_term_code_entry::new(tty_code_type::String, c"smxx");
     tmp[tty_code_code::TTYC_SPB as usize] = tty_term_code_entry::new(tty_code_type::String, c"Spb");
+    tmp[tty_code_code::TTYC_SPT as usize] = tty_term_code_entry::new(tty_code_type::String, c"Spt");
     tmp[tty_code_code::TTYC_SS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Ss");
     tmp[tty_code_code::TTYC_SWD as usize] = tty_term_code_entry::new(tty_code_type::String, c"Swd");
     tmp[tty_code_code::TTYC_SYNC as usize] = tty_term_code_entry::new(tty_code_type::String, c"Sync");
@@ -433,6 +441,11 @@ pub fn tty_term_apply(term: &mut tty_term, capabilities: &[u8], quiet: bool, fla
             if flags.intersects(term_flags::TERM_NOREPLACE) && *code != TtyCode::None {
                 continue;
             }
+            match ent.name.to_bytes() {
+                b"cup" => term.flags &= !term_flags::TERM_DIRECTCUP,
+                b"setrgbf" | b"setrgbb" => term.flags &= !term_flags::TERM_DIRECTRGB,
+                _ => (),
+            }
 
             if remove {
                 *code = TtyCode::None;
@@ -466,8 +479,13 @@ fn tty_term_override_for<'a>(list: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 }
 
 /// Update the capabilities of the terminal from the values of the option terminal-overrides (the
-/// strings of its array), then set the flags and tables that depend on them.
-pub fn tty_term_apply_overrides(term: &mut tty_term, overrides: &[Vec<u8>]) {
+/// strings of its array), then set the flags and tables that depend on them and on the option
+/// default-terminal.
+pub fn tty_term_apply_overrides(
+    term: &mut tty_term,
+    overrides: &[Vec<u8>],
+    default_terminal: &[u8],
+) {
     for list in overrides {
         // C reads each string as a C string.
         if let Some(capabilities) = tty_term_override_for(until_nul(list), &term.name) {
@@ -475,11 +493,39 @@ pub fn tty_term_apply_overrides(term: &mut tty_term, overrides: &[Vec<u8>]) {
         }
     }
 
+    // Emulate the italics of screen if default-terminal is screen.
+    let screen = default_terminal == b"screen" || default_terminal.starts_with(b"screen-");
+    term.italics = if term.has(tty_code_code::TTYC_SITM) && !screen {
+        tty_code_code::TTYC_SITM
+    } else {
+        tty_code_code::TTYC_SMSO
+    };
+    term.separate_reset = if matches!(term.italics, tty_code_code::TTYC_SITM)
+        && term.flag(tty_code_code::TTYC_ESGR) != 0
+    {
+        GRID_ATTR_SEPARATE_RESET
+    } else {
+        grid_attr::empty()
+    };
+
     tty_term_update(term);
 }
 
 /// Set the flags that depend on the capabilities, make the ACS table and check the capability Ms.
 fn tty_term_update(term: &mut tty_term) {
+    // If TERM has XT or clear starts with CSI then it is safe to assume the terminal is derived
+    // from the VT100. This controls whether device attributes requests are sent to get more
+    // information. This is a bit of a hack but there aren't that many alternatives. Worst case
+    // tmux will just fall back to using whatever terminfo(5) says without trying to correct
+    // anything that is missing.
+    if term.flag(tty_code_code::TTYC_XT) != 0
+        || term.string(tty_code_code::TTYC_CLEAR).starts_with(b"\x1b[")
+    {
+        term.flags |= term_flags::TERM_VT100LIKE;
+    } else {
+        term.flags &= !(term_flags::TERM_VT100LIKE | term_flags::TERM_DIRECTCUP);
+    }
+
     // Log the SIXEL flag.
     log_debug!(
         "SIXEL flag is {}",
@@ -490,7 +536,7 @@ fn tty_term_update(term: &mut tty_term) {
     if term.has(tty_code_code::TTYC_SETRGBF) && term.has(tty_code_code::TTYC_SETRGBB) {
         term.flags |= term_flags::TERM_RGBCOLOURS;
     } else {
-        term.flags &= !term_flags::TERM_RGBCOLOURS;
+        term.flags &= !(term_flags::TERM_RGBCOLOURS | term_flags::TERM_DIRECTRGB);
     }
     log_debug!(
         "RGBCOLOURS flag is {}",
@@ -555,7 +601,19 @@ fn tty_term_update(term: &mut tty_term) {
         term.acs[from as usize][0] = to;
     }
 
+    term.setaf = tty_term_colours(term, tty_code_code::TTYC_SETAF);
+    term.setab = tty_term_colours(term, tty_code_code::TTYC_SETAB);
     tty_term_validate(term);
+}
+
+/// Expand a colour capability for every colour of the palette, so that drawing does not.
+fn tty_term_colours(term: &tty_term, code: tty_code_code) -> Vec<Vec<u8>> {
+    if !term.has(code) {
+        return Vec::new();
+    }
+    (0..256)
+        .map(|a| term.expand(code, &[Parameter::from(a)]))
+        .collect()
 }
 
 /// Remove the Ms capability if it does not expand to a string (for example it has no %p1) and
@@ -598,6 +656,8 @@ pub trait TermClient {
     fn name(&self) -> Vec<u8>;
     /// The strings of the array of a global option.
     fn option_strings(&self, option: &str) -> Vec<Vec<u8>>;
+    /// The value of the option default-terminal.
+    fn default_terminal(&self) -> Vec<u8>;
     /// Add the features of the list (separated by `sep`) to the client.
     fn parse_features(&mut self, features: &[u8], sep: &[u8]);
     /// The value of COLORTERM in the environment of the client.
@@ -622,6 +682,7 @@ pub fn tty_term_create(
     let mut term = Box::new(tty_term::blank());
     term.seq = next_term_seq();
     term.name = until_nul(name).to_vec();
+    term.flags = term_flags::TERM_DIRECTCUP;
 
     // Fill in codes.
     for cap in caps {
@@ -678,7 +739,11 @@ pub fn tty_term_create(
     }
 
     // Apply overrides so any capabilities used for features are changed.
-    tty_term_apply_overrides(&mut term, &client.option_strings("terminal-overrides"));
+    tty_term_apply_overrides(
+        &mut term,
+        &client.option_strings("terminal-overrides"),
+        &client.default_terminal(),
+    );
 
     // These are always required.
     if !term.has(tty_code_code::TTYC_CLEAR) {
@@ -690,20 +755,8 @@ pub fn tty_term_create(
         return Err(NO_CUP.to_vec());
     }
 
-    // If TERM has XT or clear starts with CSI then it is safe to assume
-    // the terminal is derived from the VT100. This controls whether device
-    // attributes requests are sent to get more information.
-    //
-    // This is a bit of a hack but there aren't that many alternatives.
-    // Worst case tmux will just fall back to using whatever terminfo(5)
-    // says without trying to correct anything that is missing.
-    //
-    // Also add few features that VT100-like terminals should either
-    // support or safely ignore.
-    if term.flag(tty_code_code::TTYC_XT) != 0
-        || term.string(tty_code_code::TTYC_CLEAR).starts_with(b"\x1b[")
-    {
-        term.flags |= term_flags::TERM_VT100LIKE;
+    // Add few features that VT100-like terminals should either support or safely ignore.
+    if term.flags.intersects(term_flags::TERM_VT100LIKE) {
         client.parse_features(b"bpaste,focus,title", b",");
     }
 
@@ -716,7 +769,11 @@ pub fn tty_term_create(
 
     // Apply the features and overrides again.
     if client.apply_features(&mut term) {
-        tty_term_apply_overrides(&mut term, &client.option_strings("terminal-overrides"));
+        tty_term_apply_overrides(
+            &mut term,
+            &client.option_strings("terminal-overrides"),
+            &client.default_terminal(),
+        );
     }
 
     // Log the capabilities.
@@ -874,14 +931,42 @@ impl tty_term {
     }
 
     pub fn string_i(&self, code: tty_code_code, a: i32) -> Vec<u8> {
-        self.expand(code, &[Parameter::from(a)])
+        let colours = match code {
+            tty_code_code::TTYC_SETAF => &self.setaf[..],
+            tty_code_code::TTYC_SETAB => &self.setab[..],
+            _ => &[],
+        };
+        match usize::try_from(a).ok().and_then(|a| colours.get(a)) {
+            Some(s) => s.clone(),
+            None => self.expand(code, &[Parameter::from(a)]),
+        }
     }
 
     pub fn string_ii(&self, code: tty_code_code, a: i32, b: i32) -> Vec<u8> {
+        if matches!(code, tty_code_code::TTYC_CUP)
+            && self.flags.intersects(term_flags::TERM_DIRECTCUP)
+            && a >= 0
+            && b >= 0
+        {
+            return format!("\x1b[{};{}H", i64::from(a) + 1, i64::from(b) + 1).into_bytes();
+        }
         self.expand(code, &[Parameter::from(a), Parameter::from(b)])
     }
 
     pub fn string_iii(&self, code: tty_code_code, a: i32, b: i32, c: i32) -> Vec<u8> {
+        let ground = match code {
+            tty_code_code::TTYC_SETRGBF => Some(38),
+            tty_code_code::TTYC_SETRGBB => Some(48),
+            _ => None,
+        };
+        if let Some(ground) = ground
+            && self.flags.intersects(term_flags::TERM_DIRECTRGB)
+            && a >= 0
+            && b >= 0
+            && c >= 0
+        {
+            return format!("\x1b[{ground};2;{a};{b};{c}m").into_bytes();
+        }
         self.expand(
             code,
             &[Parameter::from(a), Parameter::from(b), Parameter::from(c)],
@@ -1120,6 +1205,21 @@ mod tests {
     }
 
     #[test]
+    fn the_colour_strings_follow_the_overrides() {
+        let mut term = tty_term::blank();
+        for value in ["A", "B"] {
+            let list = format!("*:setaf={value}%p1%d:setab={value}b%p1%d").into_bytes();
+            super::tty_term_apply_overrides(&mut term, &[list], b"");
+            let af = term.string_i(tty_code_code::TTYC_SETAF, 255);
+            let ab = term.string_i(tty_code_code::TTYC_SETAB, 0);
+            assert_eq!(af, format!("{value}255").into_bytes());
+            assert_eq!(ab, format!("{value}b0").into_bytes());
+        }
+        // Above the table the capability is expanded as before.
+        assert_eq!(term.string_i(tty_code_code::TTYC_SETAF, 256), b"B256");
+    }
+
+    #[test]
     fn a_capability_expands_with_its_parameters() {
         let mut term = tty_term::blank();
         let (cup, cub, ms) = (
@@ -1221,6 +1321,10 @@ mod tests {
 
         fn parse_features(&mut self, features: &[u8], sep: &[u8]) {
             self.parsed.push((features.to_vec(), sep.to_vec()));
+        }
+
+        fn default_terminal(&self) -> Vec<u8> {
+            b"tmux-256color".to_vec()
         }
 
         fn colorterm(&self) -> Option<Vec<u8>> {

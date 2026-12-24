@@ -23,7 +23,7 @@ pub static CMD_LIST_WINDOWS_ENTRY: cmd_entry = cmd_entry {
     alias: Some("lsw"),
 
     args: args_parse::new("aF:f:O:rt:", 0, 0, None),
-    usage: "[-ar] [-F format] [-f filter] [-O order][-t target-session]",
+    usage: "[-ar] [-F format] [-f filter] [-O order] [-t target-session]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -62,11 +62,9 @@ fn cmd_list_windows_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         )
     };
 
-    // tmux 3.8 sets line to the count of the list, not the index.
-    let n = l.len();
-    for wl in l {
+    for (i, wl) in l.into_iter().enumerate() {
         let mut ft = FormatTree::new(c, Some(item), FORMAT_NONE, format_flags::empty());
-        ft.add("line", n);
+        ft.add("line", i);
         ft.defaults(c, winlink_session(wl), Some(wl), None);
 
         if filter.is_none_or(|filter| format_true_bytes(&ft.expand(filter))) {

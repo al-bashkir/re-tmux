@@ -19,16 +19,14 @@ use crate::event_::{Event, Timer};
 use crate::events::EventSinks;
 use crate::hooks::HookMonitors;
 use crate::hyperlinks_::HyperlinkStore;
-#[cfg(feature = "sixel")]
-use crate::image_::ImageStore;
 use crate::input::RequestStore;
 use crate::job_::job;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
     client, client_flag, cmd_find_state, cmdq_item, cmdq_list, key_table, menu_data,
-    mode_tree_data, options, popup_data, prompt, session, session_group, tmuxpeer, tmuxproc,
-    window, window_mode_entry, window_pane, winlink,
+    mode_tree_data, options, prompt, session, session_group, tmuxpeer, tmuxproc, window,
+    window_mode_entry, window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -134,11 +132,6 @@ pub struct ModeId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MenuId(pub u64);
 
-/// Internal ID of the popup of a client, from a counter that never repeats (never shown to a
-/// user). A popup that is gone has no entry, so its ID finds nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PopupId(pub u64);
-
 /// Internal ID of a peer (a socket to the other process), from a counter that never repeats (never
 /// shown to a user). A peer that is gone has no entry, so its ID finds nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -183,7 +176,6 @@ impl_id_bits!(
     CmdqItemId(u64),
     JobId(u64),
     ModeId(u64),
-    PopupId(u64),
     PeerId(u64)
 );
 
@@ -770,8 +762,15 @@ pub struct ServerRuntime {
     pub client_flags: Cell<client_flag>,
     /// True once the server was told to exit by a signal.
     pub exit: Cell<bool>,
-    /// The timer of the hourly tidy (set once, by `server_start`).
-    pub tidy: OnceCell<Timer>,
+    /// The timer of the work that waits until the server is idle (set once, by `server_start`).
+    pub idle: OnceCell<Timer>,
+    /// True after input or output, until the end of the pass of the loop.
+    pub busy: Cell<bool>,
+    /// The time of the last hourly work, in seconds.
+    pub last_hour: Cell<crate::time_t>,
+    /// The event that runs the loop once more after a change of pane visibility (set once, by
+    /// `server_start`).
+    pub visibility: OnceCell<Timer>,
     /// The event that waits for a client to connect to the socket (none until `server_add_accept`
     /// makes it).
     pub accept: RefCell<Option<Event>>,
@@ -787,7 +786,10 @@ impl ServerRuntime {
             socket: RefCell::new(None),
             client_flags: Cell::new(client_flag::empty()),
             exit: Cell::new(false),
-            tidy: OnceCell::new(),
+            idle: OnceCell::new(),
+            busy: Cell::new(false),
+            last_hour: Cell::new(0),
+            visibility: OnceCell::new(),
             accept: RefCell::new(None),
             last_attached: Cell::new(-1),
         }
@@ -847,11 +849,6 @@ pub struct ServerState {
     pub menus: Table<MenuId, menu_data>,
     /// The ID of the next menu. It is 64-bit, so it does not wrap in practice.
     pub next_menu: Cell<u64>,
-    /// The popups that clients show. The overlay of a client holds the ID of its popup; the popup
-    /// stays in the table until its overlay is cleared (`popup_free_cb`) or it does not start.
-    pub popups: Table<PopupId, popup_data>,
-    /// The ID of the next popup. It is 64-bit, so it does not wrap in practice.
-    pub next_popup: Cell<u64>,
     /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
     pub next_winlink: Cell<u64>,
     /// The ID of the next layout cell. It is 64-bit, so it does not wrap in practice.
@@ -913,9 +910,9 @@ pub struct ServerState {
     paste: RefCell<PasteStore>,
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
     hyperlinks: RefCell<HyperlinkStore>,
-    /// The sixel images of all screens. Use `with_images` and `with_images_mut`.
-    #[cfg(feature = "sixel")]
-    images: RefCell<ImageStore>,
+    /// The decoded images and the placements of the grids. Use `with_image_store_mut`.
+    #[cfg(feature = "images")]
+    image_store: RefCell<crate::image_store::ImageStore>,
     /// The number of the next terminal description (see `next_term_seq`). It is 64-bit, so it does
     /// not wrap in practice.
     pub next_term: Cell<u64>,
@@ -950,8 +947,6 @@ impl ServerState {
             next_mode: Cell::new(0),
             menus: Table::new(),
             next_menu: Cell::new(0),
-            popups: Table::new(),
-            next_popup: Cell::new(0),
             next_winlink: Cell::new(0),
             next_layout_cell: Cell::new(0),
             next_session: Cell::new(0),
@@ -975,8 +970,8 @@ impl ServerState {
             next_peer: Cell::new(0),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
-            #[cfg(feature = "sixel")]
-            images: RefCell::new(ImageStore::new()),
+            #[cfg(feature = "images")]
+            image_store: RefCell::new(crate::image_store::ImageStore::new()),
             next_term: Cell::new(0),
             requests: RefCell::new(RequestStore::new()),
             next_request: Cell::new(0),
@@ -1053,18 +1048,12 @@ pub fn with_hyperlinks_mut<R>(f: impl FnOnce(&mut HyperlinkStore) -> R) -> R {
     with_state(|st| f(&mut st.hyperlinks.borrow_mut()))
 }
 
-/// Run `f` on the sixel images. Inside `f`, call no other server code and no other `with_images`
-/// or `with_images_mut`: copy out what you need first. Every build panics on a `with_images_mut`
-/// inside any scope of the store and on a `with_images` inside a `with_images_mut`.
-#[cfg(feature = "sixel")]
-pub fn with_images<R>(f: impl FnOnce(&ImageStore) -> R) -> R {
-    with_state(|st| f(&st.images.borrow()))
-}
-
-/// Run `f` on the sixel images, with a mutable reference. The same rules as `with_images`.
-#[cfg(feature = "sixel")]
-pub fn with_images_mut<R>(f: impl FnOnce(&mut ImageStore) -> R) -> R {
-    with_state(|st| f(&mut st.images.borrow_mut()))
+/// Run `f` on the image store (`image_store.rs`). Inside `f`, call no other server code and no
+/// other `with_image_store_mut`: copy out what you need first. The drop of an image does not use
+/// the store.
+#[cfg(feature = "images")]
+pub fn with_image_store_mut<R>(f: impl FnOnce(&mut crate::image_store::ImageStore) -> R) -> R {
+    with_state(|st| f(&mut st.image_store.borrow_mut()))
 }
 
 /// Run `f` on the input requests. Inside `f`, call no other server code and no other
@@ -1193,15 +1182,6 @@ pub fn take_next_menu_id() -> MenuId {
         let id = st.next_menu.get();
         st.next_menu.set(id + 1);
         MenuId(id)
-    })
-}
-
-/// Take the ID of a new popup. Each call gives the next ID, and an ID is never used twice.
-pub fn take_next_popup_id() -> PopupId {
-    with_state(|st| {
-        let id = st.next_popup.get();
-        st.next_popup.set(id + 1);
-        PopupId(id)
     })
 }
 
@@ -1593,6 +1573,8 @@ mod tests {
             windows: crate::RbIndex::new(),
             statusat: 0,
             statuslines: 0,
+            sidestatusat: -1,
+            sidestatuswidth: 0,
             options: None,
             flags: 0,
             attached: 0,

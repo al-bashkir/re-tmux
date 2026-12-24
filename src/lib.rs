@@ -109,7 +109,6 @@ cfg_pub_mods! {
     mod persist;
     mod persist_saves;
     mod persist_state;
-    mod popup;
     mod proc;
     mod prompt_;
     mod prompt_history;
@@ -140,6 +139,7 @@ cfg_pub_mods! {
     mod tty_term_;
     mod utf8;
     mod utf8_combined;
+    mod utf8_tables;
     mod window_;
     mod window_border;
     mod window_buffer;
@@ -165,6 +165,7 @@ use std::{
     },
     mem::size_of,
     ptr::{NonNull, null_mut},
+    rc::Rc,
     sync::{
         Mutex,
         atomic::{self, AtomicBool, AtomicU32, AtomicU64},
@@ -234,7 +235,6 @@ use crate::{
     osdep::*,
     paste::*,
     persist::*,
-    popup::*,
     proc::*,
     prompt_::*,
     prompt_history::*,
@@ -264,6 +264,7 @@ use crate::{
     tty_term_::*,
     utf8::*,
     utf8_combined::*,
+    utf8_tables::*,
     window_::*,
     window_border::*,
     window_buffer::{BufferMode, WINDOW_BUFFER_MODE},
@@ -271,20 +272,26 @@ use crate::{
     window_clock::{ClockMode, WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
     window_copy::*,
     window_customize::{CustomizeMode, WINDOW_CUSTOMIZE_MODE},
-    window_panes_::{PanesMode, WINDOW_PANES_MODE},
-    window_switch::{SwitchMode, WINDOW_SWITCH_MODE, window_switch_zoom},
+    window_panes_::{PanesMode, WINDOW_PANES_MODE, window_panes_print_waits},
+    window_switch::{SwitchMode, WINDOW_SWITCH_MODE, window_switch_set_input, window_switch_zoom},
     window_tree::{TreeMode, WINDOW_TREE_MODE},
     window_visible::*,
 };
 
-#[cfg(feature = "sixel")]
-mod image_;
-#[cfg(feature = "sixel")]
+#[cfg(feature = "images")]
+mod image_decode;
+#[cfg(feature = "images")]
+mod image_draw;
+#[cfg(feature = "images")]
+mod image_fallback;
+#[cfg(feature = "images")]
+mod image_grid;
+#[cfg(feature = "images")]
+mod image_kitty;
+#[cfg(feature = "images")]
 mod image_sixel;
-#[cfg(feature = "sixel")]
-use image_::{ImageId, ImageList};
-#[cfg(feature = "sixel")]
-use image_sixel::sixel_image;
+#[cfg(feature = "images")]
+mod image_store;
 
 #[cfg(feature = "utempter")]
 mod utempter;
@@ -440,6 +447,7 @@ enum tty_code_code {
     TTYC_ENESC,
     TTYC_ENFCS,
     TTYC_ENMG,
+    TTYC_ESGR,
     TTYC_FSL,
     TTYC_HLS,
     TTYC_HOME,
@@ -451,6 +459,7 @@ enum tty_code_code {
     TTYC_IND,
     TTYC_INDN,
     TTYC_INVIS,
+    TTYC_ISCRL,
     TTYC_KCBT,
     TTYC_KCUB1,
     TTYC_KCUD1,
@@ -589,6 +598,7 @@ enum tty_code_code {
     TTYC_KUP6,
     TTYC_KUP7,
     TTYC_MS,
+    TTYC_NCV,
     TTYC_NOBR,
     TTYC_OL,
     TTYC_OP,
@@ -619,6 +629,7 @@ enum tty_code_code {
     TTYC_SMULX,
     TTYC_SMXX,
     TTYC_SPB,
+    TTYC_SPT,
     TTYC_SXL,
     TTYC_SS,
     TTYC_SWD,
@@ -741,6 +752,16 @@ bitflags::bitflags! {
     }
 }
 
+/// Grid attributes that SGR (ECMA-48 third edition) resets one by one.
+const GRID_ATTR_SEPARATE_RESET: grid_attr = GRID_ATTR_ALL_UNDERSCORE
+    .union(grid_attr::GRID_ATTR_BRIGHT)
+    .union(grid_attr::GRID_ATTR_DIM)
+    .union(grid_attr::GRID_ATTR_BLINK)
+    .union(grid_attr::GRID_ATTR_REVERSE)
+    .union(grid_attr::GRID_ATTR_HIDDEN)
+    .union(grid_attr::GRID_ATTR_ITALICS)
+    .union(grid_attr::GRID_ATTR_STRIKETHROUGH);
+
 /// All underscore attributes.
 const GRID_ATTR_ALL_UNDERSCORE: grid_attr = grid_attr::GRID_ATTR_UNDERSCORE
     .union(grid_attr::GRID_ATTR_UNDERSCORE_2)
@@ -752,7 +773,7 @@ bitflags::bitflags! {
     /// Grid flags.
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
-    struct grid_flag : u8 {
+    struct grid_flag : u16 {
         const FG256 = 0x1;
         const BG256 = 0x2;
         const PADDING = 0x4;
@@ -761,6 +782,9 @@ bitflags::bitflags! {
         const NOPALETTE = 0x20;
         const CLEARED = 0x40;
         const TAB = 0x80;
+        /// A space that the terminal gets as a space, not as an erase. A flag above 0xff is
+        /// stored in an extended cell.
+        const NOERASE = 0x100;
     }
 }
 
@@ -778,13 +802,18 @@ bitflags::bitflags! {
         const START_OUTPUT  = 1 << 6; // 0x40
         const END_OUTPUT    = 1 << 7; // 0x80
         const HYPERLINK     = 1 << 8; // 0x100
+        /// The OSC 133 D of the line gave an exit status.
+        const END_OUTPUT_STATUS = 1 << 9; // 0x200
+        /// Cells with extended entries were moved or cut: some entries can be unused.
+        const NEEDS_COMPACT = 1 << 10; // 0x400
 
         /// All OSC 133 flags.
         const OSC133_FLAGS = Self::START_PROMPT.bits()
             | Self::SECOND_PROMPT.bits()
             | Self::START_COMMAND.bits()
             | Self::START_OUTPUT.bits()
-            | Self::END_OUTPUT.bits();
+            | Self::END_OUTPUT.bits()
+            | Self::END_OUTPUT_STATUS.bits();
     }
 }
 
@@ -878,7 +907,7 @@ impl grid_cell {
 struct grid_extd_entry {
     data: utf8_char,
     attr: u16,
-    flags: u8,
+    flags: u16,
     fg: i32,
     bg: i32,
     us: i32,
@@ -888,19 +917,28 @@ struct grid_extd_entry {
 /// A cell in a line. The 4 bytes are the attribute, the foreground colour, the background colour
 /// and the byte of the character; for an extended cell they are the offset of its entry in the
 /// extended data of the line, as a `u32` in the byte order of the machine (as the union of C).
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 #[repr(C)]
 struct grid_cell_entry {
     bytes: [u8; 4],
-    flags: grid_flag,
+    /// The flags of `grid_flag` below 0x100: the others need an extended cell.
+    flags: u8,
 }
 
 impl grid_cell_entry {
     const fn new(attr: u8, fg: u8, bg: u8, data: u8, flags: grid_flag) -> Self {
         Self {
             bytes: [attr, fg, bg, data],
-            flags,
+            flags: flags.bits() as u8,
         }
+    }
+
+    fn flags(self) -> grid_flag {
+        grid_flag::from_bits_retain(u16::from(self.flags))
+    }
+
+    fn set_flags(&mut self, flags: grid_flag) {
+        self.flags = flags.bits() as u8;
     }
 
     /// The offset of the extended entry (for a cell with the flag `EXTENDED`).
@@ -927,14 +965,6 @@ impl grid_cell_entry {
     /// The byte of the character.
     fn data(self) -> u8 {
         self.bytes[3]
-    }
-
-    fn set_attr(&mut self, attr: u8) {
-        self.bytes[0] = attr;
-    }
-
-    fn set_fg(&mut self, fg: u8) {
-        self.bytes[1] = fg;
     }
 
     fn set_bg(&mut self, bg: u8) {
@@ -977,9 +1007,20 @@ struct grid {
     scroll_added: u32,
     scroll_collected: u32,
     scroll_generation: u32,
+    /// Counts the changes of the size of the screen (`screen_resize_cursor`): a resize can move
+    /// history lines to the screen, where they are edited.
+    resize_generation: u32,
+
+    /// The newest lines of the history that wait to be compacted (`CompactPass`). It can be more
+    /// than `hsize` after lines left the history.
+    compact_lines: u32,
 
     /// The lines: the history, then the screen. The length is always `hsize + sy`.
     linedata: VecDeque<grid_line>,
+
+    /// The image placements of the grid (none until there is one).
+    #[cfg(feature = "images")]
+    images: Option<Rc<std::cell::RefCell<image_grid::GridImages>>>,
 }
 
 /// Virtual cursor in a grid.
@@ -1079,6 +1120,8 @@ struct style {
     width: i32,
     width_percentage: i32,
     pad: i32,
+    /// `nl`: the row ends here when the format is drawn over several rows.
+    nl: bool,
 
     default_type: style_default_type,
 
@@ -1101,6 +1144,7 @@ impl style {
         width: 0,
         width_percentage: 0,
         pad: 0,
+        nl: false,
         default_type: style_default_type::STYLE_DEFAULT_BASE,
         link: 0,
     };
@@ -1125,6 +1169,17 @@ enum progress_bar_state {
     PROGRESS_BAR_ERROR = 2,
     PROGRESS_BAR_INDETERMINATE = 3,
     PROGRESS_BAR_PAUSED = 4,
+}
+
+/// The status that the program in a pane reports with OSC 7501.
+#[derive(Clone, Eq, PartialEq)]
+struct program_status {
+    /// idle, working, done, blocked or error.
+    state: &'static str,
+    /// What a blocked program waits for.
+    kind: Option<String>,
+    name: Option<String>,
+    message: Option<String>,
 }
 
 #[repr(C)]
@@ -1184,18 +1239,9 @@ struct screen {
     /// the selection (none for no selection)
     sel: Option<Box<screen_sel>>,
 
-    /// The images on the screen, the oldest first (none until there is one). The store has the
-    /// images; an ID that the store does not know any more is dropped when a list is walked.
-    #[cfg(feature = "sixel")]
-    images: ImageList,
-    /// The images saved by the alternate screen.
-    #[cfg(feature = "sixel")]
-    saved_images: ImageList,
-
     /// The lines that a screen write context collects (none until the first context; one line
     /// for each row). The Box makes the field one pointer, null for none (see `titles`).
-    #[expect(clippy::box_collection)]
-    write_list: Option<Box<Vec<screen_write_cline>>>,
+    write_list: Option<Box<screen_write_list>>,
 
     hyperlinks: Option<HyperlinksId>,
     progress_bar: progress_bar,
@@ -1205,6 +1251,13 @@ const SCREEN_WRITE_SYNC: i32 = 0x1;
 /// A floating pane overlaps the pane (valid only with `SCREEN_WRITE_CHECKED_IF_OBSCURED`).
 const SCREEN_WRITE_OBSCURED: i32 = 0x2;
 const SCREEN_WRITE_CHECKED_IF_OBSCURED: i32 = 0x4;
+/// The write is the parse of the input of a pane.
+const SCREEN_WRITE_INPUT: i32 = 0x8;
+/// The output of this input write is kept for the batch timer of the pane (only with
+/// `SCREEN_WRITE_INPUT`).
+const SCREEN_WRITE_BATCH: i32 = 0x20;
+/// The write is the flush of the output that was collected in sync mode.
+const SCREEN_WRITE_PENDING: i32 = 0x10;
 
 /// What a screen write context writes to besides its screen: it sets up the `tty_ctx` of each
 /// write.
@@ -1215,8 +1268,6 @@ enum WriteTarget {
     None,
     /// The terminals that show the pane of the context.
     Pane,
-    /// The terminals that show a popup (the screen is the screen of the popup).
-    Popup(PopupId),
     /// The backing screen of a view mode: the writes do not reach a terminal.
     Copy,
 }
@@ -1312,8 +1363,6 @@ struct screen_write_ctx<'a> {
 
     /// The item that the cells written next are collected in (the default item when it is empty).
     item: screen_write_citem,
-    scrolled: u32,
-    bg: u32,
 
     screen: std::marker::PhantomData<&'a mut screen>,
 }
@@ -1345,6 +1394,7 @@ enum pane_lines {
     PANE_LINES_NUMBER,
     PANE_LINES_SPACES,
     PANE_LINES_NONE,
+    PANE_LINES_ROUNDED,
 }
 
 #[repr(i32)]
@@ -1355,6 +1405,10 @@ enum pane_border_indicator {
     PANE_BORDER_ARROWS,
     PANE_BORDER_BOTH,
 }
+
+// The choices of the option pane-border-type: joined, separate and separate-active.
+const PANE_BORDER_TYPE_JOINED: i32 = 0;
+const PANE_BORDER_TYPE_SEPARATE_ACTIVE: i32 = 2;
 
 // Mode returned by window_pane_mode function.
 const WINDOW_PANE_NO_MODE: i32 = 0;
@@ -1389,7 +1443,22 @@ struct MenuEntry {
 struct menu {
     title: Vec<u8>,
     items: Vec<MenuEntry>,
+    /// The widest of the title and of the items.
     width: u32,
+    /// The widest item: the width of a menu with no border lines.
+    item_width: u32,
+}
+
+impl menu {
+    /// The width and the height of the menu with the border lines `lines`.
+    fn size(&self, lines: box_lines) -> (u32, u32) {
+        let count = self.items.len() as u32;
+        if lines == box_lines::BOX_LINES_NONE {
+            (self.item_width + 2, count)
+        } else {
+            (self.width + 4, count + 2)
+        }
+    }
 }
 
 /// Window mode flag: the pane status line is hidden while the pane is zoomed.
@@ -1551,8 +1620,15 @@ bitflags::bitflags! {
         const PANE_ACTIVITY = 0x40000;
         const PANE_CLOSEONCLICK = 0x80000;
         const PANE_CAPTUREALLKEYS = 0x100000;
-        const PANE_FLOATOVERZOOM = 0x200000;
+        const PANE_ALWAYSONTOP = 0x200000;
         const PANE_CLOSEONCANCEL = 0x400000;
+        /// The pane has a utmp record.
+        const PANE_UTMP = 0x800000;
+        /// The program used synchronized output on the alternate screen: that screen is not
+        /// batched.
+        const PANE_SYNCSEEN = 0x1000000;
+        /// Some client shows the pane (the pane-visible hook ran last).
+        const PANE_VISIBLE = 0x2000000;
     }
 }
 
@@ -1581,6 +1657,9 @@ struct window_pane {
     yoff: i32,
 
     flags: window_pane_flags,
+
+    /// The number of client scenes that show the pane.
+    visible_scenes: u32,
 
     sb_slider_y: u32,
     sb_slider_h: u32,
@@ -1615,6 +1694,9 @@ struct window_pane {
     cmd_start_time: time_t,
     cmd_end_time: time_t,
     cmd_status: i32,
+    /// The command line that OSC 133 C reported, escaped as a name.
+    cmd_line: Option<String>,
+    program: Option<Box<program_status>>,
 
     /// The event of the pty, set with `fd` and cleared with it: none if the pty is closed. It is
     /// before `fd`, so that a drop of the pane frees the event before the descriptor closes.
@@ -1630,9 +1712,8 @@ struct window_pane {
     resize_queue: VecDeque<window_pane_resize>,
     resize_timer: Timer,
     sync_timer: Timer,
-    /// The lines (one byte each, 1 for dirty) that were changed while the pane was in sync mode:
-    /// empty if none changed, else one byte for each line of the screen at the first change.
-    sync_dirty: Vec<u8>,
+    /// Draws the batched output of the pane.
+    write_timer: Timer,
 
     /// The input parser of the pty of the pane. The pane drops it in `window_pane_destroy`, before
     /// the pane itself goes (its drop writes to the pane).
@@ -1657,6 +1738,10 @@ struct window_pane {
     base: screen,
 
     status_screen: screen,
+    /// The dim of the border style that the status screen was built with.
+    status_dim: u32,
+    /// The draw of damage that made the status screen last: it is made once per draw.
+    status_generation: u32,
 
     /// The modes of the pane, newest first (the first is the one that shows). The entries are in
     /// the table `modes` of the server state.
@@ -1674,6 +1759,9 @@ struct window_pane {
     border_gc: grid_cell,
     active_border_gc_set: i32,
     active_border_gc: grid_cell,
+    /// The dim percentages of the two cached border styles.
+    border_dim: u32,
+    active_border_dim: u32,
 
     control_bg: i32,
     control_fg: i32,
@@ -1715,11 +1803,25 @@ bitflags::bitflags! {
         const ZOOMED = 0x8;
         const WASZOOMED = 0x10;
         const RESIZE = 0x20;
+        /// What is under the mouse may have changed: its pointer shape is set again.
+        const UPDATEPOINTER = 0x40;
     }
 }
 const WINDOW_ALERTFLAGS: window_flag = window_flag::BELL
     .union(window_flag::ACTIVITY)
     .union(window_flag::SILENCE);
+
+/// A damaged rectangle of a window, in cells of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct redraw_damage {
+    x: u32,
+    y: u32,
+    sx: u32,
+    sy: u32,
+    /// All of it is damage of a scroll that a terminal can do itself (C: `REDRAW_DAMAGE_SCROLL`).
+    #[cfg(feature = "images")]
+    scroll: bool,
+}
 
 /// Window structure.
 #[repr(C)]
@@ -1783,6 +1885,15 @@ struct window {
 
     /// Increased when the layout changes, so the redraw scenes cached by clients are rebuilt.
     redraw_scene_generation: u64,
+
+    /// The rectangles of the window to draw again, not yet drawn (`redraw_damage_window`).
+    damage: Vec<redraw_damage>,
+    /// Counts the sets of damage that have damage of a scroll.
+    #[cfg(feature = "images")]
+    scroll_generation: u64,
+    /// Has the pending damage a part that is damage of a scroll?
+    #[cfg(feature = "images")]
+    scroll_pending: bool,
 
     /// The menu shown on the window.
     menu: Option<MenuId>,
@@ -1932,6 +2043,16 @@ struct layout_geometry {
     yoff: i32,
 }
 
+/// The tiled geometry that a cell had before it was floated, and the generations of its parent
+/// after and before the removal.
+#[derive(Copy, Clone)]
+struct layout_saved {
+    /// `u32::MAX` in `sx`: nothing is saved.
+    g: layout_geometry,
+    generation: u32,
+    previous: u32,
+}
+
 /// Layout cell. A `LayoutTree` owns it (see `layout_tree.rs`).
 struct layout_cell {
     id: LayoutCellId,
@@ -1945,6 +2066,9 @@ struct layout_cell {
     g: layout_geometry,
     /// Size and position the cell had as a floating cell (`u32::MAX` / `i32::MAX`: none).
     fg: layout_geometry,
+    saved: layout_saved,
+    /// Counts the size changes of the split of a node (C `u_int`: it wraps).
+    generation: u32,
 
     wp: Option<PaneId>,
     /// The cells of a node, in order.
@@ -2006,6 +2130,9 @@ struct session {
 
     statusat: i32,
     statuslines: u32,
+    /// The side status line: -1 off, 0 left, 1 right.
+    sidestatusat: i32,
+    sidestatuswidth: u32,
 
     /// Taken at the free of the session (`session_free`), so the order of the free stays as it is.
     options: Option<Box<options>>,
@@ -2065,6 +2192,32 @@ fn MOUSE_RELEASE(b: u32) -> bool {
     b & MOUSE_MASK_BUTTONS == 3
 }
 
+impl mouse_event {
+    /// The columns of a side status line at the left edge.
+    fn side_left(&self) -> u32 {
+        if self.sideat == 0 { self.sidewidth } else { 0 }
+    }
+
+    /// Is the column `x` of the terminal in the sidebar, which is right of a side status line at
+    /// the left edge?
+    fn in_sidebar(&self, x: u32) -> bool {
+        x.checked_sub(self.side_left())
+            .is_some_and(|x| x < self.sidebar)
+    }
+
+    /// The column of the terminal where the window area is, for the column `x`: a side status line
+    /// at the left edge and the sidebar are not part of it (a column in them stays at the edge),
+    /// and a column in a side status line at the right edge is the last one before it.
+    fn window_x(&self, x: u32) -> u32 {
+        let x = match u32::try_from(self.sideat) {
+            Ok(0) if x >= self.sidewidth => x - self.sidewidth,
+            Ok(at) if at > 0 && x >= at => at - 1,
+            _ => x,
+        };
+        x.saturating_sub(self.sidebar)
+    }
+}
+
 /// Mouse input.
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -2076,8 +2229,11 @@ struct mouse_event {
 
     statusat: i32,
     statuslines: u32,
-    /// The columns of the agents sidebar: the window area starts at this terminal column.
+    /// The columns of the agents sidebar: they are left of the window area.
     sidebar: u32,
+    /// The first column of the side status line (-1: off) and its width.
+    sideat: i32,
+    sidewidth: u32,
 
     x: u32,
     y: u32,
@@ -2125,6 +2281,12 @@ bitflags::bitflags! {
         const TERM_SIXEL = 0x40;
         const TERM_INVALIDMS = 0x80;
         const TERM_NOREPLACE = 0x100;
+        const TERM_KITTYGRAPHICS = 0x200;
+        /// `cup` is the standard string of a VT100: it is written with no `tparm`.
+        const TERM_DIRECTCUP = 0x400;
+        /// `setrgbf` and `setrgbb` are the strings of the RGB feature.
+        const TERM_DIRECTRGB = 0x800;
+        const TERM_PROGRAMSTATUS = 0x1000;
     }
 }
 
@@ -2136,10 +2298,17 @@ struct tty_term {
     seq: u64,
     name: Vec<u8>,
     applied_features: i32,
+    /// The capability that writes italics: `sitm`, or `smso` as screen does.
+    italics: tty_code_code,
+    /// The attributes that SGR can reset one by one (none without `Esgr`).
+    separate_reset: grid_attr,
 
     acs: [[u8; 2]; c_uchar::MAX as usize + 1],
 
     codes: Vec<TtyCode>,
+    /// The expansions of setaf and setab for the colours 0 to 255; empty without the capability.
+    setaf: Vec<Vec<u8>>,
+    setab: Vec<Vec<u8>>,
     /// The variables of the expansion of the capabilities. A `RefCell` so that the readers take
     /// `&tty_term`.
     expand_context: std::cell::RefCell<ExpandContext>,
@@ -2165,14 +2334,22 @@ bitflags::bitflags! {
         const TTY_WINSIZEQUERY = 0x1000;
         const TTY_WAITFG = 0x2000;
         const TTY_WAITBG = 0x4000;
-        const TTY_BRACKETPASTE = 0x8000;
         const TTY_HAVESYNC = 0x10000;
+        const TTY_HAVEKITTYGRAPHICS = 0x20000;
+        const TTY_WINSZPIXELS = 0x40000;
+        const TTY_WINSZAPPLY = 0x80000;
+        /// The output is large: the timer gives the terminal a short time before the tty blocks.
+        const TTY_GRACE = 0x100000;
+        const TTY_NOBACKOFF = 0x200000;
+        const TTY_HAVEPROGRAMSTATUS = 0x400000;
     }
 }
 const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVEDA2)
     .union(tty_flags::TTY_HAVEXDA)
-    .union(tty_flags::TTY_HAVESYNC);
+    .union(tty_flags::TTY_HAVESYNC)
+    .union(tty_flags::TTY_HAVEKITTYGRAPHICS)
+    .union(tty_flags::TTY_HAVEPROGRAMSTATUS);
 
 /// Terminal style context: the default cell, the palette and the hyperlinks that apply to what is
 /// drawn. No palette or no hyperlinks means none. The context holds a copy of the default cell and
@@ -2195,14 +2372,10 @@ struct tty {
     /// and when the features of the terminal turn it on, and nothing else sets the flag after the
     /// client is identified.
     utf8: bool,
-    /// The overlay that the client shows: what it does and the ID of its popup. Zero bytes are
-    /// none.
-    overlay: Option<(&'static overlay_ops, PopupId)>,
-    /// True while the overlay hides cells: the tty asks it which cells it may draw. The popup
-    /// turns it off while it draws its own cells, and while it parses the output of its job.
-    overlay_clip: bool,
     /// The theme that the terminal of the client reported.
     theme: client_theme,
+    /// The theme that the theme colours are for, unknown with `theme` set to terminal.
+    active_theme: client_theme,
     /// The terminal colour for each theme colour, 8 (default) if none.
     theme_colours: [i32; COLOUR_THEME_COUNT],
     /// The number of bytes that the client lost because it did not keep up (`client_discarded`).
@@ -2212,6 +2385,11 @@ struct tty {
     start_timer: Timer,
     clipboard_timer: Timer,
     last_requests: time_t,
+    /// The OSC 7501 frame that the terminal has, or none.
+    program_status_last: Option<Vec<u8>>,
+    /// How the terminal shows images (`image_draw.rs`), none before the first selection.
+    #[cfg(feature = "images")]
+    image_backend: Option<image_draw::ImageBackend>,
 
     sx: u32,
     sy: u32,
@@ -2251,12 +2429,10 @@ struct tty {
     discarded: usize,
     /// The number of bytes that were added to the output (`client_written`).
     written: usize,
+    /// The length of the output when the synchronized update that is open began.
+    sync_offset: usize,
 
     tio: termios,
-    /// The ranges of `tty_check_overlay_range` when there is no overlay, made when first used.
-    /// Boxed so that a zeroed tty is valid.
-    r: Option<Box<visible_ranges>>,
-
     cell: grid_cell,
     last_cell: grid_cell,
 
@@ -2266,11 +2442,26 @@ struct tty {
     /// is not open.
     term: Option<Box<tty_term>>,
 
+    /// The window and its `scroll_generation` that the terminal got scroll commands for, and did
+    /// one of them have to draw the lines again instead?
+    #[cfg(feature = "images")]
+    scroll_window: Option<WindowId>,
+    #[cfg(feature = "images")]
+    scroll_generation: u64,
+    #[cfg(feature = "images")]
+    scroll_failed: bool,
+
     mouse_last_x: u32,
     mouse_last_y: u32,
     mouse_last_b: u32,
+    /// The modifiers of the last mouse event; -1 if the position is not known.
+    mouse_last_modifiers: i32,
+    /// The pointer shape that the terminal has, if tmux set one.
+    pointer: Option<Vec<u8>>,
     mouse_drag_flag: i32,
     mouse_drag_status: i32,
+    /// Where the drag started.
+    mouse_drag_location: key_code_mouse_location,
     mouse_drag_x: u32,
     mouse_drag_y: u32,
     mouse_scrolling_flag: i32,
@@ -2294,11 +2485,9 @@ enum TtyTarget {
     None,
     /// A pane, drawn by the screen writer.
     Pane(PaneId),
-    /// A pane, for the image commands: they have no redraw.
-    #[cfg(feature = "sixel")]
-    PaneImage(PaneId),
-    /// A popup.
-    Popup(PopupId),
+    /// A pane, for the scroll of the output that sync mode held back: where a command would
+    /// redraw the pane, redraws of the lines are collected, and the flush draws them.
+    PanePending(PaneId),
 }
 
 bitflags::bitflags! {
@@ -2314,7 +2503,6 @@ bitflags::bitflags! {
         /// The window is bigger than the client.
         const TTY_CTX_WINDOW_BIGGER = 0x4;
         const TTY_CTX_SYNC = 0x8;
-        const TTY_CTX_OVERLAY_SYNC = 0x10;
         /// Reset the cached cursor position after the cell.
         const TTY_CTX_CELL_INVALIDATE = 0x20;
         /// A floating pane overlaps the pane.
@@ -2329,8 +2517,6 @@ enum tty_ctx_data {
     None,
     /// A count: characters, lines, columns.
     N(u32),
-    #[cfg(feature = "sixel")]
-    Image(ImageId),
 }
 
 impl tty_ctx_data {
@@ -2348,7 +2534,7 @@ impl tty_ctx_data {
 /// terminals (`tty_send`) makes it from what it borrows, so the commands only read it for the
 /// time of the write.
 struct tty_src<'a> {
-    /// The screen of the write. An image drawn alone (`tty_draw_images`) has none.
+    /// The screen of the write.
     s: Option<&'a screen>,
     /// The cell of a cell command, or of the attributes of a line of cells.
     cell: Option<&'a grid_cell>,
@@ -2504,6 +2690,7 @@ bitflags::bitflags! {
         const CMD_FIND_EXACT_SESSION = 0x10;
         const CMD_FIND_EXACT_WINDOW = 0x20;
         const CMD_FIND_CANFAIL = 0x40;
+        const CMD_FIND_BEST_WINDOW = 0x80;
     }
 }
 
@@ -2514,7 +2701,16 @@ enum cmd_retval {
     CMD_RETURN_ERROR = -1,
     CMD_RETURN_NORMAL = 0,
     CMD_RETURN_WAIT,
+    /// Wait, but in a queue of an attached client only the run of the command waits.
+    CMD_RETURN_WAIT_DEFER,
     CMD_RETURN_STOP,
+}
+
+impl cmd_retval {
+    /// True if the item waits for `cmdq_continue_id`.
+    fn is_wait(self) -> bool {
+        matches!(self, Self::CMD_RETURN_WAIT | Self::CMD_RETURN_WAIT_DEFER)
+    }
 }
 
 bitflags::bitflags! {
@@ -2525,7 +2721,7 @@ bitflags::bitflags! {
         const CMD_PARSE_PARSEONLY = 0x2;
         const CMD_PARSE_NOALIAS = 0x4;
         const CMD_PARSE_VERBOSE = 0x8;
-        const CMD_PARSE_ONEGROUP = 0x10;
+        const CMD_PARSE_ONESEQUENCE = 0x10;
     }
 }
 
@@ -2609,6 +2805,7 @@ bitflags::bitflags! {
         const CMD_CLIENT_CFLAG = 0x8;
         const CMD_CLIENT_TFLAG = 0x10;
         const CMD_CLIENT_CANFAIL = 0x20;
+        const CMD_DEFERGUARD = 0x40;
     }
 }
 
@@ -2752,7 +2949,6 @@ bitflags::bitflags! {
         const SIZECHANGED        = 0x0000400000u64;
         const STATUSOFF          = 0x0000800000u64;
         const REDRAWSTATUSALWAYS = 0x0001000000u64;
-        const REDRAWOVERLAY      = 0x0002000000u64;
         const CONTROL_NOOUTPUT   = 0x0004000000u64;
         const DEFAULTSOCKET      = 0x0008000000u64;
         const STARTSERVER        = 0x0010000000u64;
@@ -2768,6 +2964,7 @@ bitflags::bitflags! {
         const WRITE_ACK          = 0x4000000000u64;
         const NO_DETACH_ON_DESTROY = 0x8000000000u64;
         const CONTROL_DISCARD    = 0x10000000000u64;
+        const SIDESTATUSOFF      = 0x20000000000u64;
     }
 }
 
@@ -2775,7 +2972,6 @@ const CLIENT_ALLREDRAWFLAGS: client_flag = client_flag::REDRAWWINDOW
     .union(client_flag::REDRAWSTATUS)
     .union(client_flag::REDRAWSTATUSALWAYS)
     .union(client_flag::REDRAWBORDERS)
-    .union(client_flag::REDRAWOVERLAY)
     .union(client_flag::REDRAWMENU);
 const CLIENT_UNATTACHEDFLAGS: client_flag = client_flag::DEAD
     .union(client_flag::SUSPENDED)
@@ -2865,7 +3061,7 @@ struct client {
     redraw: usize,
 
     /// The cached scene of the window the client draws (see `screen_redraw.rs`).
-    redraw_scene: Option<Box<redraw_scene>>,
+    redraw_scene: Option<Rc<redraw_scene>>,
 
     repeat_timer: Timer,
 
@@ -2928,6 +3124,7 @@ struct client {
 
     /// The agents sidebar (`src/agent_sidebar.rs`). All zero means hidden.
     agent_sidebar: AgentSidebar,
+    side_status: crate::status::SideStatus,
 }
 
 /// A field of a client that holds a C string (see `client::text`).
@@ -3150,7 +3347,7 @@ bitflags::bitflags! {
         const SPAWN_HORIZONTAL = 0x200;
         const SPAWN_SPLIT = 0x400;
         const SPAWN_MODAL = 0x800;
-        const SPAWN_FLOATOVERZOOM = 0x1000;
+        const SPAWN_ALWAYSONTOP = 0x1000;
     }
 }
 

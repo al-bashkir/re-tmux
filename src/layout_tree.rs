@@ -86,6 +86,12 @@ impl LayoutTree {
             parent,
             g: layout_geometry_init(),
             fg: layout_geometry_init(),
+            saved: layout_saved {
+                g: layout_geometry_init(),
+                generation: 0,
+                previous: 0,
+            },
+            generation: 0,
             wp: None,
             cells: Vec::new(),
         });
@@ -204,6 +210,7 @@ impl LayoutTree {
                         .is_some_and(|c| c.type_ == layout_type::LAYOUT_WINDOWPANE);
                     if only_nodes && is_leaf {
                         self.set_parent(child, None);
+                        self.forget_saved(child);
                     } else {
                         self.free_cell(child, only_nodes, panes);
                     }
@@ -273,8 +280,54 @@ impl LayoutTree {
         }
     }
 
-    /// Set the size and the offsets of a cell.
+    /// Make a cell floating or tiled.
+    pub fn set_floating(&mut self, id: LayoutCellId, floating: bool) {
+        if let Some(lc) = self.get_mut(id) {
+            if floating {
+                lc.flags |= LAYOUT_CELL_FLOATING;
+            } else {
+                lc.flags &= !LAYOUT_CELL_FLOATING;
+            }
+        }
+    }
+
+    /// Drop the tiled geometry that a cell saved.
+    pub fn forget_saved(&mut self, id: LayoutCellId) {
+        if let Some(lc) = self.get_mut(id) {
+            lc.saved.g.sx = u32::MAX;
+        }
+    }
+
+    /// Count a size change of the split of a node.
+    pub fn next_generation(&mut self, id: LayoutCellId) {
+        if let Some(lc) = self.get_mut(id) {
+            lc.generation = lc.generation.wrapping_add(1);
+        }
+    }
+
+    /// Set the size and the offsets of a cell, and count the change for the splits it is in (C
+    /// `layout_set_size`).
     pub fn set_size(&mut self, id: LayoutCellId, sx: u32, sy: u32, xoff: i32, yoff: i32) {
+        let Some(lc) = self.get(id) else {
+            return;
+        };
+        // Did the size change in the direction of a split of this type?
+        let (sx_changed, sy_changed) = (lc.g.sx != sx, lc.g.sy != sy);
+        let along = |type_| match type_ {
+            layout_type::LAYOUT_LEFTRIGHT => sx_changed,
+            layout_type::LAYOUT_TOPBOTTOM => sy_changed,
+            layout_type::LAYOUT_WINDOWPANE => false,
+        };
+        let split = along(lc.type_);
+        let parent = lc
+            .parent
+            .filter(|&p| self.get(p).is_some_and(|p| along(p.type_)) && self.takes_part(id));
+        if split {
+            self.next_generation(id);
+        }
+        if let Some(parent) = parent {
+            self.next_generation(parent);
+        }
         if let Some(lc) = self.get_mut(id) {
             lc.g = layout_geometry { sx, sy, xoff, yoff };
         }
@@ -377,6 +430,10 @@ impl LayoutTree {
 
         for item in &lc.cells {
             let child = self.get(item.id)?;
+            // A floating pane lies over the tiled cells: it has no border with them.
+            if child.flags & LAYOUT_CELL_FLOATING != 0 {
+                continue;
+            }
 
             if x as i32 >= child.g.xoff
                 && (x as i32) < child.g.xoff + child.g.sx as i32

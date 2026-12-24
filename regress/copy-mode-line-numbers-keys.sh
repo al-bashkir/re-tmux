@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the pane menu of tmux 3.8 has other item names.
 
 # The commands line-numbers-on, line-numbers-off and line-numbers-toggle show
 # and hide the line numbers of copy mode even when copy-mode-line-numbers is
@@ -26,13 +27,16 @@ sleep 1
 
 menu=$($TMUX list-keys -T root -F '#{key_command}' MouseDown3Pane) ||
 	fail "list-keys MouseDown3Pane"
-for text in "Hide Line Numbers" "Show Line Numbers" "send-keys -X line-numbers-toggle" \
+for text in "Line Numbers Off" "Line Numbers On" "send-keys -X line-numbers-toggle" \
     "Refresh Off" "Refresh On" "send-keys -X refresh-toggle"; do
 	case "$menu" in
 	*"$text"*) ;;
 	*) fail "menu has no: $text" ;;
 	esac
 done
+case "$menu" in
+*"{send -X open-output}"*|*"send-keys -X open-output"*) fail "menu has Edit" ;;
+esac
 
 # The option is off: the numbers are not shown until a command asks for them.
 [ "$($TMUX show -gwv copy-mode-line-numbers)" = off ] || fail "default is not off"

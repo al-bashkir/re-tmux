@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # A floating pane that scrolls behind a larger floating pane must not disturb
 # the larger pane, with or without left/right margin support in the terminal.
 # The larger pane spans the smaller one vertically and overlaps it only at its
@@ -14,8 +16,8 @@ export PATH TERM LC_ALL
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
 
 DIR=$(mktemp -d) || exit 1
-INNER_NAME=testA$
-OUTER_NAME=testB$
+INNER_NAME=testA$$
+OUTER_NAME=testB$$
 INNER="$TEST_TMUX -L$INNER_NAME -f/dev/null"
 OUTER="$TEST_TMUX -L$OUTER_NAME -f/dev/null"
 EMITTER=$DIR/emitter.pl
@@ -37,32 +39,6 @@ cleanup()
 	rm -rf "$DIR"
 }
 trap cleanup 0 1 15
-
-wait_outer_has()
-{
-	marker=$1
-	i=0
-	while [ "$i" -lt 50 ]; do
-		$OUTER capture-pane -p -t outer:0.0 >"$CAPTURE" 2>/dev/null || true
-		grep -q "$marker" "$CAPTURE" && return 0
-		sleep 0.1
-		i=$((i + 1))
-	done
-	fail "outer client did not show $marker"
-}
-
-wait_inner_has()
-{
-	marker=$1
-	i=0
-	while [ "$i" -lt 100 ]; do
-		$INNER capture-pane -p -t "$2" 2>/dev/null |
-		    grep -q "$marker" && return 0
-		sleep 0.1
-		i=$((i + 1))
-	done
-	fail "inner pane $2 did not contain $marker"
-}
 
 # Scrolling pane: wait for the trigger, then scroll it well past its height.
 cat >"$EMITTER" <<'PERL'
@@ -95,8 +71,8 @@ PERL
 
 for margins in off on; do
 	if [ "$margins" = on ]; then
-		INNER_NAME=testC$
-		OUTER_NAME=testD$
+		INNER_NAME=testC$$
+		OUTER_NAME=testD$$
 		INNER="$TEST_TMUX -L$INNER_NAME -f/dev/null"
 		OUTER="$TEST_TMUX -L$OUTER_NAME -f/dev/null"
 	fi
@@ -125,12 +101,15 @@ for margins in off on; do
 	    "$TEST_TMUX -L$INNER_NAME -f/dev/null attach -t inner" ||
 	    exit 1
 
-	wait_outer_has row18
+	wait_until capture_has_text row18 "$CAPTURE" \
+	    $OUTER capture-pane -p -t outer:0.0 ||
+		fail "outer client did not show row18"
 	sleep 0.5
 	$OUTER capture-pane -p -t outer:0.0 >"$DIR/before"
 
 	: >"$TRIGGER"
-	wait_inner_has SCROLL-DONE "$SMALL"
+	wait_for_text SCROLL-DONE $INNER capture-pane -p -t "$SMALL" ||
+		fail "inner pane $SMALL did not contain SCROLL-DONE"
 	sleep 0.5
 	$OUTER capture-pane -p -t outer:0.0 >"$CAPTURE"
 

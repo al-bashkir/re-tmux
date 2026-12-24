@@ -816,7 +816,9 @@ fn args_percentage_expanded(
     curval: i64,
     expand: impl Fn(&[u8]) -> Vec<u8>,
 ) -> Result<i64, &'static CStr> {
-    // C reads value[-1] for an empty value; here it is a number like any other (invalid).
+    if value.is_empty() {
+        return Err(c"empty");
+    }
     match value {
         [number @ .., b'%'] => args_text_to_num(&expand(number), 0, 1000)
             .and_then(|ll| args_percent_of(ll, minval, maxval, curval)),

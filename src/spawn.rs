@@ -43,6 +43,19 @@ struct Spawn<'a> {
     flags: spawn_flags,
 }
 
+/// A string option of a window (empty if the window or its options are gone).
+fn window_string_option(w: WindowId, name: &str) -> Vec<u8> {
+    with_state(|st| {
+        st.windows.with_any(w, |w| {
+            w.options
+                .as_deref()
+                .map(|o| until_nul(&o.string(name)).to_vec())
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
 /// A number option of a session (0 if the session or its options are gone).
 fn session_number_option(s: SessionId, name: &str) -> i64 {
     with_state(|st| {
@@ -198,6 +211,8 @@ fn spawn_window_graph(g: &mut Spawn<'_>) -> Result<WinlinkId, String> {
             ));
         }
 
+        // The saved layout of a zoom must not stay: its panes go.
+        window_unzoom_id(w, true);
         let Some(wp0) = window_respawn_first_pane_id(w) else {
             return Err(String::new());
         };
@@ -401,6 +416,7 @@ fn spawn_reset_control_clients(wp: PaneId) {
 /// its screen and its parser, and what the control clients had queued. The pane is live and has
 /// no process (or has one that `SPAWN_KILL` says to replace).
 fn spawn_reset_pane(wp: PaneId) {
+    window_pane_utmp_remove(wp);
     // The event goes first, then the descriptor.
     let old = with_state(|st| st.panes.with_mut_any(wp, |p| (p.event.take(), p.fd.take())));
     if let Some((event, fd)) = old {
@@ -410,6 +426,7 @@ fn spawn_reset_pane(wp: PaneId) {
         }
     }
     window_pane_reset_mode_all_id(wp);
+    window_pane_clear_program_status(wp, true);
     let ictx = with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
             screen_reinit(&mut p.base);
@@ -440,12 +457,15 @@ fn spawn_reset_pane(wp: PaneId) {
 }
 
 /// Store the command, the arguments and the working directory in a new pane.
-fn spawn_set_command(g: &Spawn<'_>, wp: PaneId, cwd: Option<CString>) {
+fn spawn_set_command(g: &Spawn<'_>, w: WindowId, wp: PaneId, cwd: Option<CString>) {
     // Now we have a pane with nothing running in it ready for the new
     // process. Work out the command and arguments and store the working
     // directory.
     let argv: Vec<CString> = if g.argv.is_empty() && !g.flags.intersects(SPAWN_RESPAWN) {
-        let cmd = session_string_option(g.s, "default-command");
+        let mut cmd = window_string_option(w, "window-default-command");
+        if cmd.is_empty() {
+            cmd = session_string_option(g.s, "default-command");
+        }
         if cmd.is_empty() {
             Vec::new()
         } else {
@@ -545,14 +565,6 @@ fn spawn_pane_graph(g: &Spawn<'_>) -> Result<PaneId, String> {
         {
             layout_set_cell_floating(cw, lc, true);
         }
-        if g.flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) {
-            with_state(|st| {
-                st.panes.with_mut_any(new_wp, |p| {
-                    p.flags |= window_pane_flags::PANE_FLOATOVERZOOM;
-                })
-            });
-        }
-
         // If the window is currently zoomed, window_set_active_pane calls window_unzoom,
         // which copies back the saved_layout_cell. A respawned pane keeps its own.
         let zoomed = with_state(|st| {
@@ -567,7 +579,7 @@ fn spawn_pane_graph(g: &Spawn<'_>) -> Result<PaneId, String> {
         }
     }
 
-    spawn_set_command(g, new_wp, cwd);
+    spawn_set_command(g, w, new_wp, cwd);
 
     spawn_process(g, new_wp, w, c)?;
     spawn_fire_pane_created(g, new_wp);
@@ -582,7 +594,7 @@ fn spawn_pane_graph(g: &Spawn<'_>) -> Result<PaneId, String> {
                 .with_mut_any(w, |win| win.modal_last = win.active_id)
         });
         window_link_modal_id(w, Some(new_wp));
-        window_redraw_active_switch_id(w, new_wp);
+        window_redraw_active_switch_id(w, new_wp, true);
         window_set_active_pane_id(w, new_wp, notify);
     } else {
         let (active, modal) =
@@ -748,6 +760,7 @@ fn spawn_process(
                     // The process of a respawned pane has gone (or is going): its exit must not
                     // close the empty pane.
                     p.pid = 0;
+                    p.tty.fill(0);
                 })
             });
             break 'complete;
@@ -759,27 +772,24 @@ fn spawn_process(
 
         // Store current working directory and change to new one.
         let home = find_home();
-        let path = std::env::current_dir();
+        // The server may be in a directory that is gone: it goes back to / then.
+        let path = std::env::current_dir().unwrap_or_else(|_| "/".into());
         let mut actual_cwd: Option<&CStr> = None;
-        if path.is_ok() {
-            if let Some(cwd) = &cwd
-                && std::env::set_current_dir(OsStr::from_bytes(cwd.to_bytes())).is_ok()
-            {
-                actual_cwd = Some(cwd);
-            } else if let Some(home) = home
-                && std::env::set_current_dir(OsStr::from_bytes(home.to_bytes())).is_ok()
-            {
-                actual_cwd = Some(home);
-            } else if std::env::set_current_dir("/").is_ok() {
-                actual_cwd = Some(c"/");
-            }
+        if let Some(cwd) = &cwd
+            && std::env::set_current_dir(OsStr::from_bytes(cwd.to_bytes())).is_ok()
+        {
+            actual_cwd = Some(cwd);
+        } else if let Some(home) = home
+            && std::env::set_current_dir(OsStr::from_bytes(home.to_bytes())).is_ok()
+        {
+            actual_cwd = Some(home);
+        } else if std::env::set_current_dir("/").is_ok() {
+            actual_cwd = Some(c"/");
         }
         // Change back to the old working directory, or home, or /.
         let restore_cwd = || {
             if actual_cwd.is_some()
-                && !path
-                    .as_ref()
-                    .is_ok_and(|p| std::env::set_current_dir(p).is_ok())
+                && std::env::set_current_dir(&path).is_err()
                 && !home.is_some_and(|h| {
                     std::env::set_current_dir(OsStr::from_bytes(h.to_bytes())).is_ok()
                 })
@@ -888,27 +898,11 @@ fn spawn_process(
     }
 
     // complete:
-    #[cfg(feature = "utempter")]
-    {
-        let cp = CString::new(format!("tmux({}).%{}", std::process::id() as c_long, wp.0))
-            .unwrap_or_default();
-        let added = with_state(|st| {
-            st.panes.with_any(wp, |p| {
-                let pty = p
-                    .pty()
-                    .filter(|_| !p.flags.intersects(window_pane_flags::PANE_EMPTY));
-                pty.map(|fd| crate::utempter::add_record(fd, &cp)).is_some()
-            })
-        });
-        if added == Some(true) {
-            let _ = sys::kill(std::process::id() as i32, SIGCHLD);
-        }
-    }
-
     with_state(|st| {
         st.panes
             .with_mut_any(wp, |p| p.flags &= !window_pane_flags::PANE_EXITED)
     });
+    window_pane_utmp_add(wp);
 
     let _ = sys::sigprocmask_set(&oldset);
     window_pane_set_event_id(wp);
@@ -1041,7 +1035,12 @@ pub fn spawn_editor_finish(wp: PaneId) {
 /// Run the editor on a copy of `buf` in a floating pane of the current window of the session of
 /// the client `client`. When it has exited, `done` gets the new text. Return the pane of the
 /// editor, or none if the editor could not be started (`done` is dropped then).
-pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<PaneId> {
+pub fn spawn_editor(
+    client: ClientId,
+    buf: &[u8],
+    editor: Option<&[u8]>,
+    done: EditDone,
+) -> Option<PaneId> {
     let s = with_state(|st| st.clients.with(client, client_session_id)).flatten()?;
     let wl = session_curw(s)?;
     let w = winlink_window(wl)?;
@@ -1050,7 +1049,7 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
         return None;
     }
 
-    let editor = options_global_string("editor");
+    let editor = editor.map_or_else(|| options_global_string("editor"), <[u8]>::to_vec);
     if editor.is_empty() {
         return None;
     }
@@ -1095,11 +1094,10 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
         return None;
     };
 
-    // The command is the editor and the file, the same text as for the popup editor. The
-    // file name has only letters and digits.
-    let cmd = format!("{} {}", String::from_utf8_lossy(&editor), es.path);
+    // The command is the editor and the file. The file name has only letters and digits.
+    let cmd = [until_nul(&editor), b" ", es.path.as_bytes()].concat();
     // A C string ends at its first NUL.
-    let cmd = CString::new(until_nul(cmd.as_bytes())).unwrap_or_default();
+    let cmd = CString::new(cmd).unwrap_or_default();
     let spec = PaneSpec {
         item: None,
         s,
@@ -1112,7 +1110,7 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
         cwd: Some(c"/tmp/"),
         flags: spawn_flags::SPAWN_FLOATING
             | spawn_flags::SPAWN_MODAL
-            | spawn_flags::SPAWN_FLOATOVERZOOM,
+            | spawn_flags::SPAWN_ALWAYSONTOP,
     };
     let result = spawn_pane_spec(&spec);
     window_pop_zoom_id(w);

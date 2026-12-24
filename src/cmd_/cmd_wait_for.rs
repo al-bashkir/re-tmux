@@ -23,17 +23,18 @@ pub static CMD_WAIT_FOR_ENTRY: cmd_entry = cmd_entry {
     name: "wait-for",
     alias: Some("wait"),
 
-    args: args_parse::new("EF:LSUlvw:", 1, 1, None),
-    usage: "[-ELSUlv] [-F format] [-w waiter] name",
+    args: args_parse::new("EF:LSUlo:svw:", 1, 1, None),
+    usage: "[-ELSUlsv] [-F filter] [-o format] [-w waiter] name",
 
-    flags: cmd_flag::empty(),
+    flags: cmd_flag::CMD_DEFERGUARD,
     exec: CmdExec::Safe(cmd_wait_for_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
 /// A command that waits for an event: the sink gets the event and continues the command, if the
-/// filter is true.
+/// filter is true and the waiter is not a stream.
+#[derive(Clone)]
 struct wait_event_item {
     /// The key of the waiter: the sink gets it in the bits of its data.
     id: u64,
@@ -41,7 +42,13 @@ struct wait_event_item {
     sink: Option<EventsSinkId>,
     name: String,
     filter: Option<Vec<u8>>,
+    /// What to print for an event that the filter takes.
+    format: Option<Vec<u8>>,
+    /// Print each event and go on with the wait.
+    stream: bool,
     verbose: bool,
+    /// The waiter handles an event: an event that this makes is not for it.
+    firing: bool,
 }
 
 /// The key of a `wait_event_item`, in the bits of the data of its sink.
@@ -158,43 +165,61 @@ fn cmd_wait_for_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     cmd_wait_for_wait(item, name)
 }
 
-/// Handle an event for a waiter: print it if wanted and continue the command if the filter is
-/// true or there is none. The data of the sink is the key of the waiter in its bits.
-fn cmd_wait_for_event_cb(_name: &str, ep: &event_payload, data: *mut c_void) {
-    let key: WaitEventId = id_from_bits(data);
-    let Some((item, sink, verbose, filter)) = WAIT_EVENT_ITEMS.with_borrow(|items| {
-        items
-            .iter()
-            .find(|wei| wei.id == key.0)
-            .map(|wei| (wei.item, wei.sink, wei.verbose, wei.filter.clone()))
+/// Handle an event for a waiter: print it if wanted, and continue the command if the filter is
+/// true or there is none, but not for a stream. The data of the sink is the key of the waiter in
+/// its bits.
+fn cmd_wait_for_event_cb(name: &str, ep: &event_payload, data: *mut c_void) {
+    let WaitEventId(key) = id_from_bits(data);
+    let Some(wei) = WAIT_EVENT_ITEMS.with_borrow_mut(|items| {
+        let wei = items.iter_mut().find(|wei| wei.id == key && !wei.firing)?;
+        wei.firing = true;
+        Some(wei.clone())
     }) else {
         return;
     };
 
-    if verbose {
+    if cmd_wait_for_event_print(&wei, name, ep) && !wei.stream {
+        cmd_wait_for_event_release(key);
+        return;
+    }
+    WAIT_EVENT_ITEMS.with_borrow_mut(|items| {
+        if let Some(wei) = items.iter_mut().find(|wei| wei.id == key) {
+            wei.firing = false;
+        }
+    });
+}
+
+/// Print an event as a waiter wants it. Gives false if the filter does not take the event.
+fn cmd_wait_for_event_print(wei: &wait_event_item, name: &str, ep: &event_payload) -> bool {
+    if wei.verbose {
         for (name, value) in event_payload_texts(ep) {
-            cmdq_print_id!(item, "{}={}", name, String::from_utf8_lossy(&value));
+            cmdq_print_id!(wei.item, "{}={}", name, String::from_utf8_lossy(&value));
         }
     }
 
-    if let Some(filter) = filter {
+    if wei.filter.is_some() || wei.format.is_some() {
         let mut ft = FormatTree::new(
-            cmdq_get_client_id(item),
-            Some(item),
+            cmdq_get_client_id(wei.item),
+            Some(wei.item),
             FORMAT_NONE,
             format_flags::FORMAT_NOJOBS,
         );
         event_payload_add_formats(ep, &mut ft, None);
-        if !format_true_bytes(&ft.expand(&filter)) {
-            return;
+        event_payload_add_formats(ep, &mut ft, Some("event_"));
+        if let Some(filter) = &wei.filter
+            && !format_true_bytes(&ft.expand(filter))
+        {
+            return false;
+        }
+        if let Some(format) = &wei.format {
+            cmdq_print_bytes_id(wei.item, &ft.expand(format));
+            return true;
         }
     }
-
-    WAIT_EVENT_ITEMS.with_borrow_mut(|items| items.retain(|wei| wei.id != key.0));
-    cmdq_continue_id(item);
-    if let Some(sink) = sink {
-        events_remove_sink(sink);
+    if wei.stream {
+        cmdq_print_bytes_id(wei.item, name.as_bytes());
     }
+    true
 }
 
 /// Take a waiter for an event out of the list, let its command go on and remove its sink.
@@ -221,7 +246,12 @@ fn cmd_wait_for_event(self_: &cmd, item: CmdqItemId, name: &[u8]) -> cmd_retval 
     let args = &self_.args;
     let raw_name = name;
     let name = String::from_utf8_lossy(name);
-    let filter = args.flag_values(b'F').last().and_then(args_value::as_bytes);
+    let flag_text = |flag| {
+        let value = args.flag_values(flag).last();
+        value.and_then(args_value::as_bytes).map(<[u8]>::to_vec)
+    };
+    let (filter, format) = (flag_text(b'F'), flag_text(b'o'));
+    let (stream, verbose) = (args.has(b's'), args.has(b'v'));
 
     if !hooks_valid_event_name(&name) {
         cmdq_error_bytes_id(item, &[b"invalid event: ", raw_name].concat());
@@ -234,8 +264,29 @@ fn cmd_wait_for_event(self_: &cmd, item: CmdqItemId, name: &[u8]) -> cmd_retval 
         return cmd_wait_for_event_wake(self_, item, &name);
     }
 
-    if cmdq_get_client_id(item).is_none() {
+    if stream && verbose {
+        cmdq_error_id!(item, "-s and -v cannot be used together");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    let Some(c) = cmdq_get_client_id(item) else {
         cmdq_error_id!(item, "not able to wait");
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let (session, control) = with_state(|st| {
+        st.clients.with_any(c, |c| {
+            (
+                c.session.is_some(),
+                c.flags.intersects(client_flag::CONTROL),
+            )
+        })
+    })
+    .unwrap_or_default();
+    if stream && (session || !file_can_print_id(c)) {
+        cmdq_error_id!(item, "can't stream from attached or control client");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    if verbose && filter.is_some() && control {
+        cmdq_error_id!(item, "-v and -F cannot be used together in control mode");
         return cmd_retval::CMD_RETURN_ERROR;
     }
 
@@ -250,8 +301,11 @@ fn cmd_wait_for_event(self_: &cmd, item: CmdqItemId, name: &[u8]) -> cmd_retval 
             item,
             sink: Some(sink),
             name: name.to_string(),
-            filter: filter.map(<[u8]>::to_vec),
-            verbose: args.has(b'v'),
+            filter,
+            format,
+            stream,
+            verbose,
+            firing: false,
         });
     });
     cmd_retval::CMD_RETURN_WAIT
@@ -266,8 +320,12 @@ fn cmd_wait_for_event_list(item: CmdqItemId, name: &str) -> cmd_retval {
             .map(|wei| wei.item)
             .collect()
     });
-    for waiter in waiters {
-        let client_name = cmd_wait_for_item_client_name(waiter);
+    // All the names before the first print: a print can end a waiter.
+    let names: Vec<_> = waiters
+        .into_iter()
+        .map(cmd_wait_for_item_client_name)
+        .collect();
+    for client_name in names {
         cmdq_print_id!(item, "{}", String::from_utf8_lossy(&client_name));
     }
     cmd_retval::CMD_RETURN_NORMAL
@@ -330,25 +388,27 @@ fn cmd_wait_for_wake(self_: &cmd, name: &[u8]) -> cmd_retval {
         .and_then(args_value::as_bytes)
         .unwrap_or_default();
 
-    with_channels(|channels| {
-        let found = channels.get_mut(name).is_some_and(|wc| {
-            [&mut wc.waiters, &mut wc.lockers].into_iter().any(|queue| {
-                let Some(i) = queue
+    // The item to wake, and if it waits for the lock.
+    let woken = with_channels(|channels| {
+        let wc = channels.get_mut(name)?;
+        let woken = [(&mut wc.waiters, false), (&mut wc.lockers, true)]
+            .into_iter()
+            .find_map(|(queue, locker)| {
+                let i = queue
                     .iter()
-                    .position(|&wi| cmd_wait_for_item_client_name(wi) == client_name)
-                else {
-                    return false;
-                };
-                if let Some(wi) = queue.remove(i) {
-                    cmdq_continue_id(wi);
-                }
-                true
-            })
-        });
-        if found {
-            cmd_wait_for_remove_empty(channels, name);
-        }
+                    .position(|&wi| cmd_wait_for_item_client_name(wi) == client_name)?;
+                Some((queue.remove(i)?, locker))
+            })?;
+        cmd_wait_for_remove_empty(channels, name);
+        Some(woken)
     });
+    if let Some((wi, locker)) = woken {
+        // The client does not get the lock: its wait-for -L fails.
+        if locker {
+            cmdq_error_bytes_id(wi, &[b"channel ", name, b" still locked"].concat());
+        }
+        cmdq_continue_id(wi);
+    }
     cmd_retval::CMD_RETURN_NORMAL
 }
 

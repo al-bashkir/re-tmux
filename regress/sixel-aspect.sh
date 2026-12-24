@@ -17,6 +17,7 @@ trap "rm -f $OUT" 0 1 15
 
 $TMUX -f/dev/null new -d -x40 -y10 "sleep 3; printf '\033P0;1q\"1;1;4;3#0;2;100;0;0#0~~~~-----~~~~\033\\\\'; sleep 3" || exit 1
 $TMUX set -g status off || exit 1
+$TMUX set -as terminal-features ',*:kittygraphics@' || exit 1
 $TMUX2 -f/dev/null new -d -x80 -y24 "env TERM=xterm-256color $TMUX -T sixel attach" || exit 1
 sleep 1
 # What the client writes to its terminal is the output of the outer pane.

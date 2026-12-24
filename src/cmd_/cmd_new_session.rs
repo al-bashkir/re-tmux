@@ -150,10 +150,11 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             None => target.s,
         };
         if let Some(as_) = as_ {
-            let name = with_state(|st| st.sessions.with_any(as_, |s| s.name.clone()));
+            // The session ID: a name can be empty or have a ':' or a '.'.
+            let target = format!("${}", as_.0);
             return cmd_attach_session(
                 item,
-                name.as_deref().map(str::as_bytes),
+                Some(target.as_bytes()),
                 args.has(b'D'),
                 args.has(b'X'),
                 false,
@@ -365,36 +366,45 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         tio,
     );
 
-    // Spawn the initial window.
-    let spec = WindowSpec {
-        item: Some(item),
-        s,
-        wl: None,
-        tc: if detached { None } else { c },
-        name: wname.as_deref().map(str::as_bytes),
-        argv: args.to_vector(),
-        environ: Environ::new(),
-        idx: -1,
-        cwd: value(b'c').map(args_value::as_string),
-        flags: spawn_flags::empty(),
-    };
-    if let Err(cause) = spawn_window_spec(&spec) {
-        session_destroy_id(s, false, "cmd_new_session_exec");
-        cmdq_error_id!(item, "create window failed: {}", cause);
-        return cmd_retval::CMD_RETURN_ERROR;
+    // Spawn the initial window only if there are no windows to share.
+    if sg.is_none() && groupwith.is_none() {
+        let spec = WindowSpec {
+            item: Some(item),
+            s,
+            wl: None,
+            tc: if detached { None } else { c },
+            name: wname.as_deref().map(str::as_bytes),
+            argv: args.to_vector(),
+            environ: Environ::new(),
+            idx: -1,
+            cwd: value(b'c').map(args_value::as_string),
+            flags: spawn_flags::empty(),
+        };
+        if let Err(cause) = spawn_window_spec(&spec) {
+            session_destroy_id(s, false, "cmd_new_session_exec");
+            cmdq_error_id!(item, "create window failed: {}", cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
     }
 
     // If a target session is given, this is to be part of a session group,
-    // so add it to the group and synchronize.
+    // so add it to the group, which gives it the windows.
     if let Some(group) = group {
         let sg = match (sg, groupwith) {
             (Some(sg), _) => sg,
             (None, Some(groupwith)) => {
-                let name = with_state(|st| {
+                let base = with_state(|st| {
                     st.sessions
                         .with_any(groupwith, |s| Rc::<str>::from(&*s.name))
                 })
                 .unwrap_or_default();
+                // An older group can have the name of the session: do not join it.
+                let mut name = base.clone();
+                let mut idx = 1u32;
+                while session_group_exists(&name) {
+                    name = format!("{base}-{idx}").into();
+                    idx += 1;
+                }
                 session_group_new(&name);
                 session_group_add_id(&name, groupwith);
                 name
@@ -406,10 +416,6 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             }
         };
         session_group_add_id(&sg, s);
-        session_group_synchronize_to(s);
-        if let Some(idx) = session_winlink_ids(s).next().and_then(winlink_idx) {
-            session_select_id(s, idx);
-        }
     }
     events_fire_session("session-created", s);
 
@@ -462,7 +468,7 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     cmdq_insert_hook_id(item, Some(&fs), format_args!("after-new-session"));
 
     if CFG_FINISHED.load(atomic::Ordering::Acquire) {
-        cfg_show_causes_id(Some(s));
+        cfg_show_causes_id(Some(s), false);
     }
 
     cmd_retval::CMD_RETURN_NORMAL

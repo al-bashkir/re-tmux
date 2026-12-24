@@ -17,6 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::ops::ControlFlow;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -190,24 +191,91 @@ pub fn server_create_socket(flags: client_flag) -> Result<OwnedFd, Vec<u8>> {
     })
 }
 
-/// Tidy up every hour.
-extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_void) {
-    let tv = timeval {
-        tv_sec: 3600,
-        tv_usec: 0,
-    };
+/// Nothing to do: the event only makes the loop run once more.
+extern "C-unwind" fn server_visibility_event(_fd: i32, _events: i16, _data: *mut c_void) {}
+
+/// The milliseconds with no input and no output before the server is idle.
+const SERVER_IDLE_DELAY: i64 = 1000;
+/// The milliseconds between two passes of the work of an idle server.
+const SERVER_IDLE_NEXT: i64 = 100;
+
+/// The time of the clock in whole seconds; it is zero if the clock fails.
+fn time_now() -> time_t {
+    now().map_or(0, |time| time.tv_sec)
+}
+
+/// Note input or output: the server is not idle.
+pub fn server_set_busy() {
+    with_state(|st| st.server.busy.set(true));
+}
+
+/// Run once an hour when the server is idle.
+fn server_each_hour() {
     let t = get_timer();
 
     format_tidy_jobs();
     plugin_tidy(std::time::Instant::now());
     sys::malloc_trim();
+    with_state(|st| st.server.last_hour.set(time_now()));
 
-    log_debug!(
-        "{}: took {} milliseconds",
-        "server_tidy_event",
-        get_timer() - t
-    );
-    with_state(|st| st.server.tidy.get().map(|tidy| tidy.add(Some(&tv))));
+    log_debug!("server_each_hour: {} milliseconds", get_timer() - t);
+}
+
+/// Compact the history lines that wait, for a few milliseconds. The grids of the panes and of
+/// their copy modes are the only ones with a history that stay after the call that made them.
+pub fn server_compact_grids() {
+    let mut pass = CompactPass::new();
+    with_state(|st| {
+        st.panes
+            .for_each_live_mut(|wp| pass.compact(wp.base.grid_mut()));
+        st.modes.for_each_live_mut(|wme| {
+            window_copy_backing_grid(wme).map_or(ControlFlow::Continue(()), |gd| pass.compact(gd))
+        });
+    });
+    pass.finish();
+}
+
+/// Wait for the server to be idle. A timer that is added starts again.
+fn server_idle_start(ms: i64) {
+    let tv = timeval {
+        tv_sec: ms / 1000,
+        tv_usec: ((ms % 1000) * 1000) as libc::suseconds_t,
+    };
+    with_state(|st| st.server.idle.get().map(|idle| idle.add(Some(&tv))));
+}
+
+/// Do anything that needs to happen when idle.
+extern "C-unwind" fn server_idle_event(_fd: i32, _events: i16, _data: *mut c_void) {
+    if with_state(|st| st.server.busy.get()) {
+        return;
+    }
+
+    if grid_needs_compact() {
+        server_compact_grids();
+    }
+    if server_hour_over(time_now()) {
+        server_each_hour();
+    }
+    if grid_needs_compact() {
+        server_idle_start(SERVER_IDLE_NEXT);
+    }
+}
+
+/// True if the hourly work did not run in the hour before `t`.
+fn server_hour_over(t: time_t) -> bool {
+    t - with_state(|st| st.server.last_hour.get()) >= 3600
+}
+
+/// Start the idle timer if there is work for an idle server. Input or output since the last call
+/// starts it again.
+fn server_idle_check() {
+    let (busy, pending) = with_state(|st| {
+        let pending = st.server.idle.get().is_some_and(Timer::pending);
+        (st.server.busy.replace(false), pending)
+    });
+    if (grid_needs_compact() || server_hour_over(current_time())) && (busy || !pending) {
+        server_idle_start(SERVER_IDLE_DELAY);
+    }
 }
 
 /// Make a socket pair and fork. In the parent, the result is the PID of the child and the parent
@@ -238,11 +306,6 @@ pub enum ServerLock {
     /// The lock file that guards the start, open, with its path: the server removes the file and
     /// closes it, and the parent closes it when `server_start` returns.
     File(OwnedFd, CString),
-    /// Descriptor 0. The client that systemd starts has no lock file, and tmux 3.8 passes 0 in its
-    /// place (`server_start (..., 0, NULL)`), so the server closes descriptor 0 where it would
-    /// close the lock file (`if (lockfd >= 0) { unlink (lockfile); free (lockfile); close (lockfd); }`).
-    #[cfg(systemd)]
-    Stdin,
 }
 
 /// Start the server. Unless `NOFORK` is set, the process forks: the parent (the client) gets its
@@ -260,10 +323,6 @@ pub fn server_start(
     lock: Option<ServerLock>,
 ) -> OwnedFd {
     crate::sys::assert_one_thread("server_start");
-    let tv: timeval = timeval {
-        tv_sec: 3600,
-        tv_usec: 0,
-    };
 
     // C ignores the results of the calls of the mask; a mask that could not be read is empty,
     // as the zeroed set of C.
@@ -332,7 +391,11 @@ pub fn server_start(
     // TODO pledge
 
     input_key_build();
-    utf8_update_width_cache(&options_global_array("codepoint-widths"));
+    utf8_update_width_cache(
+        &options_global_array("codepoint-widths"),
+        options_global_number("ambiguous-width") == 2,
+        unicode_cluster_width::from_option(options_global_number("unicode-cluster-width")),
+    );
     key_bindings_init();
     control_build_events();
     hooks_build_events();
@@ -344,6 +407,9 @@ pub fn server_start(
         tv_sec: 0,
         tv_usec: 0,
     }));
+
+    #[cfg(all(feature = "keyring", target_os = "linux"))]
+    crate::compat::keyring::fork_session_keyring();
 
     // The text of the error for the client, if the socket could not be made. A C string ends at
     // its first NUL byte.
@@ -376,8 +442,6 @@ pub fn server_start(
             let _ = sys::unlink(&lockfile);
             drop(lockfd);
         }
-        #[cfg(systemd)]
-        Some(ServerLock::Stdin) => sys::close_stdin(),
         None => {}
     }
 
@@ -397,16 +461,17 @@ pub fn server_start(
         }
     }
 
-    let mut tidy = Timer::new();
-    tidy.set(server_tidy_event, null_mut());
+    let mut idle = Timer::new();
+    idle.set(server_idle_event, null_mut());
     with_state(|st| {
+        st.server.last_hour.set(start_time().tv_sec);
         // The timer is set once: server_start runs once in a process.
-        if st.server.tidy.set(tidy).is_ok()
-            && let Some(tidy) = st.server.tidy.get()
-        {
-            tidy.add(Some(&tv));
-        }
+        st.server.idle.set(idle).is_ok()
     });
+
+    let mut visibility = Timer::new();
+    visibility.set(server_visibility_event, null_mut());
+    with_state(|st| st.server.visibility.set(visibility).is_ok());
 
     server_acl_init();
 
@@ -422,8 +487,7 @@ pub fn server_start(
 /// What the server does after each pass of its event loop: run the queued commands and the checks
 /// of the clients. The result is not 0 when the server ends.
 fn server_loop() -> i32 {
-    // The time of the clock in whole seconds; it is zero if the clock fails.
-    set_current_time(now().map_or(0, |time| time.tv_sec));
+    set_current_time(time_now());
 
     loop {
         let mut items = cmdq_next_in(None);
@@ -433,13 +497,24 @@ fn server_loop() -> i32 {
                 items += cmdq_next_in(Some(c));
             }
         }
+        for c in cmdq_dead_clients() {
+            items += cmdq_next_in(Some(c));
+        }
 
         if items == 0 {
             break;
         }
     }
 
-    server_client_loop();
+    if server_client_loop() {
+        with_state(|st| {
+            if let Some(visibility) = st.server.visibility.get() {
+                visibility.active(EV_TIMEOUT.into(), 1);
+            }
+        });
+    }
+
+    server_idle_check();
 
     #[cfg(debug_assertions)]
     graph_check();
@@ -630,6 +705,9 @@ fn server_signal(sig: i32) {
             server_send_exit();
         }
         libc::SIGCHLD => server_child_signal(),
+        // The socket that systemd made is not replaced.
+        #[cfg(systemd)]
+        libc::SIGUSR1 if crate::compat::systemd::systemd_activated() => {}
         libc::SIGUSR1 => {
             // Delete the accept event: take it out, so that no borrow lasts across the call.
             let ev = with_state(|st| st.server.accept.take());
@@ -695,7 +773,6 @@ fn server_child_exited(pid: pid_t, status: i32) {
                     .with_mut_any(id, |wp| wp.flags |= window_pane_flags::PANE_EXITED)
             });
 
-            window_pane_wait_finish_id(id);
             spawn_editor_finish(id);
 
             if window_pane_destroy_ready_id(id) {
@@ -751,6 +828,28 @@ pub fn server_add_message_bytes(text: &[u8]) {
 /// The messages of the log, the newest first (show-messages).
 pub fn server_messages() -> Vec<message_entry> {
     MESSAGE_LOG.with_borrow(|log| log.entries.iter().rev().cloned().collect())
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn the_hourly_work_waits_until_the_server_is_idle() {
+        let last_hour = || with_state(|st| st.server.last_hour.get());
+        let hour_ago = time_now() - 3600;
+        with_state(|st| st.server.last_hour.set(hour_ago));
+
+        server_set_busy();
+        server_idle_event(-1, 0, null_mut());
+        assert_eq!(last_hour(), hour_ago);
+
+        // The end of the pass of the loop.
+        server_idle_check();
+        server_idle_event(-1, 0, null_mut());
+        assert!(last_hour() > hour_ago);
+        assert!(!server_hour_over(time_now()));
+    }
 }
 
 #[cfg(test)]

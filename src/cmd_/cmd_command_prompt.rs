@@ -65,11 +65,6 @@ struct cmd_command_prompt_cdata {
     argv: RefCell<Vec<Vec<u8>>>,
 }
 
-/// A C string from bytes: the bytes up to the first NUL.
-pub(crate) fn c_string(bytes: &[u8]) -> CString {
-    CString::new(until_nul(bytes)).unwrap_or_default()
-}
-
 fn cmd_command_prompt_args_parse(_args: &args, _idx: u32) -> args_parse_type {
     args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING
 }
@@ -188,6 +183,13 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             prompt_type,
         );
     } else {
+        // The text of -I is expanded for the current target (as a mouse binding has it).
+        let current = cmdq_get_current_id(item);
+        let target = if inputs.is_some() && !args.has(b't') && current.is_valid() {
+            current
+        } else {
+            target
+        };
         status_prompt_set(
             tc,
             Some(target),
@@ -202,6 +204,7 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if !wait {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
+    cmdq_set_prompt_id(item);
     cmd_retval::CMD_RETURN_WAIT
 }
 

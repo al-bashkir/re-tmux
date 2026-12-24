@@ -1,11 +1,10 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: insert and delete line outside the scroll region do nothing.
 
 # CSI L (insert lines) and CSI M (delete lines) with the cursor above or below
-# the scroll region work on the whole screen, not on the region. With the
-# cursor in the region they work on the region, and a count that is larger
-# than the lines left in the region is cut. CSI 3 J deletes the history. No
-# line of the screen is wrapped, so the result is the same on tmux 3.8 and
-# in retmux.
+# the scroll region do nothing, as in xterm. With the cursor in the region they
+# work on the region, and a count that is larger than the lines left in the
+# region is cut. CSI 3 J deletes the history.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -41,21 +40,13 @@ check() {
 # Rows A to H, then a scroll region of the rows 3 to 6 (the cursor goes home).
 FILL='A\r\nB\r\nC\r\nD\r\nE\r\nF\r\nG\r\nH\033[3;6r'
 
-# Cursor above the region (row 2): all rows below it move.
-check il-above "$FILL\033[2;1H\033[2L" 'A/././B/C/D/E/F'
-check dl-above "$FILL\033[2;1H\033[2M" 'A/D/E/F/G/H/./.'
-
-# Cursor below the region (row 7): only the rows below it move.
-check il-below "$FILL\033[7;1H\033[L" 'A/B/C/D/E/F/./G'
-check dl-below "$FILL\033[7;1H\033[M" 'A/B/C/D/E/F/H/.'
-
-# A count that is larger than the screen below the cursor is cut. tmux 3.8
-# moves the lines that fit and clears only the rows that these lines leave: for
-# an insert of all rows below the cursor it moves no line and clears no row,
-# so the screen stays as it is. With 6 rows it moves row 2 to row 8.
+# Cursor above the region (row 2) or below it (row 7): nothing moves.
+check il-above "$FILL\033[2;1H\033[2L" 'A/B/C/D/E/F/G/H'
+check dl-above "$FILL\033[2;1H\033[2M" 'A/B/C/D/E/F/G/H'
+check il-below "$FILL\033[7;1H\033[L" 'A/B/C/D/E/F/G/H'
+check dl-below "$FILL\033[7;1H\033[M" 'A/B/C/D/E/F/G/H'
 check il-above-large "$FILL\033[2;1H\033[99L" 'A/B/C/D/E/F/G/H'
-check il-above-six "$FILL\033[2;1H\033[6L" 'A/./C/D/E/F/G/B'
-check dl-below-large "$FILL\033[7;1H\033[99M" 'A/B/C/D/E/F/./.'
+check dl-below-large "$FILL\033[7;1H\033[99M" 'A/B/C/D/E/F/G/H'
 
 # Cursor in the region: only the region changes.
 check il-in "$FILL\033[4;1H\033[2L" 'A/B/C/././D/G/H'

@@ -120,6 +120,8 @@ pub fn session_create_id(
         windows: RbIndex::new(),
         statusat: 0,
         statuslines: 0,
+        sidestatusat: -1,
+        sidestatuswidth: 0,
         options,
         flags: 0,
         attached: 0,
@@ -268,6 +270,7 @@ pub fn session_destroy_id(s: SessionId, notify: bool, from: impl std::fmt::Displ
     let cwd = with_state(|st| st.sessions.with_mut_any(s, |s| s.cwd.take()));
     drop(cwd);
 
+    options_free_monitors(OptionsOwner::Session(s));
     session_remove_ref_id(s, "session_destroy");
 }
 
@@ -533,6 +536,9 @@ pub fn session_set_current_id(s: SessionId, wl: Option<WinlinkId>) -> WindowMove
     }
     session_set_curw_id(s, Some(wl));
     let window = winlink_window(wl);
+    if let Some(window) = window {
+        window_set_update_pointer(window);
+    }
     if options_global_number("focus-events") != 0 {
         if let Some(old_window) = old.and_then(winlink_window) {
             window_update_focus_id(old_window);
@@ -634,9 +640,15 @@ pub fn session_group_new(name: &str) {
 /// Add a session to a session group, at the end of its list. A session that is in a group already
 /// is not added.
 pub fn session_group_add_id(group: &str, s: SessionId) {
-    if session_group_of(s).is_none()
-        && with_session_group_mut(group, |g| g.sessions.push(s)).is_some()
-    {
+    if session_group_of(s).is_some() {
+        return;
+    }
+    // The new session takes the windows of the first session of the group.
+    let target = with_session_group(group, |g| g.sessions.first().copied()).flatten();
+    if with_session_group_mut(group, |g| g.sessions.push(s)).is_some() {
+        if let Some(target) = target {
+            session_group_synchronize1(target, s);
+        }
         session_group_fire("session-added-to-group", group, s);
     }
 }
@@ -670,17 +682,6 @@ pub fn session_group_remove(s: SessionId) {
     if emptied == Some(true) {
         // The drop frees the name and the group.
         drop(remove_session_group(&group));
-    }
-}
-
-/// Synchronize a session to its session group.
-pub fn session_group_synchronize_to(s: SessionId) {
-    let Some(group) = session_group_of(s) else {
-        return;
-    };
-
-    if let Some(target) = session_group_session_ids(&group).find(|&target| target != s) {
-        session_group_synchronize1(target, s);
     }
 }
 
@@ -738,9 +739,6 @@ pub fn session_group_synchronize1(target: SessionId, s: SessionId) {
 
     // Fix up the current window.
     if let Some(curw) = session_curw(s) {
-        let wl = winlink_idx(curw).and_then(|idx| session_winlink_at(s, idx));
-        session_set_curw_id(s, wl);
-    } else if let Some(curw) = session_curw(target) {
         let wl = winlink_idx(curw).and_then(|idx| session_winlink_at(s, idx));
         session_set_curw_id(s, wl);
     }

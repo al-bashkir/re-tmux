@@ -98,10 +98,12 @@ check 'a#{pid}b' 'c#{pid}d'
 check 'a,b}c' '{d};"e"'
 check 'x$HOME;y' '~#S'
 
-# The M- binding has the same command.
+# The other three bindings have the same command.
 want=$($INNER list-keys -T root MouseDown3StatusLeft | sed 's/.*run-shell/run-shell/')
 [ -n "$want" ] || { echo "MouseDown3StatusLeft is not bound" >&2; exit 1; }
-got=$($INNER list-keys -T root M-MouseDown3StatusLeft | sed 's/.*run-shell/run-shell/')
-[ "$got" = "$want" ] || { echo "M-MouseDown3StatusLeft: got '$got'" >&2; status=1; }
+for key in M-MouseDown3StatusLeft MouseDown3SideStatusLeft M-MouseDown3SideStatusLeft; do
+	got=$($INNER list-keys -T root $key | sed 's/.*run-shell/run-shell/')
+	[ "$got" = "$want" ] || { echo "$key: got '$got'" >&2; status=1; }
+done
 
 exit $status

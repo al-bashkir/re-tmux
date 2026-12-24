@@ -147,6 +147,15 @@ wait_blurred "a did not end the focus"
 wait_until "the pane did not get a" \
 	'$TMUX capture-pane -p -t"$($TMUX display -p -c "$client" "#{pane_id}")" | grep -q "a$"'
 
+# A bracketed paste is text: its k does not move the selection, the pane gets it and the sidebar
+# gives the focus back.
+key C-b a
+wait_until "the sidebar has no focus" '[ -n "$(selected)" ]'
+key -H 1b 5b 32 30 30 7e 6b 6b 6b 1b 5b 32 30 31 7e
+wait_blurred "a paste did not end the focus"
+wait_until "the pane did not get the paste" \
+	'$TMUX capture-pane -p -t"$($TMUX display -p -c "$client" "#{pane_id}")" | grep -q "kkk"'
+
 # q hides the sidebar: the window gets its width back.
 key C-b a
 wait_until "the sidebar has no focus" '[ -n "$(selected)" ]'

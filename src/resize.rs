@@ -48,7 +48,8 @@ fn client_state(c: ClientId) -> Option<(client_flag, Option<SessionId>)> {
 }
 
 /// What the size of a window needs from a client: the size of its terminal (less the columns of
-/// the sidebar), the lines of its status line, and the size of a cell in pixels.
+/// the side status line and the sidebar), the lines of its status line, and the size of a cell in
+/// pixels.
 struct ClientSize {
     sx: u32,
     sy: u32,
@@ -61,7 +62,7 @@ struct ClientSize {
 fn client_size(c: ClientId) -> Option<ClientSize> {
     with_state(|st| {
         st.clients.with_any(c, |c| ClientSize {
-            sx: c.tty.sx - sidebar_width(c),
+            sx: c.tty.sx.saturating_sub(status_window_taken(c)),
             sy: c.tty.sy,
             xpixel: c.tty.xpixel,
             ypixel: c.tty.ypixel,
@@ -148,7 +149,10 @@ pub fn resize_window(w: WindowId, mut sx: u32, mut sy: u32, xpixel: i32, ypixel:
     // Resize the layout first.
     layout_resize(w, sx, sy);
 
-    // Resize the window, it can be no smaller than the layout.
+    // Resize the window, it can be no smaller than the layout unless only floating panes are
+    // in it.
+    let tiled = layout_root(w)
+        .is_some_and(|root| crate::layout::read_tree(w, |t| t.takes_part(root)) == Some(true));
     // A window always has a layout; the size 0 only keeps this code sound without one.
     let root = layout_root(w)
         .and_then(|root| layout_cell_geometry(w, root))
@@ -158,11 +162,9 @@ pub fn resize_window(w: WindowId, mut sx: u32, mut sy: u32, xpixel: i32, ypixel:
             xoff: 0,
             yoff: 0,
         });
-    if sx < root.sx {
-        sx = root.sx;
-    }
-    if sy < root.sy {
-        sy = root.sy;
+    if tiled {
+        sx = sx.max(root.sx);
+        sy = sy.max(root.sy);
     }
     window_resize_id(w, sx, sy, xpixel, ypixel);
     log_debug!(
@@ -254,6 +256,8 @@ struct WindowInfo {
     id: WindowId,
     manual_sx: u32,
     manual_sy: u32,
+    xpixel: u32,
+    ypixel: u32,
     /// The latest client.
     latest: Option<ClientId>,
 }
@@ -276,6 +280,8 @@ pub fn clients_calculate_size(
                 id: w,
                 manual_sx: win.manual_sx,
                 manual_sy: win.manual_sy,
+                xpixel: win.xpixel,
+                ypixel: win.ypixel,
                 latest: win.latest,
             })
         })
@@ -301,8 +307,11 @@ pub fn clients_calculate_size(
     } else {
         (u32::MAX, u32::MAX)
     };
-    let mut xpixel = 0;
-    let mut ypixel = 0;
+    // A window of manual size keeps its pixel size.
+    let (mut xpixel, mut ypixel) = win
+        .as_ref()
+        .filter(|_| type_ == window_size_option::WINDOW_SIZE_MANUAL)
+        .map_or((0, 0), |win| (win.xpixel, win.ypixel));
 
     // For latest, count the number of clients with this window. We only
     // care if there is more than one.
@@ -598,15 +607,13 @@ pub fn recalculate_size(w: WindowId, now: bool) {
 
     // Do not attempt to resize windows which have no pane, they must be on
     // the way to destruction.
-    let Some((no_pane, sx, sy, flags, new_sx, new_sy, options)) = with_state(|st| {
+    let Some((no_pane, old, flags, new, options)) = with_state(|st| {
         st.windows.with_any(w, |win| {
             (
                 win.active_id.is_none(),
-                win.sx,
-                win.sy,
+                (win.sx, win.sy, win.xpixel, win.ypixel),
                 win.flags,
-                win.new_sx,
-                win.new_sy,
+                (win.new_sx, win.new_sy, win.new_xpixel, win.new_ypixel),
                 win.options
                     .as_deref()
                     .map(|o| (o.number("window-size"), o.number("aggressive-resize"))),
@@ -618,7 +625,7 @@ pub fn recalculate_size(w: WindowId, now: bool) {
     if no_pane {
         return;
     }
-    log_debug!("{}: @{} is {}x{}", __func__, w.0, sx, sy);
+    log_debug!("{}: @{} is {}x{}", __func__, w.0, old.0, old.1);
     let Some((type_, current)) = options else {
         return;
     };
@@ -630,7 +637,7 @@ pub fn recalculate_size(w: WindowId, now: bool) {
     let current = current != 0;
 
     // Look for a suitable client and get the new size.
-    let (mut changed, size) = clients_calculate_size(
+    let (mut changed, mut size) = clients_calculate_size(
         type_,
         current,
         None,
@@ -638,14 +645,21 @@ pub fn recalculate_size(w: WindowId, now: bool) {
         Some(w),
         recalculate_size_skip_client,
     );
+    if size.xpixel == 0 {
+        size.xpixel = DEFAULT_XPIXEL;
+    }
+    if size.ypixel == 0 {
+        size.ypixel = DEFAULT_YPIXEL;
+    }
 
     // Make sure the size has actually changed. If the window has already
     // got a resize scheduled, then use the new size; otherwise the old.
-    if flags.intersects(window_flag::RESIZE) {
-        if !now && changed && new_sx == size.sx && new_sy == size.sy {
-            changed = false;
-        }
-    } else if !now && changed && sx == size.sx && sy == size.sy {
+    let last = if flags.intersects(window_flag::RESIZE) {
+        new
+    } else {
+        old
+    };
+    if !now && changed && last == (size.sx, size.sy, size.xpixel, size.ypixel) {
         changed = false;
     }
 
@@ -699,8 +713,6 @@ pub fn recalculate_sizes_now(now: bool) {
     // Increment attached count and check the status line size for each
     // client.
     for c in all_client_ids() {
-        // The check reads the other clients: it runs before the scope of this client.
-        let ignored = ignore_client_size(c);
         with_state(|st| {
             st.clients.with_mut(c, |cl| {
                 let s = client_session_id(cl);
@@ -710,17 +722,22 @@ pub fn recalculate_sizes_now(now: bool) {
                     st.sessions
                         .with_mut(s, |s| s.attached = s.attached.wrapping_add(1));
                 }
-                if ignored {
+                // Also a client whose size is ignored has a status line or none.
+                let Some((statuslines, sideat, sidewidth)) = s.and_then(|s| {
+                    st.sessions
+                        .with(s, |s| (s.statuslines, s.sidestatusat, s.sidestatuswidth))
+                }) else {
                     return;
-                }
-                // A client that counts has a session.
-                let statuslines = s.and_then(|s| st.sessions.with(s, |s| s.statuslines));
-                if statuslines.is_some_and(|lines| cl.tty.sy <= lines)
-                    || cl.flags.intersects(client_flag::CONTROL)
-                {
+                };
+                if cl.tty.sy <= statuslines || cl.flags.intersects(client_flag::CONTROL) {
                     cl.flags |= client_flag::STATUSOFF;
                 } else {
                     cl.flags &= !client_flag::STATUSOFF;
+                }
+                if sideat != -1 && cl.tty.sx <= sidewidth {
+                    cl.flags |= client_flag::SIDESTATUSOFF;
+                } else {
+                    cl.flags &= !client_flag::SIDESTATUSOFF;
                 }
             })
         });

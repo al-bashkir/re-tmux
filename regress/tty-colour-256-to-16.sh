@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: the colours are reset before the line is cleared.
 
 # A cell with a colour of the 256 colour palette is drawn to a terminal that has
 # only 8 colours (TERM=ansi) with the nearest colour of the 8. The outer server
@@ -48,7 +49,7 @@ $OUTER set-option -g status off || exit 1
 # The outer pane shows only what changes from cell to cell: A red (31), B blue
 # (34), C white on blue (37, 44), D black background (40) with the foreground
 # kept, E black foreground (30).
-want='033[31mA033[34mB033[37m033[44mC033[40mD033[30mE\n'
+want='033[31mA033[34mB033[37m033[44mC033[40mD033[30mE033[39m033[49m\n'
 i=0
 while [ "$i" -lt 50 ]; do
 	got=$($OUTER capture-pane -p -e -t outer | sed -n 1p | od -An -c | tr -d ' \n')

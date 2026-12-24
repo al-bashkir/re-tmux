@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::libc::{sscanf_hex, sscanf_user, wcrtomb};
+use crate::libc::{scan_whole_uint, sscanf_hex};
 use crate::*;
 
 #[repr(C)]
@@ -63,6 +63,12 @@ macro_rules! KEYC_MOUSE_STRING {
                 $t,
                 0,
                 KEYC_MOUSE_LOCATION_STATUS_DEFAULT
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, "SideStatusBorder"),
+                $t,
+                0,
+                KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER
             ),
             KEYC_MOUSE_ENTRY!(
                 concat!($s, "ScrollbarUp"),
@@ -138,6 +144,12 @@ macro_rules! KEYC_MOUSE_STRING_I {
                 $t,
                 $i,
                 KEYC_MOUSE_LOCATION_STATUS_DEFAULT
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "SideStatusBorder"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER
             ),
             KEYC_MOUSE_ENTRY!(
                 concat!($s, $i, "ScrollbarUp"),
@@ -240,13 +252,119 @@ macro_rules! KEYC_MOUSE_STRING11 {
         concat_array!($out, $out_i, KEYC_MOUSE_STRING_I!($t, $s, 9));
         concat_array!($out, $out_i, KEYC_MOUSE_STRING_I!($t, $s, 10));
         concat_array!($out, $out_i, KEYC_MOUSE_STRING_I!($t, $s, 11));
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 1, 1);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 2, 2);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 3, 3);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 6, 6);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 7, 7);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 8, 8);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 9, 9);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 10, 10);
+        KEYC_SIDE_STRING!($out, $out_i, $t, $s, 11, 11);
     };
 }
 
-static KEY_STRING_TABLE: [key_string_table_entry; 1379] = const {
+// The side status line entries of one mouse key type: `$i` is the number in the name ("" for
+// none) and `$b` the button.
+macro_rules! KEYC_SIDE_STRING {
+    ($out:ident, $out_i:ident, $t:ident, $s:literal, $i:literal, $b:literal) => {
+        concat_array!(
+            $out,
+            $out_i,
+            [
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatus"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusLeft"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_LEFT
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusRight"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_RIGHT
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusDefault"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_DEFAULT
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl0"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL0
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl1"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL1
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl2"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL2
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl3"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL3
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl4"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL4
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl5"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL5
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl6"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL6
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl7"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL7
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl8"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL8
+                ),
+                KEYC_MOUSE_ENTRY!(
+                    concat!($s, $i, "SideStatusControl9"),
+                    $t,
+                    $b,
+                    KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL9
+                ),
+            ]
+        );
+    };
+}
+
+static KEY_STRING_TABLE: [key_string_table_entry; 2369] = const {
     let mut out_i: usize = 0;
-    let mut out: [key_string_table_entry; 1379] =
-        [key_string_table_entry { string: "", key: 0 }; 1379];
+    let mut out: [key_string_table_entry; 2369] =
+        [key_string_table_entry { string: "", key: 0 }; 2369];
 
     let function_keys = [
         key_string_table_entry::new("F1", keyc::KEYC_F1 as u64 | KEYC_IMPLIED_META),
@@ -347,6 +465,100 @@ static KEY_STRING_TABLE: [key_string_table_entry; 1379] = const {
     concat_array!(out, out_i, function_keys);
 
     // Mouse keys.
+    let side_moves = [
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatus",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusLeft",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_LEFT
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusRight",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_RIGHT
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusDefault",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_DEFAULT
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusBorder",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_BORDER
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl0",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL0
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl1",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL1
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl2",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL2
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl3",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL3
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl4",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL4
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl5",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL5
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl6",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL6
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl7",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL7
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl8",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL8
+        ),
+        KEYC_MOUSE_ENTRY!(
+            "MouseMoveSideStatusControl9",
+            KEYC_TYPE_MOUSEMOVE,
+            0,
+            KEYC_MOUSE_LOCATION_SIDE_STATUS_CONTROL9
+        ),
+    ];
+    concat_array!(out, out_i, side_moves);
+
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_MOUSEDOWN, "MouseDown");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_MOUSEUP, "MouseUp");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_MOUSEDRAG, "MouseDrag");
@@ -357,6 +569,8 @@ static KEY_STRING_TABLE: [key_string_table_entry; 1379] = const {
         out_i,
         KEYC_MOUSE_STRING!(KEYC_TYPE_WHEELDOWN, "WheelDown")
     );
+    KEYC_SIDE_STRING!(out, out_i, KEYC_TYPE_WHEELUP, "WheelUp", "", 0);
+    KEYC_SIDE_STRING!(out, out_i, KEYC_TYPE_WHEELDOWN, "WheelDown", "", 0);
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_SECONDCLICK, "SecondClick");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_DOUBLECLICK, "DoubleClick");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_TRIPLECLICK, "TripleClick");
@@ -373,9 +587,7 @@ pub fn key_string_search_table(string: &[u8]) -> key_code {
         }
     }
 
-    // The string has no NUL, so CString::new does not fail.
-    if let Ok(text) = std::ffi::CString::new(string)
-        && let Some(user) = sscanf_user(&text)
+    if let Some(user) = string.strip_prefix(b"User").and_then(scan_whole_uint)
         && user <= KEYC_NUSER as u32
     {
         return KEYC_USER + user as u64;
@@ -405,7 +617,6 @@ pub fn key_string_get_modifiers(string: &mut &[u8]) -> Option<key_code> {
 }
 
 // TODO
-const MB_LEN_MAX: usize = 16;
 
 /// Lookup a string and convert to a key value. The string ends at the first NUL, as a C string.
 pub fn key_string_lookup_string(string: &[u8]) -> key_code {
@@ -432,19 +643,11 @@ pub fn key_string_lookup_string(string: &[u8]) -> key_code {
         if u < 32 {
             return u as u64;
         }
-        let mut m = [0u8; MB_LEN_MAX];
-        let Ok(mlen) = wcrtomb(u as i32, &mut m) else {
+        let mut ud = utf8_data::default();
+        if utf8_fromwc(u as i32, &mut ud) != utf8_state::UTF8_DONE {
             return KEYC_UNKNOWN;
-        };
-        let Some(bytes) = m.get(..mlen).filter(|b| !b.is_empty()) else {
-            return KEYC_UNKNOWN;
-        };
-
-        let chars = utf8_from_bytes(bytes);
-        let [ud] = chars.as_slice() else {
-            return KEYC_UNKNOWN;
-        };
-        let (state, uc) = utf8_from_data(ud);
+        }
+        let (state, uc) = utf8_from_data(&ud);
         if state != utf8_state::UTF8_DONE {
             return KEYC_UNKNOWN;
         }
@@ -616,6 +819,7 @@ pub fn key_string_lookup_key(mut key: key_code, with_flags: i32) -> Vec<u8> {
             (KEYC_IMPLIED_META, b'I'),
             (KEYC_BUILD_MODIFIERS, b'B'),
             (KEYC_SENT, b'S'),
+            (KEYC_PASTE, b'P'),
         ] {
             if saved & flag != 0 {
                 out.push(letter);
@@ -643,27 +847,42 @@ mod tests {
     ];
     const WHEEL_TYPES: [(&str, u64); 2] = [("WheelDown", 8), ("WheelUp", 9)];
     const BUTTONS: [u64; 9] = [1, 2, 3, 6, 7, 8, 9, 10, 11];
-    const LOCATIONS: [(&str, u64); 20] = [
+    const LOCATIONS: [(&str, u64); 35] = [
+        ("SideStatus", 21),
+        ("SideStatusLeft", 22),
+        ("SideStatusRight", 23),
+        ("SideStatusDefault", 24),
+        ("SideStatusControl0", 25),
+        ("SideStatusControl1", 26),
+        ("SideStatusControl2", 27),
+        ("SideStatusControl3", 28),
+        ("SideStatusControl4", 29),
+        ("SideStatusControl5", 30),
+        ("SideStatusControl6", 31),
+        ("SideStatusControl7", 32),
+        ("SideStatusControl8", 33),
+        ("SideStatusControl9", 34),
         ("Pane", 0),
         ("Status", 1),
         ("StatusLeft", 2),
         ("StatusRight", 3),
         ("StatusDefault", 4),
-        ("Border", 5),
-        ("ScrollbarUp", 6),
-        ("ScrollbarSlider", 7),
-        ("ScrollbarDown", 8),
-        ("Empty", 9),
-        ("Control0", 10),
-        ("Control1", 11),
-        ("Control2", 12),
-        ("Control3", 13),
-        ("Control4", 14),
-        ("Control5", 15),
-        ("Control6", 16),
-        ("Control7", 17),
-        ("Control8", 18),
-        ("Control9", 19),
+        ("SideStatusBorder", 5),
+        ("Border", 6),
+        ("ScrollbarUp", 7),
+        ("ScrollbarSlider", 8),
+        ("ScrollbarDown", 9),
+        ("Empty", 10),
+        ("Control0", 11),
+        ("Control1", 12),
+        ("Control2", 13),
+        ("Control3", 14),
+        ("Control4", 15),
+        ("Control5", 16),
+        ("Control6", 17),
+        ("Control7", 18),
+        ("Control8", 19),
+        ("Control9", 20),
     ];
 
     fn parse(s: &str) -> key_code {
@@ -711,13 +930,14 @@ mod tests {
             }
         }
         // All of them are in the table and nothing else is a mouse key there.
-        assert_eq!(n, 20 * (7 * 9 + 2));
+        assert_eq!(n, 35 * (7 * 9 + 2));
+        // And the 15 names of the moves on the side status line.
         assert_eq!(
             KEY_STRING_TABLE
                 .iter()
                 .filter(|e| KEYC_IS_MOUSE(e.key))
                 .count(),
-            n
+            n + 15
         );
 
         // Modifiers and flags go on top and do not change the key.
@@ -740,7 +960,7 @@ mod tests {
             ("MouseMoveStatus", 1),
             ("MouseMoveStatusLeft", 2),
             ("MouseMoveStatusRight", 3),
-            ("MouseMoveBorder", 5),
+            ("MouseMoveBorder", 6),
         ] {
             assert_eq!(name((3u64 << 32) | loc, 0), s);
         }
@@ -885,13 +1105,9 @@ mod tests {
         assert_eq!(lookup(b"0xe9"), lookup("\u{e9}".as_bytes()));
         assert_eq!(lookup(b"0x1f600"), lookup("\u{1f600}".as_bytes()));
         assert!(KEYC_IS_UNICODE(lookup(b"0x1f600")));
-        // wctomb of glibc writes a value above U+10FFFF; the C library of macOS refuses it.
-        if cfg!(target_env = "gnu") {
-            assert!(KEYC_IS_UNICODE(lookup(b"0x110000")));
-        } else {
-            assert_eq!(lookup(b"0x110000"), KEYC_UNKNOWN);
-        }
         for s in [
+            // Above U+10FFFF, also when wctomb of the C library takes it.
+            &b"0x110000"[..],
             &b"0x"[..],
             b"0xzz",
             b"0x-1",
@@ -905,20 +1121,26 @@ mod tests {
 
     #[test]
     fn lookup_user_forms() {
-        // "User%u": sscanf skips white space, takes a sign and reads the digits only.
+        // "User%u": sscanf skips white space and takes a sign. Nothing may follow the digits.
         for (s, n) in [
             (&b"User5"[..], 5),
             (b"User 5", 5),
             (b"User+5", 5),
             (b"User 05", 5),
-            (b"User5x", 5),
-            (b"User0x5", 0),
             (b"User1000", 1000),
             (b"User4294967297", 1),
         ] {
             assert_eq!(lookup(s), KEYC_USER + n, "{}", String::from_utf8_lossy(s));
         }
-        for s in [&b"User"[..], b"user5", b"User-1", b"User1001", b"User 1001"] {
+        for s in [
+            &b"User"[..],
+            b"user5",
+            b"User-1",
+            b"User1001",
+            b"User 1001",
+            b"User5x",
+            b"User0x5",
+        ] {
             assert_eq!(lookup(s), KEYC_UNKNOWN, "{}", String::from_utf8_lossy(s));
         }
     }

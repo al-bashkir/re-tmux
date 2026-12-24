@@ -1,12 +1,14 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: select-layout -E spreads cells with tiled panes
 # resize-pane -L, -R, -U and -D grow a pane and shrink its neighbours, and
 # stop when a neighbour has one cell left; a number far past the neighbours
 # gives the same result as the largest one that fits. select-layout -E
 # (spread) gives the cells of the parent of the target pane the same size
 # again. The window has four panes in two columns. After each command the script prints the checksum of
 # #{window_layout} (cksum) and the ID, size and position of each pane. The
-# expected lines are the output of tmux 3.8.
+# expected lines are the output of the tmux that has 67d1c4dc (select-layout -E
+# also counts a cell that has tiled panes in it).
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -73,13 +75,13 @@ t3 -D 100 rc=0 2072662681 %0:1x1@0,0 %2:1x22@0,2 %1:78x22@2,0 %3:78x1@2,23
 t3 -U 5 rc=0 3444236855 %0:1x1@0,0 %2:1x22@0,2 %1:78x17@2,0 %3:78x6@2,18
 t3 -U 100 rc=0 1732073530 %0:1x1@0,0 %2:1x22@0,2 %1:78x1@2,0 %3:78x22@2,2
 -E rc=0 4072668928 %0:1x12@0,0 %2:1x11@0,13 %1:78x1@2,0 %3:78x22@2,2
--E t0 rc=0 4072668928 %0:1x12@0,0 %2:1x11@0,13 %1:78x1@2,0 %3:78x22@2,2
--E t1 rc=0 4072668928 %0:1x12@0,0 %2:1x11@0,13 %1:78x1@2,0 %3:78x22@2,2
--E t2 rc=0 4272904755 %0:1x12@0,0 %2:1x11@0,13 %1:78x12@2,0 %3:78x11@2,13
+-E t0 rc=0 1435878418 %0:40x12@0,0 %2:40x11@0,13 %1:39x1@41,0 %3:39x22@41,2
+-E t1 rc=0 1435878418 %0:40x12@0,0 %2:40x11@0,13 %1:39x1@41,0 %3:39x22@41,2
+-E t2 rc=0 360547879 %0:40x12@0,0 %2:40x11@0,13 %1:39x12@41,0 %3:39x11@41,13
 t1 -L 100 rc=0 4272904755 %0:1x12@0,0 %2:1x11@0,13 %1:78x12@2,0 %3:78x11@2,13
--E t1 rc=0 4272904755 %0:1x12@0,0 %2:1x11@0,13 %1:78x12@2,0 %3:78x11@2,13
-t3 -U 100 rc=0 4072668928 %0:1x12@0,0 %2:1x11@0,13 %1:78x1@2,0 %3:78x22@2,2
--E t3 rc=0 4272904755 %0:1x12@0,0 %2:1x11@0,13 %1:78x12@2,0 %3:78x11@2,13
+-E t1 rc=0 360547879 %0:40x12@0,0 %2:40x11@0,13 %1:39x12@41,0 %3:39x11@41,13
+t3 -U 100 rc=0 1435878418 %0:40x12@0,0 %2:40x11@0,13 %1:39x1@41,0 %3:39x22@41,2
+-E t3 rc=0 360547879 %0:40x12@0,0 %2:40x11@0,13 %1:39x12@41,0 %3:39x11@41,13
 EOF
 )
 

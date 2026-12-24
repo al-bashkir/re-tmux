@@ -89,12 +89,10 @@ fn cmd_display_message_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         DISPLAY_MESSAGE_TEMPLATE
     });
 
-    // -c is intended to be the client where the message should be
-    // displayed if -p is not given. But it makes sense to use it for the
-    // formats too, assuming it matches the session. If it doesn't, use the
-    // best client for the session.
+    // -c is also used for the client formats. If it was not given, tc is only the current client,
+    // so use it only if it matches the session.
     let c = if let Some(tc) = tc
-        && client_flags_and_session(tc).is_some_and(|(_, session)| session == s)
+        && (args.has(b'c') || client_flags_and_session(tc).is_some_and(|(_, session)| session == s))
     {
         Some(tc)
     } else if s.is_some() {

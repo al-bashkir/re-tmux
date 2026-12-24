@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: the targets of switch-mode have the session ID
 # The mouse in switch-mode: a click selects the row under it (also when the
 # list is scrolled, and not a line past the last row), a double click runs the
 # command and ends the mode, the wheel moves the selection by one row and stops
@@ -123,6 +124,8 @@ pick()
 	$INNER send-keys -t alpha:a.0 Enter || exit 1
 	wait_format alpha:a.0 '#{pane_in_mode}' 0
 	got=$($INNER show-option -gv @picked)
+	# The targets have the session ID: alpha is $0.
+	expected=$(printf '%s\n' "$expected" | sed 's/=alpha:/$0:/')
 	[ "$got" = "$expected" ] ||
 		fail "input '$*' picked '$got', expected '$expected'"
 }
@@ -148,7 +151,7 @@ pick =alpha:3. -l d "$(click 5 2)"
 open
 $OUTER send-keys -t outer:0.0 -l "$(double 5 2)" || exit 1
 wait_format alpha:a.0 '#{pane_in_mode}' 0
-[ "$($INNER show-option -gv @picked)" = =alpha:1. ] ||
+[ "$($INNER show-option -gv @picked)" = '$0:1.' ] ||
 	fail "double click picked '$($INNER show-option -gv @picked)'"
 
 # A double click below the last row does not run it.

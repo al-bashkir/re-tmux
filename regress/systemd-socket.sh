@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: tmux 3.8 closes descriptor 0 and replaces the socket on SIGUSR1.
 # Socket activation by systemd. A server that starts with LISTEN_PID and LISTEN_FDS=1 uses the
 # socket that it is given (descriptor 3): it does not make a socket of its own (the file of the
 # socket stays the same), the path of the socket is the path of the server, and a client that
@@ -64,4 +65,14 @@ done
 timeout 10 $TMUX new-session -d -s b || fail "a client cannot use the activated socket"
 [ "$(names)" = "a b " ] || fail "the sessions are not a and b: $(names)"
 [ "$($TMUX display-message -p '#{socket_path}')" = "$DIR/sock" ] || fail "the socket path is wrong"
+
+# The standard input of the server stays open.
+SERVER=$($TMUX display-message -p '#{pid}')
+[ "$(readlink "/proc/$SERVER/fd/0")" = /dev/null ] ||
+	fail "the server closed its standard input: $(readlink "/proc/$SERVER/fd/0")"
+# SIGUSR1 makes no new socket in place of the one of systemd.
+kill -USR1 "$SERVER" || fail "no server"
+sleep 1
+[ "$(stat -c %i "$DIR/sock")" = "$INODE" ] || fail "SIGUSR1 made a new socket"
+[ "$(names)" = "a b " ] || fail "the server does not answer after SIGUSR1: $(names)"
 exit 0

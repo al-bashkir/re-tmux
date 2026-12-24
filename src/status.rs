@@ -76,14 +76,18 @@ pub fn status_timer_start(c: ClientId) {
 
             client_session_id(cl).and_then(|s| {
                 st.sessions
-                    .with_any(s, |s| s.options.as_deref().map(|oo| oo.number("status")))
+                    .with_any(s, |s| {
+                        s.options
+                            .as_deref()
+                            .map(|oo| oo.number("status") != 0 || oo.number("side-status") != 0)
+                    })
                     .flatten()
             })
         })
     })
     .flatten();
 
-    if status.is_some_and(|n| n != 0) {
+    if status == Some(true) {
         status_timer_fire(c);
     }
 }
@@ -107,6 +111,12 @@ pub fn status_update_cache_of(s: &mut session) {
     } else {
         i32::from(oo.number("status-position") != 0)
     };
+    s.sidestatusat = match oo.number("side-status") {
+        1 => 0,
+        2 => 1,
+        _ => -1,
+    };
+    s.sidestatuswidth = oo.number("side-status-width") as u32;
     s.statuslines = statuslines;
     s.statusat = statusat;
 }
@@ -135,6 +145,17 @@ pub fn status_at_line_in(st: &ServerState, c: &client) -> i32 {
     c.tty.sy as i32 - status_line_size_in(st, c) as i32
 }
 
+/// Is `status-position` of the session of a client `top`? It is also so when the status line is
+/// off. False for a client that is gone or has no session.
+pub fn status_position_top(c: ClientId) -> bool {
+    with_state(|st| {
+        let s = st.clients.with_any(c, client_session_id)??;
+        st.sessions.with_any(s, |s| {
+            s.options.as_deref().map(|oo| oo.number("status-position"))
+        })?
+    }) == Some(0)
+}
+
 /// Get screen line of status line of a client by its ID. -1 means off (also for a client that is
 /// gone).
 pub fn status_at_line_id(c: ClientId) -> i32 {
@@ -158,6 +179,212 @@ pub fn status_line_size_in(st: &ServerState, c: &client) -> u32 {
 /// that is gone).
 pub fn status_line_size_id(c: ClientId) -> u32 {
     with_state(|st| st.clients.with_any(c, |cl| status_line_size_in(st, cl))).unwrap_or(0)
+}
+
+/// The side status line of a client.
+#[derive(Default)]
+pub(crate) struct SideStatus {
+    screen: screen,
+    /// The cell of `side-status-style` that the screen was drawn with.
+    style: Option<grid_cell>,
+    /// The text that the screen was drawn from.
+    expanded: Option<Vec<u8>>,
+    /// The column of the line at the window edge as drawn (-1: none).
+    linex: i32,
+    /// The ranges of each row.
+    pub(crate) rows: Vec<style_ranges>,
+}
+
+impl SideStatus {
+    /// The screen of the side status line.
+    pub(crate) fn screen(&self) -> &screen {
+        &self.screen
+    }
+}
+
+/// The side (-1 off, 0 left, 1 right) and the width of the side status line of a client, as its
+/// session and its flags say. It reads the session table.
+fn status_side(c: &client) -> (i32, u32) {
+    if c.flags
+        .intersects(client_flag::SIDESTATUSOFF | client_flag::CONTROL)
+    {
+        return (-1, 0);
+    }
+    client_session_id(c)
+        .and_then(|s| {
+            with_state(|st| {
+                st.sessions
+                    .with_any(s, |s| (s.sidestatusat, s.sidestatuswidth))
+            })
+        })
+        .filter(|&(at, _)| at != -1)
+        .unwrap_or((-1, 0))
+}
+
+/// The width of the side status line of a client. 0 means off.
+pub fn status_side_size(c: &client) -> u32 {
+    status_side(c).1
+}
+
+/// The first column of the side status line of a client. -1 means off.
+pub fn status_side_at_column(c: &client) -> i32 {
+    match status_side(c) {
+        (-1, _) => -1,
+        (0, _) => 0,
+        (_, width) => c.tty.sx.wrapping_sub(width) as i32,
+    }
+}
+
+/// The rows of the side status line: the terminal less the status lines.
+pub fn status_side_rows(c: &client) -> u32 {
+    if status_side_size(c) == 0 {
+        return 0;
+    }
+    c.tty
+        .sy
+        .saturating_sub(with_state(|st| status_line_size_in(st, c)))
+}
+
+/// The columns of the terminal left of the window area: a side status line at the left edge, then
+/// the agents sidebar.
+pub fn status_window_left(c: &client) -> u32 {
+    let side = match status_side(c) {
+        (0, width) => width,
+        _ => 0,
+    };
+    side + sidebar_width(c)
+}
+
+/// The columns of the terminal that the window area does not have: the side status line and the
+/// agents sidebar.
+pub fn status_window_taken(c: &client) -> u32 {
+    status_side_size(c) + sidebar_width(c)
+}
+
+/// The column of the line that separates the side status line from the window area: the edge
+/// column next to the window area, if the side status line has more than one column.
+fn status_side_line_at(side: i32, width: u32) -> i32 {
+    match (side, width) {
+        (_, 0 | 1) => -1,
+        (0, _) => width as i32 - 1,
+        _ => 0,
+    }
+}
+
+/// Get the range at a position of the side status line of a client.
+pub fn status_side_get_range(c: ClientId, mut x: u32, y: u32) -> Option<style_range> {
+    with_client(c, |cl| {
+        let (side, width) = status_side(cl);
+        // On a right side status line, the content starts after the line.
+        if status_side_line_at(side, width) == 0 {
+            x = x.checked_sub(1)?;
+        }
+        style_ranges_get_range(cl.side_status.rows.get(y as usize)?, x)
+    })
+    .flatten()
+}
+
+/// Draw the side status line of a client on its screen. True if it changed.
+pub fn status_side_redraw(c: ClientId) -> bool {
+    let Some((cflags, session, (side, width), rows)) = with_client(c, |cl| {
+        (
+            cl.flags,
+            client_session_id(cl),
+            status_side(cl),
+            status_side_rows(cl),
+        )
+    }) else {
+        return false;
+    };
+    let Some(session) = session else {
+        return false;
+    };
+    if width == 0 || rows == 0 {
+        return false;
+    }
+
+    let mut flags = format_flags::FORMAT_STATUS;
+    if cflags.intersects(client_flag::STATUSFORCE) {
+        flags |= format_flags::FORMAT_FORCE;
+    }
+    let mut ft = FormatTree::new(Some(c), None, FORMAT_NONE, flags);
+    ft.defaults(Some(c), None, None, None);
+
+    let oo = OptionsSource::Session(session);
+    let mut gc = grid_cell::ZERO;
+    if !oo.style_apply(&mut gc, c"side-status-style", &mut ft) {
+        return false;
+    }
+    // The template is copied out of the options before it is expanded.
+    let Some(template) = options_read(&[OptionsOwner::Session(session)], |sets| {
+        sets[0].string("side-status-format")
+    }) else {
+        return false;
+    };
+    let mut expanded = ft.expand_time(&template);
+    expanded.truncate(until_nul(&expanded).len());
+    let linex = status_side_line_at(side, width);
+
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            let ss = &mut cl.side_status;
+            let mut force = false;
+            if ss.style.is_none_or(|style| !grid_cells_equal(&gc, &style)) {
+                force = true;
+                ss.style = Some(gc);
+            }
+            if ss.screen.grid().sx != width || ss.screen.grid().sy != rows {
+                screen_resize(&mut ss.screen, width, rows, false);
+                force = true;
+            }
+            // The line moves if the side status line changes side.
+            if linex != ss.linex {
+                force = true;
+                ss.linex = linex;
+            }
+            if !force && ss.expanded.as_deref() == Some(expanded.as_slice()) {
+                return false;
+            }
+            status_side_draw(ss, &gc, width, rows, &expanded);
+            ss.expanded = Some(expanded);
+            true
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Draw the rows of the side status line over a blank background, with the line at the window
+/// edge.
+fn status_side_draw(ss: &mut SideStatus, gc: &grid_cell, mut width: u32, rows: u32, text: &[u8]) {
+    let linex = ss.linex;
+    let mut ranges = Vec::new();
+    let mut sd = ScreenWriter::start(&mut ss.screen);
+    let mut w = sd.draw();
+    w.cursormove(0, 0);
+    for _ in 0..width * rows {
+        w.putc(gc, b' ');
+    }
+    if linex != -1 {
+        let mut line = *gc;
+        line.attr |= grid_attr::GRID_ATTR_CHARSET;
+        for y in 0..rows {
+            w.cursormove(linex, y as i32);
+            w.putc(&line, b'x');
+        }
+        width -= 1;
+    }
+    w.cursormove(0, 0);
+    format_draw_lines(
+        &mut w,
+        gc,
+        u32::from(linex == 0),
+        width,
+        rows,
+        text,
+        &mut ranges,
+    );
+    drop(sd);
+    ss.rows = ranges;
 }
 
 /// Get the prompt line number for client's session, for code that has a reference to the client
@@ -232,6 +459,7 @@ fn status_pop_screen(c: ClientId) {
 /// Initialize status line.
 pub fn status_init(c: &mut client) {
     c.status.screen = screen_new(c.tty.sx, 1, 0);
+    c.side_status.screen = screen_new(1, 1, 0);
 }
 
 /// Free status line.
@@ -249,6 +477,10 @@ pub fn status_free(c: &mut client) {
         screen_free(&mut pushed);
     }
     screen_free(&mut sl.screen);
+
+    screen_free(&mut c.side_status.screen);
+    c.side_status.rows.clear();
+    c.side_status.expanded = None;
 }
 
 /// The cell of `status-style`, then `status-fg` and `status-bg`, of the options of a session. None
@@ -504,7 +736,8 @@ pub fn status_message_set_id(
     no_freeze: bool,
     text: &[u8],
 ) {
-    let Some(c) = c else {
+    // A client with no session has no status line.
+    let Some(c) = c.filter(|&c| with_client(c, client_session_id).flatten().is_some()) else {
         server_add_message_bytes(&[b"message: ", text].concat());
         return;
     };
@@ -704,7 +937,7 @@ pub fn status_message_redraw(c: ClientId) -> i32 {
 
     let (ax, aw) = status_message_area(c);
 
-    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    let mut ft = FormatTree::new(Some(c), None, FORMAT_NONE, format_flags::FORMAT_STATUS);
     ft.defaults(Some(c), None, None, None);
     let mut gc: grid_cell = GRID_DEFAULT_CELL;
     if !oo.style_apply(&mut gc, c"message-style", &mut ft) {
@@ -773,13 +1006,13 @@ pub fn status_prompt_set(
     if !client_exists_any(c) {
         return;
     }
-    server_client_clear_overlay(c);
     status_message_clear_id(c);
     status_prompt_clear_id(c);
     status_push_screen(c);
 
     let mut pd = prompt_create_data::new();
     prompt_set_options_id(&mut pd, client_flags_and_session(c).and_then(|(_, s)| s));
+    pd.client = Some(c);
     pd.fs = fs;
     pd.prompt = msg.to_vec();
     pd.input = input.to_vec();

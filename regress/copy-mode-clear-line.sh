@@ -26,6 +26,9 @@ $TMUX set -w -t0 copy-mode-line-numbers absolute || exit 1
 $TMUX2 new -d -x20 -y6 -s a "env TERM=xterm-256color LC_ALL=C.UTF-8 $TMUX -u attach" || exit 1
 sleep 1
 $TMUX copy-mode -t0 || fail "copy-mode failed"
+# With the cursor at the start of the line the view does not move sideways.
+$TMUX send -t0 -X top-line || fail "top-line failed"
+$TMUX send -t0 -X start-of-line || fail "start-of-line failed"
 sleep 0.5
 $TMUX send -t0 -X scroll-up || fail "scroll-up failed"
 sleep 0.5

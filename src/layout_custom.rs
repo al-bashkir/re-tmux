@@ -40,8 +40,9 @@ struct LayoutCctx {
     leaf: LayoutJsonLeaf,
 }
 
-/// Layout parse context.
-struct LayoutParseCtx {
+/// Layout parse context: a layout that is parsed and checked, but not yet the layout of the
+/// window.
+pub struct LayoutParseCtx {
     version: i64,
     root: Option<LayoutCellId>,
     /// The pane cells (version 2 only).
@@ -133,6 +134,34 @@ pub fn layout_dump(w: WindowId, visible: bool, flags: i32) -> Option<String> {
 /// The z-index of a floating pane cell in the layout that is dumped: the number of floating cells
 /// in front of it in the same layout (the saved one when the window is zoomed).
 fn layout_cell_zindex(w: WindowId, wp: PaneId, lc: LayoutCellId) -> u32 {
+    // In the saved layout, the zoomed pane that floats there is not in its place of the Z order:
+    // it is behind the floating panes that will be in front of it after an unzoom.
+    let zoomed = (layout_pane_saved_cell(wp).map(|c| c.1) == Some(lc))
+        .then(|| window_zoomed_pane_id(w))
+        .flatten()
+        .filter(|&wz| {
+            layout_pane_saved_cell(wz)
+                .and_then(|(w, lc)| layout_cell_flags(w, lc))
+                .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
+        })
+        .map(|wz| (wz, window_pane_zindex_class_id(w, wz)));
+    // Will a floating pane be in front of the zoomed pane?
+    let active = window_active_id(w);
+    let above_zoom = |other: PaneId, (wz, zoom_class): (PaneId, ZindexClass)| {
+        let class = window_pane_zindex_class_id(w, other);
+        if class != zoom_class {
+            class < zoom_class
+        } else {
+            active != Some(wz)
+        }
+    };
+    let above: Vec<PaneId> = zoomed.map_or_else(Vec::new, |z| {
+        window_pane_ids_of(w, PaneList::ZIndex)
+            .into_iter()
+            .filter(|&p| above_zoom(p, z))
+            .collect()
+    });
+
     with_state(|st| {
         st.windows.with_any(w, |win| {
             let floating = |cell: Option<LayoutCellId>| {
@@ -153,25 +182,21 @@ fn layout_cell_zindex(w: WindowId, wp: PaneId, lc: LayoutCellId) -> u32 {
             let saved = cell_of(wp, true) == Some(lc);
             let mut i = 0;
 
-            if saved
-                && let Some(active) = win.active_id
-                && st.panes.with_any(active, |p| {
-                    p.flags.intersects(window_pane_flags::PANE_ZOOMED)
-                }) == Some(true)
-                && floating(cell_of(active, true))
-            {
-                if wp == active {
-                    return 0;
-                }
-                i += 1;
-            }
+            let wz = zoomed.map(|z| z.0);
             for item in &win.z_index {
+                if Some(item.id) == wz {
+                    continue;
+                }
                 if item.id == wp {
                     break;
                 }
-                if floating(cell_of(item.id, saved)) {
+                if floating(cell_of(item.id, saved)) && (Some(wp) != wz || above.contains(&item.id))
+                {
                     i += 1;
                 }
+            }
+            if wz.is_some() && Some(wp) != wz && !above.contains(&wp) {
+                i += 1;
             }
             i
         })
@@ -186,6 +211,10 @@ struct Shape {
     flags: i32,
     g: layout_geometry,
     wp: Option<PaneId>,
+    /// The saved tiled geometry, if the cell has a parent and saved one.
+    saved: Option<LayoutJsonSaved>,
+    /// The generation of a node with a child that saved its geometry.
+    generation: Option<u32>,
     children: Vec<Shape>,
 }
 
@@ -196,12 +225,26 @@ fn layout_shape(t: &LayoutTree, id: LayoutCellId) -> Option<Shape> {
     for item in &lc.cells {
         children.push(layout_shape(t, item.id)?);
     }
+    let child_saved = lc
+        .cells
+        .iter()
+        .any(|item| t.get(item.id).is_some_and(|c| c.saved.g.sx != u32::MAX));
+    let saved = (lc.saved.g.sx != u32::MAX && lc.parent.is_some()).then_some(LayoutJsonSaved {
+        sx: lc.saved.g.sx,
+        sy: lc.saved.g.sy,
+        xoff: lc.saved.g.xoff,
+        yoff: lc.saved.g.yoff,
+        generation: lc.saved.generation,
+        previous: lc.saved.previous,
+    });
     Some(Shape {
         cell: id,
         type_: lc.type_,
         flags: lc.flags,
         g: lc.g,
         wp: lc.wp,
+        saved,
+        generation: child_saved.then_some(lc.generation),
         children,
     })
 }
@@ -215,10 +258,21 @@ fn layout_json_cell(w: WindowId, root: LayoutCellId) -> Option<LayoutJsonCell> {
 fn layout_json_shape(w: WindowId, shape: &Shape) -> Option<LayoutJsonCell> {
     let mut cell = LayoutJsonCell {
         type_: shape.type_,
-        sx: shape.g.sx,
-        sy: shape.g.sy,
+        // A cell with no size is written with the smallest one, so that the string can be read.
+        sx: if shape.g.sx == 0 {
+            PANE_MINIMUM
+        } else {
+            shape.g.sx
+        },
+        sy: if shape.g.sy == 0 {
+            PANE_MINIMUM
+        } else {
+            shape.g.sy
+        },
         xoff: shape.g.xoff,
         yoff: shape.g.yoff,
+        saved: shape.saved,
+        generation: shape.generation,
         leaf: None,
         children: Vec::new(),
     };
@@ -388,42 +442,39 @@ fn layout_check(t: &LayoutTree, lc: LayoutCellId) -> bool {
     true
 }
 
-/// Parse a layout string and arrange window as layout. The error is the cause text.
-pub fn layout_parse(w: WindowId, input: &[u8]) -> Result<(), String> {
+/// Parse and check a layout string. Nothing of the window changes; `layout_apply` must take the
+/// result. The error is the cause text.
+pub fn layout_parse(w: WindowId, input: &[u8]) -> Result<LayoutParseCtx, String> {
     assert_no_scope("layout_parse");
     if read_tree(w, |_| ()).is_none() {
         return Err("no such window".to_string());
     }
 
     let mut pctx = LayoutParseCtx::new();
-    // The root once it is taken from the parse context; it is freed here if the layout is refused.
-    let mut lc = None;
-
-    let result = layout_parse_apply(w, input, &mut pctx, &mut lc);
-    if result.is_err()
-        && let Some(lc) = lc
-    {
-        layout_free_cell_id(w, lc, false);
+    match layout_parse_check(w, input, &mut pctx) {
+        Ok(()) => Ok(pctx),
+        Err(cause) => {
+            pctx.free(w);
+            Err(cause)
+        }
     }
-    pctx.free(w);
-    result
 }
 
 /// The steps of `layout_parse`. The error is the cause text.
-fn layout_parse_apply(
-    w: WindowId,
-    input: &[u8],
-    pctx: &mut LayoutParseCtx,
-    lc_out: &mut Option<LayoutCellId>,
-) -> Result<(), String> {
+fn layout_parse_check(w: WindowId, input: &[u8], pctx: &mut LayoutParseCtx) -> Result<(), String> {
     const FUNC: &str = "layout_parse";
 
     // Build the layout.
     layout_construct(w, input, pctx)?;
     let with_floating = pctx.version > 1;
 
-    // Check this window will fit into the layout.
-    let npanes = window_count_panes_id(w, with_floating);
+    // Check this window will fit into the layout. A string without floating panes is for the
+    // layout that a zoom saved.
+    let saved_root = read_tree(w, LayoutTree::saved_root).flatten();
+    let npanes = match saved_root {
+        Some(root) if !with_floating => read_tree(w, |t| t.count_cells(root, false)).unwrap_or(0),
+        _ => window_count_panes_id(w, with_floating),
+    };
     if npanes == 0 {
         return Err(format!("window @{} has no panes", w.0));
     }
@@ -431,7 +482,7 @@ fn layout_parse_apply(
     with_tree(w, |t| {
         loop {
             let Some(root) = pctx.root else {
-                return Err("empty/missing layout parse context".to_string());
+                return Err("layout has no cells".to_string());
             };
             let ncells = t.count_cells(root, with_floating);
             if npanes > ncells {
@@ -453,14 +504,12 @@ fn layout_parse_apply(
     })
     .unwrap_or_else(|| Err("no such window".to_string()))?;
 
-    // The root is now owned by lc.
-    let lc = pctx.root.take().ok_or("invalid layout")?;
-    *lc_out = Some(lc);
+    let lc = pctx.root.ok_or("invalid layout")?;
 
     // It appears older versions of tmux were able to generate layouts with an incorrect top cell
     // size - if it is larger than the top child then correct that (if this is still wrong the
     // check code will catch it).
-    let resize = with_tree(w, |t| {
+    with_tree(w, |t| {
         let mut sx = 0u32;
         let mut sy = 0u32;
         let cell = t.get(lc).ok_or("invalid layout")?;
@@ -498,18 +547,19 @@ fn layout_parse_apply(
         if !layout_check(t, lc) {
             return Err("size mismatch after applying layout".to_string());
         }
-
-        // The size to resize the window to.
-        Ok(t.takes_part(lc)
-            .then(|| t.get(lc).map(|c| (c.g.sx, c.g.sy)))
-            .flatten())
+        Ok(())
     })
-    .unwrap_or_else(|| Err("no such window".to_string()))?;
+    .unwrap_or_else(|| Err("no such window".to_string()))
+}
 
-    // Resize window to the layout size.
-    if let Some((sx, sy)) = resize {
-        layout_resize_window(w, sx, sy);
-    }
+/// Make a layout that `layout_parse` gave the layout of the window.
+pub fn layout_apply(w: WindowId, mut pctx: LayoutParseCtx) {
+    assert_no_scope("layout_apply");
+    const FUNC: &str = "layout_parse";
+
+    let Some(lc) = pctx.root.take() else {
+        return;
+    };
 
     // Preserve floating panes for version 1.
     if pctx.version == 1 {
@@ -526,6 +576,7 @@ fn layout_parse_apply(
                     t.remove_from(parent, lcchild);
                 }
                 t.set_parent(lcchild, None);
+                t.forget_saved(lcchild);
             }
         });
     }
@@ -535,16 +586,23 @@ fn layout_parse_apply(
         layout_free_cell_id(w, old, false);
     }
     with_tree(w, |t| t.set_root(Some(lc)));
-    *lc_out = None;
 
     // Assign the panes into the cells.
-    layout_assign(w, pctx);
+    layout_assign(w, &mut pctx);
 
     // Update pane attributes.
+    layout_fit(w);
+    // Resize the window to the layout size (with separate borders the layout can have grown).
+    if read_tree(w, |t| t.takes_part(lc)) == Some(true)
+        && let Some(g) = layout_cell_geometry(w, lc)
+    {
+        layout_resize_window(w, g.sx, g.sy);
+    }
     layout_fix_offsets(w);
     layout_fix_panes(w, None);
     if pctx.version > 1 {
-        layout_parse_apply_ctx(w, pctx);
+        layout_parse_apply_ctx(w, &mut pctx);
+        redraw_invalidate_scene_id(w);
     }
     recalculate_sizes();
     read_tree(w, |t| t.print(lc, &FUNC, 0));
@@ -554,7 +612,7 @@ fn layout_parse_apply(
         events_fire_window("window-layout-changed", w);
     }
 
-    Ok(())
+    pctx.free(w);
 }
 
 /// Is the cell floating?
@@ -721,7 +779,9 @@ fn layout_construct_cell(
     *layout = &layout[used..];
 
     let lc = t.create(lcparent);
-    t.set_size(lc, g.sx, g.sy, g.xoff, g.yoff);
+    if let Some(c) = t.get_mut(lc) {
+        c.g = g;
+    }
     Some(lc)
 }
 
@@ -799,8 +859,26 @@ fn layout_construct_json(
 
     if let Some(c) = t.get_mut(lc) {
         c.type_ = cell.type_;
+        c.g = layout_geometry {
+            sx: cell.sx,
+            sy: cell.sy,
+            xoff: cell.xoff,
+            yoff: cell.yoff,
+        };
+        c.generation = cell.generation.unwrap_or(0);
+        if let Some(s) = cell.saved {
+            c.saved = layout_saved {
+                g: layout_geometry {
+                    sx: s.sx,
+                    sy: s.sy,
+                    xoff: s.xoff,
+                    yoff: s.yoff,
+                },
+                generation: s.generation,
+                previous: s.previous,
+            };
+        }
     }
-    t.set_size(lc, cell.sx, cell.sy, cell.xoff, cell.yoff);
     if let Some(leaf) = cell.leaf {
         if leaf.zindex.is_some()
             && let Some(c) = t.get_mut(lc)
@@ -910,6 +988,7 @@ fn layout_parse_apply_ctx(w: WindowId, pctx: &mut LayoutParseCtx) {
             pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp);
         }
     }
+    window_fix_pane_zindex_id(w);
 
     // Set the active pane.
     if let Some(cctx) = pctx.cctxs.iter().find(|cctx| cctx.leaf.active)

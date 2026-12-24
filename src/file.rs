@@ -26,7 +26,7 @@
 //! `BufferEvent` and its descriptor, and the callbacks of the event get the stream number.
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, OwnedFd};
 
@@ -44,6 +44,9 @@ pub static FILE_NEXT_STREAM: atomic::AtomicI32 = atomic::AtomicI32::new(3);
 
 /// What a handler gets for a read or the end of a file.
 pub struct FileCall<'a> {
+    /// The client that reads or writes the file. None if the server does it itself, as it does for
+    /// an attached client.
+    pub client: Option<ClientId>,
     pub path: &'a [u8],
     /// An errno, or 0.
     pub error: i32,
@@ -56,8 +59,9 @@ pub enum FileEvent<'a> {
     Read(FileCall<'a>),
     /// The file is done: closed, or it has an error.
     Done(FileCall<'a>),
-    /// A write of the client process moved on (the client process has no data to give).
-    Check,
+    /// A write of the client process moved on (the client process has no data to give). It has
+    /// the errno of a failed write to the standard output, or 0.
+    Check(i32),
 }
 
 /// The code that gets the data and the end of a file. It is called once for each read and once
@@ -74,6 +78,8 @@ pub struct client_file {
     stream: i32,
     error: i32,
     closed: bool,
+    /// The end of the file is queued (`file_fire_done`): later messages for it are ignored.
+    done: bool,
     /// The client of the file: the file holds a reference to it until the file is freed. This
     /// is the last field, so the reference goes after the rest of the file.
     client: Option<Held<ClientId>>,
@@ -186,6 +192,7 @@ fn file_new(c: Option<ClientId>, stream: i32, handler: Option<FileHandler>) -> c
         stream,
         error: 0,
         closed: false,
+        done: false,
         client: c.map(|c| Held::new(c, "file_create_with_client")),
     }
 }
@@ -215,27 +222,24 @@ fn file_create_with_client(
     file_new(c, stream, handler)
 }
 
-/// Run the handler of a file at the end, then free the file. A handler of a client that is lost
-/// does not run, unless the file is closed.
+/// Run the handler of a file at the end, then free the file. The handler runs also for a client
+/// that is lost: it lets its command go on.
 fn file_done(id: FileId) {
     let spare = EvBuffer::new();
     let taken = with_file(id, |cf| {
         (
             cf.handler.take(),
             std::mem::replace(&mut cf.buffer, spare),
-            cf.client.as_ref().map(Held::id),
             cf.path.clone(),
             cf.error,
-            cf.closed,
         )
     });
-    let Some((handler, mut buffer, client, path, error, closed)) = taken else {
+    let Some((handler, mut buffer, path, error)) = taken else {
         return;
     };
-    if let Some(mut handler) = handler
-        && (closed || client.is_none_or(|c| !client_flags_of(c).intersects(client_flag::DEAD)))
-    {
+    if let Some(mut handler) = handler {
         handler(FileEvent::Done(FileCall {
+            client: id.client,
             path: &path,
             error,
             buffer: &mut buffer,
@@ -251,9 +255,16 @@ fn file_once(f: impl FnOnce() + 'static) {
     event_once_fn(Box::new(f));
 }
 
-/// Run the handler of a file at the end, at the next pass of the loop.
+/// Run the handler of a file at the end, at the next pass of the loop. A file ends only once.
 pub fn file_fire_done(id: FileId) {
-    file_once(move || file_done(id));
+    if with_file(id, |cf| std::mem::replace(&mut cf.done, true)) == Some(false) {
+        file_once(move || file_done(id));
+    }
+}
+
+/// Is the file there, with no end queued?
+fn file_is_open(id: FileId) -> bool {
+    with_file(id, |cf| !cf.done) == Some(true)
 }
 
 /// Run the handler of a file for the data that came in.
@@ -273,6 +284,7 @@ pub fn file_fire_read(id: FileId) {
         return;
     };
     handler(FileEvent::Read(FileCall {
+        client: id.client,
         path: &path,
         error,
         buffer: &mut buffer,
@@ -616,16 +628,11 @@ pub fn file_write_ready(c: ClientId, msg: &[u8]) -> i32 {
         client: Some(c),
         stream,
     };
-    if with_file(id, |cf| {
-        if error != 0 {
-            cf.error = error;
-        }
-    })
-    .is_none()
-    {
+    if !file_is_open(id) {
         return 0;
     }
     if error != 0 {
+        with_file(id, |cf| cf.error = error);
         file_fire_done(id);
     } else {
         file_push(id);
@@ -643,7 +650,7 @@ pub fn file_write_done(c: ClientId, msg: &[u8]) -> i32 {
         client: Some(c),
         stream,
     };
-    if with_file(id, |_| ()).is_none() || !client_flags_of(c).intersects(client_flag::WRITE_ACK) {
+    if !file_is_open(id) || !client_flags_of(c).intersects(client_flag::WRITE_ACK) {
         return 0;
     }
 
@@ -662,6 +669,9 @@ pub fn file_read_data(c: ClientId, msg: &[u8]) -> i32 {
         client: Some(c),
         stream,
     };
+    if !file_is_open(id) {
+        return 0;
+    }
     let state = with_file(id, |cf| {
         log_debug!("file {} read {} bytes", stream, data.len());
         if cf.error == 0 && !cf.closed {
@@ -691,9 +701,10 @@ pub fn file_read_done(c: ClientId, msg: &[u8]) -> i32 {
         client: Some(c),
         stream,
     };
-    if with_file(id, |cf| cf.error = error).is_none() {
+    if !file_is_open(id) {
         return 0;
     }
+    with_file(id, |cf| cf.error = error);
 
     log_debug!("file {} read done", stream);
     file_fire_done(id);
@@ -740,6 +751,8 @@ thread_local! {
     /// The files of the client process.
     static PROCESS_FILES: RefCell<BTreeMap<i32, ProcessFile>> =
         const { RefCell::new(BTreeMap::new()) };
+    /// Was stdin given to a read and closed? Its number can then be any new descriptor.
+    static STDIN_CLOSED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Run `f` on the file of the client process with this stream, if it is there. `f` calls no other
@@ -756,11 +769,11 @@ fn file_free(stream: i32) {
 
 /// Tell the handler of a file of the client process that a write moved on. The handler is out of
 /// the file while it runs, so it can look at the files of the client process.
-fn file_check(stream: i32) {
+fn file_check(stream: i32, error: i32) {
     let Some(Some(mut handler)) = with_process_file(stream, |cf| cf.handler.take()) else {
         return;
     };
-    handler(FileEvent::Check);
+    handler(FileEvent::Check(error));
     let mut back = Some(handler);
     with_process_file(stream, |cf| cf.handler = back.take());
     drop(back);
@@ -803,7 +816,7 @@ fn file_write_finished(stream: i32) {
     debug_assert_eq!(msg.len(), size_of::<msg_write_done>());
     peer_send(peer, msgtype::MSG_WRITE_DONE, &msg);
 
-    file_check(stream);
+    file_check(stream, 0);
     file_free(stream);
 }
 
@@ -839,7 +852,8 @@ extern "C-unwind" fn file_write_error_callback(
     if closed {
         file_write_finished(stream);
     } else {
-        file_check(stream);
+        // Only the standard output (stream 1) tells its error.
+        file_check(stream, if stream == 1 { error } else { 0 });
     }
 }
 
@@ -861,7 +875,7 @@ extern "C-unwind" fn file_write_callback(_bev: *mut bufferevent, arg: *mut c_voi
     if finished {
         file_write_finished(stream);
     } else {
-        file_check(stream);
+        file_check(stream, 0);
     }
 }
 
@@ -1137,14 +1151,22 @@ pub fn file_read_open(
             )
         });
 
-        let fd = match file_open_fd(
+        // Stdin can be used only once.
+        if fd == STDIN_FILENO && allow_streams && STDIN_CLOSED.get() {
+            break 'reply EBADF;
+        }
+        let opened = file_open_fd(
             path,
             fd,
             allow_streams,
             close_received,
             &[sys::StdFd::In],
             flags,
-        ) {
+        );
+        if fd == STDIN_FILENO && allow_streams && close_received {
+            STDIN_CLOSED.set(true);
+        }
+        let fd = match opened {
             Ok(fd) => fd,
             Err(error) => break 'reply error,
         };
@@ -1183,7 +1205,23 @@ pub fn file_read_cancel(data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_path, msg_bytes, msg_field};
+    use super::{file_done, file_insert, file_new, file_path, msg_bytes, msg_field};
+    use crate::server_state::{ClientId, with_state};
+    use crate::{client, client_flag};
+
+    /// The handler frees what the command holds, so it runs also for a client that is lost.
+    #[test]
+    fn a_dead_client_gets_the_end_of_a_file_that_is_not_closed() {
+        const C: ClientId = ClientId(907);
+        let mut c = client::new(C.0);
+        c.flags = client_flag::DEAD;
+        with_state(|st| st.clients.insert(C, c, 1));
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&ran);
+        let cf = file_new(Some(C), 3, Some(Box::new(move |_| seen.set(true))));
+        file_done(file_insert(cf));
+        assert!(ran.get());
+    }
 
     #[test]
     fn file_path_keeps_bytes_and_expands_home() {

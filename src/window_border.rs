@@ -99,11 +99,22 @@ pub fn window_get_fill_cell(w: WindowId, inside: bool, gc: &mut grid_cell) {
 /// Set the cell for a border cell type. `number` is the number of the pane, for the borders that
 /// show it (`None` if the pane is not in its window).
 fn window_set_border_cell(
-    pane_lines: pane_lines,
+    mut pane_lines: pane_lines,
     cell_type: cell_type,
     number: Option<u32>,
     gc: &mut grid_cell,
 ) {
+    // The Unicode lines have ambiguous width: draw them with ACS when that is wide.
+    if utf8_ambiguous_is_wide()
+        && matches!(
+            pane_lines,
+            pane_lines::PANE_LINES_DOUBLE
+                | pane_lines::PANE_LINES_HEAVY
+                | pane_lines::PANE_LINES_ROUNDED
+        )
+    {
+        pane_lines = pane_lines::PANE_LINES_SINGLE;
+    }
     match pane_lines {
         pane_lines::PANE_LINES_NUMBER => {
             if cell_type == cell_type::CELL_NONE {
@@ -124,6 +135,10 @@ fn window_set_border_cell(
         pane_lines::PANE_LINES_HEAVY => {
             gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
             utf8_copy(&mut gc.data, tty_acs_heavy_borders(cell_type));
+        }
+        pane_lines::PANE_LINES_ROUNDED => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_copy(&mut gc.data, tty_acs_rounded_borders(cell_type));
         }
         pane_lines::PANE_LINES_SIMPLE => {
             gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
@@ -167,28 +182,33 @@ pub fn window_pane_get_border_cell(wp: PaneId, cell_type: cell_type, gc: &mut gr
     window_get_border_cell(Some(wp), pane_lines, cell_type, gc);
 }
 
-/// Get pane border style. The style of the border and of the active border are cached apart.
-pub fn window_pane_get_border_style(wp: PaneId, c: ClientId, gc: &mut grid_cell) {
+/// Get pane border style and give its dim. The style of the border and of the active border are
+/// cached apart.
+pub fn window_pane_get_border_style(wp: PaneId, c: ClientId, gc: &mut grid_cell) -> u32 {
     let Some(s) = with_client(c, client_session_id).flatten() else {
-        return;
+        return 0;
     };
     let curw = session_curw(s);
     let is_active = curw.and_then(winlink_window).and_then(window_active_id) == Some(wp);
 
     let cached = with_state(|st| {
         st.panes.with_any(wp, |p| {
-            let (set, cell) = if is_active {
-                (p.active_border_gc_set, p.active_border_gc)
+            let (set, cell, dim) = if is_active {
+                (
+                    p.active_border_gc_set,
+                    p.active_border_gc,
+                    p.active_border_dim,
+                )
             } else {
-                (p.border_gc_set, p.border_gc)
+                (p.border_gc_set, p.border_gc, p.border_dim)
             };
-            (set != 0).then_some(cell)
+            (set != 0).then_some((cell, dim))
         })
     })
     .flatten();
-    if let Some(cell) = cached {
+    if let Some((cell, dim)) = cached {
         *gc = cell;
-        return;
+        return dim;
     }
 
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
@@ -200,22 +220,25 @@ pub fn window_pane_get_border_style(wp: PaneId, c: ClientId, gc: &mut grid_cell)
         c"pane-border-style"
     };
     // The pane options inherit the window value.
-    if !OptionsSource::Pane(wp).style_apply(&mut saved, name, &mut ft) {
-        return;
-    }
+    let Some(dim) = OptionsSource::Pane(wp).style_apply_dim(&mut saved, name, &mut ft) else {
+        return 0;
+    };
     drop(ft);
     with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
             if is_active {
                 p.active_border_gc = saved;
+                p.active_border_dim = dim;
                 p.active_border_gc_set = 1;
             } else {
                 p.border_gc = saved;
+                p.border_dim = dim;
                 p.border_gc_set = 1;
             }
         })
     });
     *gc = saved;
+    dim
 }
 
 /// Build the pane status line. `spans` are the status spans of the line of the scene, starting
@@ -244,8 +267,15 @@ pub fn window_make_pane_status(wp: PaneId, c: ClientId, width: u32, spans: &[red
     drop(ft);
 
     let mut gc = grid_cell::ZERO;
-    window_pane_get_border_style(wp, c, &mut gc);
-    let pane_lines = window_pane_get_pane_lines_id(wp);
+    let dim = window_pane_get_border_style(wp, c, &mut gc);
+    let mut pane_lines = window_pane_get_pane_lines_id(wp);
+    // With separate-active only the active pane has a border.
+    if pane_window_id(wp).is_some_and(|w| {
+        window_border_type_id(w) == PANE_BORDER_TYPE_SEPARATE_ACTIVE
+            && window_active_id(w) != Some(wp)
+    }) {
+        pane_lines = pane_lines::PANE_LINES_SPACES;
+    }
     let number = pane_number(wp);
     // The screen of the line is drawn with the pane in a scope of the table: the drawing reaches
     // no other server code.
@@ -271,7 +301,8 @@ pub fn window_make_pane_status(wp: PaneId, c: ClientId, width: u32, spans: &[red
             style_ranges_set(&mut p.border_status_line.ranges, ranges);
             p.border_status_line.set_expanded(&expanded);
 
-            let changed = !grid_compare(p.status_screen.grid(), old.grid());
+            let old_dim = std::mem::replace(&mut p.status_dim, dim);
+            let changed = dim != old_dim || !grid_compare(p.status_screen.grid(), old.grid());
             screen_free(&mut old);
             changed
         })

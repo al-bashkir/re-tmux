@@ -1,6 +1,17 @@
 #!/bin/sh
 
+# Fails on tmux 3.8 on purpose: it does not clear a scroll region of one line.
+
 . ./input-common.inc
+
+start_pane single-lf 12 1 'old\r\nX'
+check_capture single-lf X
+
+start_pane single-ri 12 1 'old\r\033MX'
+check_capture single-ri X
+
+start_pane_history single-ri-history 12 1 'old\r\033MX'
+check_capture single-ri-history X
 
 start_pane_history history 6 3 'one\ntwo\nthree\nfour\nfive'
 check_raw_matches history \

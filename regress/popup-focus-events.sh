@@ -1,7 +1,9 @@
 #!/bin/sh
 
-# A pane that asked for focus events gets focus out when a popup opens over it
-# and focus in when the popup closes.
+# Fails on tmux 3.8 on purpose: display-popup is a pane after tmux 3.8, and the pane under it gets no focus events.
+#
+# A pane that asked for focus events gets focus in when the client gets the
+# focus, and no focus event when a popup opens over it or closes.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -28,6 +30,6 @@ sleep 1
 
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null
-# Focus in at start, focus out for the popup, focus in when it closes.
-[ "$(od -An -c "$OUT" | tr -d ' \n')" = '033[I033[O033[I' ] || { od -c "$OUT"; exit 1; }
+# Only the focus in at the start.
+[ "$(od -An -c "$OUT" | tr -d ' \n')" = '033[I' ] || { od -c "$OUT"; exit 1; }
 exit 0
