@@ -74,6 +74,8 @@ pub struct ImageBounds {
 /// A part of an image to draw.
 pub struct ImageRect {
     pub image: ImageRef,
+    /// The number of the grid placement, for the drawing order.
+    pub index: u64,
     /// Size in cells.
     pub sx: u32,
     pub sy: u32,
@@ -304,8 +306,10 @@ fn image_check_limits(keep: Option<&ImageRef>, size: u64, limits: &Limits) -> bo
 
     for c in all_client_ids() {
         with_state(|st| {
-            st.clients
-                .with_mut_any(c, |c| crate::image_draw::image_tty_free(&mut c.tty))
+            st.clients.with_mut_any(c, |c| {
+                let fd = c.fd.as_deref().map(std::os::fd::AsFd::as_fd);
+                crate::image_draw::image_tty_free(&mut c.tty, fd, true);
+            })
         });
     }
     let mut tried = Vec::new();

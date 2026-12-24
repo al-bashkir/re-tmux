@@ -907,6 +907,7 @@ pub fn image_grid_line_rects(
             }
             Some(ImageRect {
                 image: Rc::clone(&span.placement.image),
+                index: span.placement.index,
                 sx: span.end().min(end) - start,
                 sy: 1,
                 src_x: span.source_x + start - span.x,

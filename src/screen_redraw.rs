@@ -474,6 +474,12 @@ impl redraw_draw_ctx<'_> {
         self.with_tty(crate::image_draw::image_draw_flush);
     }
 
+    /// Send what the draw changed in the images of the terminal (`image_redraw_finish`).
+    #[cfg(feature = "images")]
+    fn image_redraw_finish(&self) {
+        self.with_tty(crate::image_draw::image_redraw_finish);
+    }
+
     /// End the draw (`tty_reset`).
     fn reset(&self) {
         self.with_tty(tty_reset);
@@ -2414,6 +2420,8 @@ fn redraw_draw_damage_rectangle(
             }
         }
     }
+    #[cfg(feature = "images")]
+    dctx.image_redraw_finish();
 }
 
 /// Draw the damage of the window of a client (nothing happens if there is none).
@@ -2600,6 +2608,8 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
         }
     }
 
+    #[cfg(feature = "images")]
+    dctx.image_redraw_finish();
     dctx.reset();
 
     if log_get_level() != 0 {

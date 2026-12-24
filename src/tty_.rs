@@ -900,7 +900,7 @@ pub fn tty_stop_tty(c: &mut client) {
     tty_raw(fd, tty.term().string(tty_code_code::TTYC_DSEKS));
 
     #[cfg(feature = "images")]
-    crate::image_draw::image_tty_free(tty);
+    crate::image_draw::image_tty_free(tty, Some(fd), true);
 
     if tty_use_margin(tty) {
         tty_raw(fd, tty.term().string(tty_code_code::TTYC_DSMG));
@@ -927,7 +927,7 @@ pub fn tty_close(c: &mut client) {
     tty.flags &= !tty_flags::TTY_HAVEPROGRAMSTATUS;
     if tty.flags.intersects(tty_flags::TTY_OPENED) {
         #[cfg(feature = "images")]
-        crate::image_draw::image_tty_free(tty);
+        crate::image_draw::image_tty_free(tty, None, false);
 
         tty.in_ = None;
         tty.event_in = None;
@@ -949,7 +949,7 @@ pub fn tty_free(c: &mut client) {
 
     let tty = &mut c.tty;
     #[cfg(feature = "images")]
-    crate::image_draw::image_tty_free(tty);
+    crate::image_draw::image_tty_free(tty, None, false);
     // Drop the timers: each frees its event.
     tty.key_timer = Timer::new();
     tty.start_timer = Timer::new();
@@ -2365,6 +2365,20 @@ pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     } else {
         tty_putcode_i(tty, tty_code_code::TTYC_RIN, 1);
     }
+    #[cfg(feature = "images")]
+    tty_scroll_images(tty, ctx, -1);
+}
+
+/// Move the images of the scroll region of a command by `n` lines, after the text.
+#[cfg(feature = "images")]
+fn tty_scroll_images(tty: &mut tty, ctx: &tty_ctx, n: i32) {
+    let area = (
+        ctx.xoff,
+        ctx.yoff.wrapping_add(ctx.orupper),
+        ctx.sx,
+        ctx.orlower.wrapping_sub(ctx.orupper).wrapping_add(1),
+    );
+    crate::image_draw::image_scroll(tty, area, n);
 }
 
 pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
@@ -2407,6 +2421,8 @@ pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         }
         tty_putcode_i(tty, tty_code_code::TTYC_INDN, ctx.data.n() as i32);
     }
+    #[cfg(feature = "images")]
+    tty_scroll_images(tty, ctx, ctx.data.n() as i32);
 }
 
 pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
@@ -2441,6 +2457,8 @@ pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
             tty_putcode(tty, tty_code_code::TTYC_RI);
         }
     }
+    #[cfg(feature = "images")]
+    tty_scroll_images(tty, ctx, (ctx.data.n() as i32).wrapping_neg());
 }
 
 pub fn tty_cmd_clearendofscreen(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {

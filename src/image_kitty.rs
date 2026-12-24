@@ -14,7 +14,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-//! The Kitty graphics commands of programs (C: the input side of image-kitty.c).
+//! The Kitty graphics commands of programs, and the images of terminals with Kitty graphics
+//! (C: image-kitty.c).
 //!
 //! Each input parser of a pane keeps one unfinished transfer, and maps the image and placement
 //! IDs of the program to images. A finished upload is an RGBA image; each placement is a child of
@@ -24,9 +25,12 @@
 //! command: no borrow of a state is held over such a call.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
+use miniz_oxide::deflate::compress_to_vec_zlib;
+
+use crate::compat::b64::b64_ntop;
 use crate::compat::strtonum_;
 use crate::image_decode::{image_base64_decode, image_png_decode, image_raw_decode};
 use crate::image_grid::{
@@ -34,8 +38,8 @@ use crate::image_grid::{
     image_redraw_pane, image_write,
 };
 use crate::image_store::{
-    ImageGeom, ImageRef, ImageType, Limits, image_create, image_create_with_parent, image_find,
-    image_size_in_cells,
+    ImageGeom, ImageRect, ImageRef, ImageType, Limits, image_create, image_create_with_parent,
+    image_find, image_get_pixel, image_size_in_cells,
 };
 use crate::server_state::with_image_store_mut;
 use crate::*;
@@ -617,4 +621,937 @@ fn kitty_placement_geom(
         sx,
         sy,
     })
+}
+
+// The output side. A terminal has uploads (scaled pixels) and, for each image that it shows, the
+// rectangles of the uploaded pixels. A redraw marks the rectangles under it, keeps the pieces
+// outside of it, and adds new ones; the end of the redraw sends the difference. The terminal draws
+// its images in the order of their IDs, so an image that overlaps one with a smaller ID is
+// uploaded again.
+
+/// The raw bytes of one chunk of an upload.
+const KITTY_CHUNK_SIZE: usize = 3072;
+
+/// Kitty and Ghostty limit uploaded images to this number of pixels per side.
+const KITTY_MAX_DIMENSION: u32 = 10000;
+
+/// Where the output side sends.
+pub trait KittyTerm {
+    fn puts(&mut self, s: &[u8]);
+    /// The base64 data of an upload.
+    fn putn(&mut self, s: &[u8]);
+    fn cursor(&mut self, x: u32, y: u32);
+    /// A command that must reach the terminal also when it is stopped.
+    fn delete(&mut self, s: &[u8]);
+}
+
+/// Source pixels and the scale of one upload.
+#[derive(Clone, Copy)]
+struct UploadGeom {
+    /// The image that the pixels are sampled from.
+    image_id: u32,
+    /// The size of the full output.
+    width: u32,
+    height: u32,
+    /// The part of the output that is uploaded.
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    /// Source and output sizes of a shared source; `src_w` 0 uses the geometry of the image.
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+struct Upload {
+    geom: UploadGeom,
+    /// The bytes of the pixels that the terminal has.
+    size: u64,
+    /// The ID in the terminal, 0 until uploaded.
+    kitty_id: u32,
+    /// The number of entries with this upload.
+    references: u32,
+    next_placement: u32,
+}
+
+/// One rectangle on the terminal; the source is in pixels, the rest in cells.
+struct Placed {
+    id: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    src_x: u32,
+    src_y: u32,
+    pending_delete: bool,
+}
+
+/// An image and its rectangles on the terminal.
+struct Entry {
+    image_id: u32,
+    source_id: u32,
+    geom: ImageGeom,
+    order_id: u32,
+    /// The number of the grid placement.
+    index: u64,
+    /// The upload must get a new ID, for the drawing order.
+    replace: bool,
+    /// The size of a cell when the entry was made.
+    xpixel: u32,
+    ypixel: u32,
+    /// The part of the image that the upload is for, in cells.
+    x: u32,
+    y: u32,
+    sx: u32,
+    sy: u32,
+    /// The origin of that part in the upload, in pixels.
+    src_x: u32,
+    src_y: u32,
+    /// The key in `KittyOutput::uploads`.
+    upload: u64,
+    placements: VecDeque<Placed>,
+}
+
+/// The image uploads and placements of one terminal.
+#[derive(Default)]
+pub struct KittyOutput {
+    /// In the drawing order.
+    images: Vec<Entry>,
+    /// In the order of creation.
+    uploads: BTreeMap<u64, Upload>,
+    next_upload: u64,
+    /// The bytes of the uploaded pixels.
+    size: u64,
+    next_id: u32,
+    changed: bool,
+}
+
+/// The image that owns the source pixels.
+fn kitty_source(mut im: &ImageRef) -> &ImageRef {
+    while let Some(parent) = &im.parent {
+        im = parent;
+    }
+    im
+}
+
+/// Delete an upload of the terminal and its placements.
+fn kitty_delete(out: &mut impl KittyTerm, id: u32) {
+    out.delete(format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").as_bytes());
+}
+
+/// Delete one placement of the terminal; the uploaded pixels stay.
+fn kitty_delete_placement(out: &mut impl KittyTerm, upload: Option<&Upload>, placed: &mut Placed) {
+    if let Some(upload) = upload
+        && upload.kitty_id != 0
+        && placed.id != 0
+    {
+        let s = format!(
+            "\x1b_Ga=d,d=i,i={},p={},q=2\x1b\\",
+            upload.kitty_id, placed.id
+        );
+        out.puts(s.as_bytes());
+    }
+    placed.id = 0;
+}
+
+/// Send a rectangle of the uploaded pixels.
+fn kitty_send_placement(
+    out: &mut impl KittyTerm,
+    upload: &mut Upload,
+    (xpixel, ypixel): (u32, u32),
+    placed: &mut Placed,
+) {
+    upload.next_placement = upload.next_placement.wrapping_add(1).max(1);
+    placed.id = upload.next_placement;
+    let s = format!(
+        "\x1b_Ga=p,i={},p={},x={},y={},w={},h={},c={},r={},C=1,q=2\x1b\\",
+        upload.kitty_id,
+        placed.id,
+        placed.src_x,
+        placed.src_y,
+        placed.w.wrapping_mul(xpixel),
+        placed.h.wrapping_mul(ypixel),
+        placed.w,
+        placed.h,
+    );
+    out.cursor(placed.x, placed.y);
+    out.puts(s.as_bytes());
+}
+
+/// The pieces of the rectangle of `placed` that are outside the area `x`,`y`,`w`,`h`.
+fn kitty_keep(
+    placed: &Placed,
+    (xpixel, ypixel): (u32, u32),
+    (x, y, w, h): (u32, u32, u32, u32),
+    pieces: &mut Vec<Placed>,
+) {
+    let (px0, px1) = (placed.x, placed.x.wrapping_add(placed.w));
+    let (py0, py1) = (placed.y, placed.y.wrapping_add(placed.h));
+    let (ix0, ix1) = (x.max(px0), x.wrapping_add(w).min(px1));
+    let (iy0, iy1) = (y.max(py0), y.wrapping_add(h).min(py1));
+    if ix0 == px0 && ix1 == px1 && iy0 == py0 && iy1 == py1 {
+        return;
+    }
+    let mut piece = |x: u32, y: u32, w: u32, h: u32| {
+        if w != 0 && h != 0 {
+            pieces.push(Placed {
+                id: 0,
+                x,
+                y,
+                w,
+                h,
+                src_x: placed
+                    .src_x
+                    .wrapping_add((x - placed.x).wrapping_mul(xpixel)),
+                src_y: placed
+                    .src_y
+                    .wrapping_add((y - placed.y).wrapping_mul(ypixel)),
+                pending_delete: false,
+            });
+        }
+    };
+    // The area overlaps the rectangle, so no difference is negative.
+    piece(px0, py0, px1 - px0, iy0 - py0);
+    piece(px0, iy1, px1 - px0, py1 - iy1);
+    piece(px0, iy0, ix0 - px0, iy1 - iy0);
+    piece(ix1, iy0, px1 - ix1, iy1 - iy0);
+}
+
+/// Do any rectangles of two images overlap?
+fn kitty_overlap(a: &Entry, b: &Entry) -> bool {
+    a.placements.iter().any(|a| {
+        b.placements.iter().any(|b| {
+            a.x < b.x.wrapping_add(b.w)
+                && b.x < a.x.wrapping_add(a.w)
+                && a.y < b.y.wrapping_add(b.h)
+                && b.y < a.y.wrapping_add(a.h)
+        })
+    })
+}
+
+impl KittyOutput {
+    /// Find or make the upload for an entry, and take a reference to it. None if the image is too
+    /// large.
+    fn get_upload(&mut self, entry: &mut Entry, im: &ImageRef, limits: &Limits) -> Option<u64> {
+        let src = kitty_source(im);
+        let (ig, sg) = (&im.geom, &src.geom);
+        let mut id = im.id;
+        let (mut src_w, mut src_h) = (0, 0);
+
+        let mut width = u64::from(ig.sx) * u64::from(entry.xpixel);
+        let mut height = u64::from(ig.sy) * u64::from(entry.ypixel);
+        let dst_w = u32::try_from(width).ok()?;
+        let dst_h = u32::try_from(height).ok()?;
+        if width * height > limits.size / 4 {
+            return None;
+        }
+        let mut ox = entry.x.wrapping_mul(entry.xpixel);
+        let mut oy = entry.y.wrapping_mul(entry.ypixel);
+        let mut w = entry.sx.wrapping_mul(entry.xpixel);
+        let mut h = entry.sy.wrapping_mul(entry.ypixel);
+
+        // Share the source only when the crop starts and ends on output pixels.
+        if !Rc::ptr_eq(src, im)
+            && ig.canvas_xoff == 0
+            && ig.canvas_yoff == 0
+            && ig.scaled_width == f64::from(ig.canvas_width)
+            && ig.scaled_height == f64::from(ig.canvas_height)
+        {
+            let x = u64::from(ig.src_x) * u64::from(dst_w);
+            let y = u64::from(ig.src_y) * u64::from(dst_h);
+            // An image has a source of at least one pixel.
+            let (iw, ih) = (u64::from(ig.src_w).max(1), u64::from(ig.src_h).max(1));
+            width = (u64::from(sg.src_w) * u64::from(dst_w)).div_ceil(iw);
+            height = (u64::from(sg.src_h) * u64::from(dst_h)).div_ceil(ih);
+            let mut reuse = false;
+            if x % iw == 0
+                && y % ih == 0
+                && width <= u64::from(KITTY_MAX_DIMENSION)
+                && height <= u64::from(KITTY_MAX_DIMENSION)
+                && width * height <= limits.size / 4
+            {
+                // Share the source at the same scale.
+                reuse = (ig.src_w == sg.src_w && ig.src_h == sg.src_h)
+                    || self.images.iter().any(|before| {
+                        let bg = &before.geom;
+                        if before.source_id != entry.source_id
+                            || bg.canvas_xoff != 0
+                            || bg.canvas_yoff != 0
+                            || bg.scaled_width != f64::from(bg.canvas_width)
+                            || bg.scaled_height != f64::from(bg.canvas_height)
+                        {
+                            return false;
+                        }
+                        let bw = u64::from(bg.sx) * u64::from(before.xpixel);
+                        let bh = u64::from(bg.sy) * u64::from(before.ypixel);
+                        (u64::from(bg.src_x) * bw).checked_rem(u64::from(bg.src_w)) == Some(0)
+                            && (u64::from(bg.src_y) * bh).checked_rem(u64::from(bg.src_h))
+                                == Some(0)
+                            && u64::from(bg.src_w) * u64::from(dst_w) == iw * bw
+                            && u64::from(bg.src_h) * u64::from(dst_h) == ih * bh
+                    });
+            }
+            if reuse {
+                id = entry.source_id;
+                (src_w, src_h) = (ig.src_w, ig.src_h);
+                entry.src_x = (x / iw) as u32;
+                entry.src_y = (y / ih) as u32;
+                (ox, oy) = (0, 0);
+                (w, h) = (width as u32, height as u32);
+            } else {
+                (width, height) = (u64::from(dst_w), u64::from(dst_h));
+            }
+        }
+
+        let same = |upload: &Upload| {
+            let ug = &upload.geom;
+            ug.image_id == id
+                && (ug.x, ug.y, ug.w, ug.h) == (ox, oy, w, h)
+                && (src_w == 0
+                    || (u64::from(ug.src_w) * u64::from(dst_w)
+                        == u64::from(src_w) * u64::from(ug.dst_w)
+                        && u64::from(ug.src_h) * u64::from(dst_h)
+                            == u64::from(src_h) * u64::from(ug.dst_h)))
+        };
+        if let Some((&key, upload)) = self.uploads.iter_mut().find(|(_, u)| same(u)) {
+            upload.references += 1;
+            return Some(key);
+        }
+        Some(self.add_upload(UploadGeom {
+            image_id: id,
+            width: width as u32,
+            height: height as u32,
+            x: ox,
+            y: oy,
+            w,
+            h,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+        }))
+    }
+
+    fn add_upload(&mut self, geom: UploadGeom) -> u64 {
+        self.next_upload += 1;
+        self.uploads.insert(
+            self.next_upload,
+            Upload {
+                geom,
+                size: 0,
+                kitty_id: 0,
+                references: 1,
+                next_placement: 0,
+            },
+        );
+        self.next_upload
+    }
+
+    /// The entry for the part of an image that starts at the cell `src_x`,`src_y` of the grid
+    /// placement `index`, at its place in the drawing order.
+    fn get_image(
+        &mut self,
+        im: &ImageRef,
+        index: u64,
+        (src_x, src_y): (u32, u32),
+        (xpixel, ypixel): (u32, u32),
+        limits: &Limits,
+    ) -> Option<usize> {
+        let ig = &im.geom;
+        // Each upload rectangle is within the terminal dimension limit.
+        let xpixel = if xpixel == 0 { 8 } else { xpixel };
+        let ypixel = if ypixel == 0 { 16 } else { ypixel };
+        let sx = KITTY_MAX_DIMENSION / xpixel;
+        let sy = KITTY_MAX_DIMENSION / ypixel;
+        if sx == 0 || sy == 0 {
+            return None;
+        }
+        let x = src_x / sx * sx;
+        let y = src_y / sy * sy;
+
+        if let Some(at) = self
+            .images
+            .iter()
+            .position(|e| (e.image_id, e.index, e.x, e.y) == (im.id, index, x, y))
+        {
+            return Some(at);
+        }
+
+        // Keep the uploaded pixels when only the position of the image changes.
+        let source_id = kitty_source(im).id;
+        let moved = self.images.iter().position(|e| {
+            e.source_id == source_id
+                && (e.x, e.y) == (x, y)
+                && e.geom == *ig
+                && image_find(e.image_id).is_none()
+        });
+        let entry = if let Some(at) = moved {
+            let mut entry = self.images.remove(at);
+            for placed in &mut entry.placements {
+                placed.pending_delete = true;
+            }
+            entry.image_id = im.id;
+            if let Some(upload) = self.uploads.get_mut(&entry.upload)
+                && upload.geom.src_w == 0
+            {
+                upload.geom.image_id = im.id;
+            }
+            entry.order_id = im.order_id.get();
+            entry.index = index;
+            entry
+        } else {
+            let mut entry = Entry {
+                image_id: im.id,
+                source_id,
+                geom: *ig,
+                order_id: im.order_id.get(),
+                index,
+                replace: false,
+                xpixel,
+                ypixel,
+                x,
+                y,
+                sx: sx.min(ig.sx.saturating_sub(x)),
+                sy: sy.min(ig.sy.saturating_sub(y)),
+                src_x: 0,
+                src_y: 0,
+                upload: 0,
+                placements: VecDeque::new(),
+            };
+            entry.upload = self.get_upload(&mut entry, im, limits)?;
+            entry
+        };
+
+        let at = self
+            .images
+            .iter()
+            .position(|b| (entry.order_id, entry.index) < (b.order_id, b.index))
+            .unwrap_or(self.images.len());
+        self.images.insert(at, entry);
+        Some(at)
+    }
+
+    /// Record a part of an image to show, for a terminal with cells of `cell` pixels. It is cut at
+    /// the upload rectangle boundaries.
+    pub fn draw_rect(&mut self, rect: &ImageRect, cell: (u32, u32), limits: &Limits) {
+        let (mut x, mut y, mut h) = (0, 0, 0);
+        while y < rect.sy {
+            while x < rect.sx {
+                let (src_x, src_y) = (rect.src_x.wrapping_add(x), rect.src_y.wrapping_add(y));
+                let Some(at) =
+                    self.get_image(&rect.image, rect.index, (src_x, src_y), cell, limits)
+                else {
+                    return;
+                };
+                let Some(entry) = self.images.get_mut(at) else {
+                    return;
+                };
+                let w = entry
+                    .x
+                    .wrapping_add(entry.sx)
+                    .saturating_sub(src_x)
+                    .min(rect.sx - x);
+                h = entry
+                    .y
+                    .wrapping_add(entry.sy)
+                    .saturating_sub(src_y)
+                    .min(rect.sy - y);
+                if w == 0 || h == 0 {
+                    return;
+                }
+                entry.placements.push_front(Placed {
+                    id: 0,
+                    x: rect.dst_x.wrapping_add(x),
+                    y: rect.dst_y.wrapping_add(y),
+                    w,
+                    h,
+                    src_x: entry
+                        .src_x
+                        .wrapping_add((src_x - entry.x).wrapping_mul(entry.xpixel)),
+                    src_y: entry
+                        .src_y
+                        .wrapping_add((src_y - entry.y).wrapping_mul(entry.ypixel)),
+                    pending_delete: false,
+                });
+                self.changed = true;
+                x += w;
+            }
+            x = 0;
+            y += h;
+        }
+    }
+
+    /// Mark the rectangles under an area that is drawn again, and keep their parts outside of it.
+    pub fn redraw_start(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let mut pieces = Vec::new();
+        for entry in &mut self.images {
+            let cell = (entry.xpixel, entry.ypixel);
+            for placed in &mut entry.placements {
+                if placed.pending_delete
+                    || placed.x >= x.wrapping_add(w)
+                    || placed.x.wrapping_add(placed.w) <= x
+                    || placed.y >= y.wrapping_add(h)
+                    || placed.y.wrapping_add(placed.h) <= y
+                {
+                    continue;
+                }
+                placed.pending_delete = true;
+                self.changed = true;
+                kitty_keep(placed, cell, (x, y, w, h), &mut pieces);
+            }
+            for piece in pieces.drain(..) {
+                entry.placements.push_front(piece);
+            }
+        }
+    }
+
+    /// Move the rectangles with the rows of a scroll region that the terminal scrolls by `n`
+    /// lines (negative: down).
+    pub fn scroll(&mut self, out: &mut impl KittyTerm, (x, y, w, h): (u32, u32, u32, u32), n: i32) {
+        let bottom = i64::from(y) + i64::from(h);
+        for entry in &mut self.images {
+            let upload = self.uploads.get(&entry.upload);
+            entry.placements.retain_mut(|placed| {
+                if placed.x < x
+                    || placed.x.wrapping_add(placed.w) > x.wrapping_add(w)
+                    || placed.y < y
+                    || i64::from(placed.y) >= bottom
+                {
+                    return true;
+                }
+                let py = i64::from(placed.y) - i64::from(n);
+                if py < i64::from(y) || py >= bottom {
+                    kitty_delete_placement(out, upload, placed);
+                    self.changed = true;
+                    return false;
+                }
+                placed.y = py as u32;
+                true
+            });
+        }
+    }
+
+    /// Drop an entry that is out of `images`. With `send`, delete it from the terminal.
+    fn free_entry(&mut self, out: &mut impl KittyTerm, mut entry: Entry, send: bool) {
+        let Some(upload) = self.uploads.get_mut(&entry.upload) else {
+            return;
+        };
+        if send && upload.references > 1 {
+            for placed in &mut entry.placements {
+                kitty_delete_placement(out, Some(upload), placed);
+            }
+        }
+        upload.references -= 1;
+        if upload.references == 0 {
+            if send && upload.kitty_id != 0 {
+                kitty_delete(out, upload.kitty_id);
+            }
+            self.size = self.size.saturating_sub(upload.size);
+            self.uploads.remove(&entry.upload);
+        }
+    }
+
+    /// Delete the terminal state of a terminal that stops to use it. With `send`, the uploads are
+    /// deleted from the terminal.
+    pub fn free(self, out: &mut impl KittyTerm, send: bool) {
+        if !send {
+            return;
+        }
+        for upload in self.uploads.values().filter(|u| u.kitty_id != 0) {
+            kitty_delete(out, upload.kitty_id);
+        }
+    }
+
+    /// Remove the images that the server does not hold any more.
+    fn free_stale(&mut self, out: &mut impl KittyTerm) {
+        let mut at = 0;
+        while let Some(entry) = self.images.get_mut(at) {
+            if image_find(entry.source_id).is_none() {
+                let entry = self.images.remove(at);
+                self.free_entry(out, entry, true);
+                self.changed = true;
+                continue;
+            }
+            if image_find(entry.image_id).is_none() && !entry.placements.is_empty() {
+                let upload = self.uploads.get(&entry.upload);
+                for mut placed in entry.placements.drain(..) {
+                    kitty_delete_placement(out, upload, &mut placed);
+                }
+                self.changed = true;
+            }
+            at += 1;
+        }
+    }
+
+    /// Delete the oldest uploads that show nowhere, down to the image count and size limits.
+    fn trim(&mut self, out: &mut impl KittyTerm, limits: &Limits) {
+        let mut at = 0;
+        while let Some(entry) = self.images.get(at) {
+            if self.images.len() as u64 <= limits.count && self.size <= limits.total {
+                break;
+            }
+            if !entry.placements.is_empty() {
+                at += 1;
+                continue;
+            }
+            let entry = self.images.remove(at);
+            self.free_entry(out, entry, true);
+        }
+    }
+
+    /// Send the pixels of an upload. False if they cannot be sent.
+    fn upload(&mut self, out: &mut impl KittyTerm, key: u64) -> bool {
+        let Some(upload) = self.uploads.get_mut(&key) else {
+            return false;
+        };
+        let ug = upload.geom;
+        if ug.w > KITTY_MAX_DIMENSION || ug.h > KITTY_MAX_DIMENSION {
+            return false;
+        }
+        let Some(im) = image_find(ug.image_id) else {
+            return false;
+        };
+
+        // Scale the output pixels.
+        let (w, h) = (ug.w as usize, ug.h as usize);
+        let mut pixels = Vec::with_capacity(w * h * 4);
+        for y in 0..ug.h {
+            for x in 0..ug.w {
+                let pixel = if ug.src_w == 0 {
+                    image_get_pixel(
+                        &im,
+                        ug.x.wrapping_add(x),
+                        ug.y.wrapping_add(y),
+                        ug.width,
+                        ug.height,
+                    )
+                } else {
+                    // A shared source is sampled with integers only.
+                    let sy = (u64::from(y) + u64::from(ug.y)) * u64::from(ug.src_h)
+                        / u64::from(ug.dst_h).max(1);
+                    let sx = (u64::from(x) + u64::from(ug.x)) * u64::from(ug.src_w)
+                        / u64::from(ug.dst_w).max(1);
+                    let at = sy as usize * im.stride + sx as usize * 4;
+                    im.pixels()
+                        .get(at..)
+                        .and_then(|p| p.first_chunk())
+                        .copied()
+                        .unwrap_or_default()
+                };
+                pixels.extend_from_slice(&pixel);
+            }
+        }
+
+        upload.size = pixels.len() as u64;
+        self.size += upload.size;
+
+        // Send the compressed pixels if they are smaller.
+        let compressed = compress_to_vec_zlib(&pixels, 1);
+        let (data, compression) = if compressed.len() < pixels.len() {
+            (compressed, "o=z,")
+        } else {
+            (pixels, "")
+        };
+
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        upload.kitty_id = self.next_id;
+
+        let chunks = data.len().div_ceil(KITTY_CHUNK_SIZE);
+        for (i, chunk) in data.chunks(KITTY_CHUNK_SIZE).enumerate() {
+            let more = u8::from(i + 1 < chunks);
+            let s = if i == 0 {
+                format!(
+                    "\x1b_Ga=t,f=32,{compression}s={w},v={h},i={},q=2,m={more};",
+                    upload.kitty_id
+                )
+            } else {
+                format!("\x1b_Gm={more};")
+            };
+            out.puts(s.as_bytes());
+            out.putn(&b64_ntop(chunk));
+            out.puts(b"\x1b\\");
+        }
+        true
+    }
+
+    /// The end of a redraw: delete the old rectangles, upload what is missing and send the new
+    /// rectangles.
+    pub fn redraw_finish(&mut self, out: &mut impl KittyTerm, limits: &Limits) {
+        self.free_stale(out);
+        if !self.changed {
+            self.trim(out, limits);
+            return;
+        }
+        self.changed = false;
+
+        for entry in &mut self.images {
+            let upload = self.uploads.get(&entry.upload);
+            entry.placements.retain_mut(|placed| {
+                if placed.pending_delete {
+                    kitty_delete_placement(out, upload, placed);
+                }
+                !placed.pending_delete
+            });
+            entry.replace = false;
+        }
+
+        // An upload that must be replaced takes its whole overlap group with it.
+        let id_of = |uploads: &BTreeMap<u64, Upload>, key| {
+            uploads.get(&key).map_or(0, |u: &Upload| u.kitty_id)
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in 0..self.images.len() {
+                let Some((head, tail)) = self.images.split_at_mut_checked(i + 1) else {
+                    break;
+                };
+                let Some(entry) = head.last_mut() else {
+                    break;
+                };
+                if entry.placements.is_empty() {
+                    continue;
+                }
+                let id = id_of(&self.uploads, entry.upload);
+                for other in tail {
+                    if other.placements.is_empty()
+                        || (entry.replace && other.replace)
+                        || !kitty_overlap(entry, other)
+                        || (!entry.replace
+                            && !other.replace
+                            && id != 0
+                            && id < id_of(&self.uploads, other.upload))
+                    {
+                        continue;
+                    }
+                    entry.replace = true;
+                    other.replace = true;
+                    changed = true;
+                }
+            }
+        }
+
+        // Overlapping images get uploads of their own, to keep their order.
+        for at in 0..self.images.len() {
+            let Some(entry) = self.images.get_mut(at) else {
+                break;
+            };
+            if !entry.replace {
+                continue;
+            }
+            let key = entry.upload;
+            let Some(upload) = self.uploads.get_mut(&key) else {
+                continue;
+            };
+            for placed in &mut entry.placements {
+                kitty_delete_placement(out, Some(upload), placed);
+            }
+            if upload.references == 1 {
+                if upload.kitty_id != 0 {
+                    kitty_delete(out, upload.kitty_id);
+                }
+                self.size = self.size.saturating_sub(upload.size);
+                upload.size = 0;
+                upload.kitty_id = 0;
+                continue;
+            }
+            upload.references -= 1;
+            let geom = upload.geom;
+            let new = self.add_upload(geom);
+            if let Some(entry) = self.images.get_mut(at) {
+                entry.upload = new;
+            }
+        }
+
+        // Upload in the drawing order, and send the new rectangles.
+        for at in 0..self.images.len() {
+            let Some(entry) = self.images.get(at) else {
+                break;
+            };
+            if entry.placements.is_empty() {
+                continue;
+            }
+            let key = entry.upload;
+            if id_of(&self.uploads, key) == 0 && !self.upload(out, key) {
+                continue;
+            }
+            let (Some(entry), Some(upload)) = (self.images.get_mut(at), self.uploads.get_mut(&key))
+            else {
+                continue;
+            };
+            let cell = (entry.xpixel, entry.ypixel);
+            for placed in entry.placements.iter_mut().filter(|p| p.id == 0) {
+                kitty_send_placement(out, upload, cell, placed);
+            }
+        }
+        self.trim(out, limits);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_store::tests::{LIMITS, geom, image};
+
+    /// What the terminal gets, one line for each command; upload data is left out.
+    #[derive(Default)]
+    struct Sent {
+        lines: Vec<String>,
+        at: (u32, u32),
+    }
+
+    impl KittyTerm for Sent {
+        fn puts(&mut self, s: &[u8]) {
+            let s = String::from_utf8_lossy(s);
+            let s = s.trim_start_matches("\x1b_G").trim_end_matches("\x1b\\");
+            if let Some(command) = s.strip_prefix("a=p,") {
+                self.lines
+                    .push(format!("p {},{} {command}", self.at.0, self.at.1));
+            } else if let Some(command) = s.strip_prefix("a=d,") {
+                self.lines.push(format!("d {command}"));
+            } else if s.starts_with("a=t") {
+                self.lines.push(s.trim_end_matches(';').to_string());
+            }
+        }
+
+        fn putn(&mut self, _: &[u8]) {}
+
+        fn cursor(&mut self, x: u32, y: u32) {
+            self.at = (x, y);
+        }
+
+        fn delete(&mut self, s: &[u8]) {
+            self.puts(s);
+        }
+    }
+
+    /// The whole image at `x`,`y`, with cells of 2 by 2 pixels.
+    fn draw(out: &mut KittyOutput, im: &ImageRef, index: u64, x: u32, y: u32) {
+        for row in 0..im.geom.sy {
+            out.draw_rect(
+                &ImageRect {
+                    image: Rc::clone(im),
+                    index,
+                    sx: im.geom.sx,
+                    sy: 1,
+                    src_x: 0,
+                    src_y: row,
+                    dst_x: x,
+                    dst_y: y + row,
+                },
+                (2, 2),
+                &LIMITS,
+            );
+        }
+    }
+
+    fn finish(out: &mut KittyOutput) -> Vec<String> {
+        let mut sent = Sent::default();
+        out.redraw_finish(&mut sent, &LIMITS);
+        sent.lines
+    }
+
+    #[test]
+    fn a_redraw_keeps_the_pieces_outside_of_it() {
+        let im = image(ImageType::Kitty, 3, 1);
+        let mut out = KittyOutput::default();
+        draw(&mut out, &im, 1, 0, 0);
+        assert_eq!(
+            finish(&mut out),
+            [
+                "a=t,f=32,o=z,s=6,v=2,i=1,q=2,m=0",
+                "p 0,0 i=1,p=1,x=0,y=0,w=6,h=2,c=3,r=1,C=1,q=2",
+            ]
+        );
+        // The middle cell is drawn again, with no image: the two sides stay, the upload too.
+        out.redraw_start(1, 0, 1, 1);
+        assert_eq!(
+            finish(&mut out),
+            [
+                "d d=i,i=1,p=1,q=2",
+                "p 2,0 i=1,p=2,x=4,y=0,w=2,h=2,c=1,r=1,C=1,q=2",
+                "p 0,0 i=1,p=3,x=0,y=0,w=2,h=2,c=1,r=1,C=1,q=2",
+            ]
+        );
+        // Nothing changed: nothing is sent.
+        assert!(finish(&mut out).is_empty());
+    }
+
+    #[test]
+    fn an_image_above_a_newer_one_is_uploaded_again() {
+        let old = image(ImageType::Kitty, 1, 1);
+        let new = image(ImageType::Kitty, 1, 1);
+        let mut out = KittyOutput::default();
+        draw(&mut out, &new, 2, 0, 0);
+        assert_eq!(finish(&mut out).len(), 2);
+        // The older image is under the newer one: the newer one needs a higher ID.
+        draw(&mut out, &old, 1, 0, 0);
+        let sent = finish(&mut out);
+        assert_eq!(sent[0], "d d=i,i=1,p=1,q=2");
+        assert_eq!(sent[1], "d d=I,i=1,q=2");
+        assert!(sent[2].contains("i=2,"), "{sent:?}");
+        assert!(sent[4].contains("i=3,"), "{sent:?}");
+        assert_eq!(sent.len(), 6);
+    }
+
+    #[test]
+    fn placements_share_an_upload_and_the_last_one_deletes_it() {
+        let source = image(ImageType::Kitty, 2, 1);
+        let place = || {
+            image_create_with_parent(&LIMITS, ImageType::Kitty, &source, geom(2, 1), 16, 0).unwrap()
+        };
+        let (a, b) = (place(), place());
+        let mut out = KittyOutput::default();
+        draw(&mut out, &a, 1, 0, 0);
+        draw(&mut out, &b, 2, 0, 1);
+        let sent = finish(&mut out);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!((out.images.len(), out.uploads.len(), out.size), (2, 1, 32));
+
+        drop(a);
+        assert_eq!(finish(&mut out), ["d d=i,i=1,p=1,q=2"]);
+        drop(b);
+        drop(source);
+        assert_eq!(finish(&mut out), ["d d=I,i=1,q=2"]);
+        assert_eq!((out.images.len(), out.uploads.len(), out.size), (0, 0, 0));
+    }
+
+    #[test]
+    fn scroll_moves_rectangles_and_drops_the_ones_that_leave() {
+        let im = image(ImageType::Kitty, 1, 2);
+        let mut out = KittyOutput::default();
+        draw(&mut out, &im, 1, 0, 0);
+        finish(&mut out);
+        let mut sent = Sent::default();
+        out.scroll(&mut sent, (0, 0, 80, 10), 1);
+        assert_eq!(sent.lines, ["d d=i,i=1,p=2,q=2"]);
+        out.scroll(&mut sent, (0, 0, 80, 10), -9);
+        assert_eq!(sent.lines.len(), 1);
+        assert_eq!(out.images[0].placements[0].y, 9);
+        out.scroll(&mut sent, (0, 0, 80, 10), -1);
+        assert_eq!(sent.lines.len(), 2);
+    }
+
+    #[test]
+    fn trim_keeps_images_that_show() {
+        let limits = Limits { count: 1, ..LIMITS };
+        let (a, b) = (image(ImageType::Kitty, 1, 1), image(ImageType::Kitty, 1, 1));
+        let mut out = KittyOutput::default();
+        draw(&mut out, &a, 1, 0, 0);
+        draw(&mut out, &b, 2, 1, 0);
+        let mut sent = Sent::default();
+        out.redraw_finish(&mut sent, &limits);
+        assert_eq!(out.images.len(), 2);
+        out.redraw_start(0, 0, 1, 1);
+        sent.lines.clear();
+        out.redraw_finish(&mut sent, &limits);
+        assert_eq!(sent.lines, ["d d=i,i=1,p=1,q=2", "d d=I,i=1,q=2"]);
+        assert_eq!(out.images.len(), 1);
+
+        sent.lines.clear();
+        out.free(&mut sent, true);
+        assert_eq!(sent.lines, ["d d=I,i=2,q=2"]);
+    }
 }
