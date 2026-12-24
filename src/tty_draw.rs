@@ -122,6 +122,16 @@ pub fn tty_draw_line(
     let ex = if gd.sx > cellsize { cellsize } else { gd.sx };
     let gl = &gd.linedata[y as usize];
 
+    // A line with images is taken cell by cell: the fallback backend makes text of the images.
+    #[cfg(feature = "images")]
+    let images = gl.images.is_some();
+    #[cfg(not(feature = "images"))]
+    let images = false;
+    #[cfg(feature = "images")]
+    if images {
+        crate::image_draw::image_tty_update(tty);
+    }
+
     // Turn off cursor while redrawing and reset region and margins.
     let flags = tty.flags & tty_flags::TTY_NOCURSOR;
     tty.flags |= tty_flags::TTY_NOCURSOR;
@@ -139,6 +149,15 @@ pub fn tty_draw_line(
         for i in px..px + nx {
             gc = grid_view_get_cell(gd, i, py);
             if !gc.flags.intersects(grid_flag::PADDING) {
+                break;
+            }
+            #[cfg(feature = "images")]
+            if images
+                && matches!(
+                    crate::image_grid::image_grid_get_at(gd, i, y),
+                    crate::image_grid::ImageAt::Image(..)
+                )
+            {
                 break;
             }
             cx += 1;
@@ -212,11 +231,34 @@ pub fn tty_draw_line(
                 if px >= ex || i >= ex - px {
                     // Outside the area being drawn.
                     gcp = &GRID_DEFAULT_CELL;
+                    #[cfg_attr(not(feature = "images"), expect(unused_mut))]
+                    let mut blank = nx - i;
+                    // An image can reach past the text of the line.
+                    #[cfg(feature = "images")]
+                    if images {
+                        use crate::image_draw::{MappedCell, image_map_cell};
+                        match image_map_cell(tty, gd, px + i, y, gcp) {
+                            MappedCell::Keep => (),
+                            MappedCell::Empty => blank = 1,
+                            MappedCell::Image(cell) => {
+                                gc = cell;
+                                gcp = &gc;
+                                blank = 0;
+                            }
+                        }
+                    }
                     // Flush the background before clearing.
-                    empty = if gcp.bg == last.bg { nx - i } else { 0 };
+                    empty = if gcp.bg == last.bg { blank } else { 0 };
                 } else {
                     // Get the current cell.
                     gc = grid_view_get_cell(gd, px + i, py);
+                    #[cfg(feature = "images")]
+                    if images
+                        && let crate::image_draw::MappedCell::Image(cell) =
+                            crate::image_draw::image_map_cell(tty, gd, px + i, y, &gc)
+                    {
+                        gc = cell;
+                    }
 
                     // Work out empty cells.
                     empty = tty_draw_line_get_empty(&gc, last.bg, nx - i);
@@ -306,7 +348,11 @@ pub fn tty_draw_line(
             if empty != 0 {
                 i += empty;
                 // Take the blanks that follow with no cell made of each.
-                let n = gl.count_blanks((px + i) as usize, end, gcp) as u32;
+                let n = if images {
+                    0
+                } else {
+                    gl.count_blanks((px + i) as usize, end, gcp) as u32
+                };
                 if n != 0 {
                     i += n;
                     last = grid_view_get_cell(gd, px + i - 1, py);
@@ -314,7 +360,7 @@ pub fn tty_draw_line(
             } else {
                 i += gcp.data.width as u32;
                 // Take the run of ASCII of the same style that follows this character.
-                if gcp.data.size == 1 && gcp.data.width == 1 {
+                if !images && gcp.data.size == 1 && gcp.data.width == 1 {
                     let n = gl.collect_ascii((px + i) as usize, end, &mut buf[len..]);
                     if n != 0 {
                         len += n;

@@ -281,6 +281,10 @@ use crate::{
 #[cfg(feature = "images")]
 mod image_;
 #[cfg(feature = "images")]
+mod image_draw;
+#[cfg(feature = "images")]
+mod image_fallback;
+#[cfg(feature = "images")]
 mod image_grid;
 #[cfg(feature = "images")]
 mod image_sixel;
@@ -2380,6 +2384,9 @@ struct tty {
     last_requests: time_t,
     /// The OSC 7501 frame that the terminal has, or none.
     program_status_last: Option<Vec<u8>>,
+    /// How the terminal shows images (`image_draw.rs`), none before the first selection.
+    #[cfg(feature = "images")]
+    image_backend: Option<image_draw::ImageBackend>,
 
     sx: u32,
     sy: u32,

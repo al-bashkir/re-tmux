@@ -177,6 +177,10 @@ pub fn tty_set_size(tty: &mut tty, sx: u32, sy: u32, xpixel: u32, ypixel: u32) -
     tty.sy = sy;
     tty.xpixel = xpixel;
     tty.ypixel = ypixel;
+    #[cfg(feature = "images")]
+    if changed {
+        crate::image_draw::image_tty_update(tty);
+    }
     changed
 }
 
@@ -226,6 +230,8 @@ impl tty {
             clipboard_timer: Timer::new(),
             last_requests: 0,
             program_status_last: None,
+            #[cfg(feature = "images")]
+            image_backend: None,
             sx: 0,
             sy: 0,
             xpixel: 0,
@@ -551,6 +557,8 @@ pub fn tty_open(c: &mut client) -> Result<(), Vec<u8>> {
     };
     c.tty.term = Some(term);
     c.tty.flags |= tty_flags::TTY_OPENED;
+    #[cfg(feature = "images")]
+    crate::image_draw::image_tty_update(&mut c.tty);
 
     c.tty.flags &= !(tty_flags::TTY_NOCURSOR
         | tty_flags::TTY_FREEZE
@@ -885,6 +893,9 @@ pub fn tty_stop_tty(c: &mut client) {
     tty_raw(fd, tty.term().string(tty_code_code::TTYC_DSFCS));
     tty_raw(fd, tty.term().string(tty_code_code::TTYC_DSEKS));
 
+    #[cfg(feature = "images")]
+    crate::image_draw::image_tty_free(tty);
+
     if tty_use_margin(tty) {
         tty_raw(fd, tty.term().string(tty_code_code::TTYC_DSMG));
     }
@@ -909,6 +920,9 @@ pub fn tty_close(c: &mut client) {
     let tty = &mut c.tty;
     tty.flags &= !tty_flags::TTY_HAVEPROGRAMSTATUS;
     if tty.flags.intersects(tty_flags::TTY_OPENED) {
+        #[cfg(feature = "images")]
+        crate::image_draw::image_tty_free(tty);
+
         tty.in_ = None;
         tty.event_in = None;
         tty.out = None;
@@ -928,6 +942,8 @@ pub fn tty_free(c: &mut client) {
     tty_close(c);
 
     let tty = &mut c.tty;
+    #[cfg(feature = "images")]
+    crate::image_draw::image_tty_free(tty);
     // Drop the timers: each frees its event.
     tty.key_timer = Timer::new();
     tty.start_timer = Timer::new();
@@ -954,6 +970,9 @@ pub fn tty_update_features(c: &mut client) {
             &options_global_string("default-terminal"),
         );
     }
+    // The image backend can change with the features.
+    #[cfg(feature = "images")]
+    let changed = crate::image_draw::image_tty_update(&mut c.tty) || changed;
 
     let tty = &mut c.tty;
     if tty_use_margin(tty) {
