@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: a window with only floating panes does not shrink there.
 
 # After the window is resized, a floating pane that is outside the window, or
 # too big for it, is moved and made smaller until it is fully inside the window
@@ -73,6 +74,18 @@ $TMUX kill-pane -t %0 || fail 'kill-pane failed'
 expect "$(places)" '%1=31+6:18x6 ' 'only a floating pane'
 $TMUX resize-window -x 30 -y 12 || fail 'resize-window failed'
 expect "$(places)" '%1=11+5:18x6 ' 'only a floating pane after resize-window'
+
+# A window with only floating panes has no smallest size.
+fresh
+$TMUX new-pane -d -x20 -y8 -X30 -Y5 'sleep 100' || fail 'new-pane failed'
+$TMUX new-pane -d -x10 -y4 -X0 -Y0 'sleep 100' || fail 'new-pane failed'
+$TMUX kill-pane -t %0 || fail 'kill-pane failed'
+$TMUX resize-window -x 30 -y 12 || fail 'resize-window failed'
+expect "$($TMUX display -p '#{window_width}x#{window_height}')" '30x12' \
+    'window with only floating panes'
+$TMUX resize-window -x 80 -y 24 || fail 'resize-window failed'
+expect "$($TMUX display -p '#{window_width}x#{window_height}')" '80x24' \
+    'window with only floating panes, again'
 
 $TMUX kill-server
 exit 0

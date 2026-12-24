@@ -149,7 +149,10 @@ pub fn resize_window(w: WindowId, mut sx: u32, mut sy: u32, xpixel: i32, ypixel:
     // Resize the layout first.
     layout_resize(w, sx, sy);
 
-    // Resize the window, it can be no smaller than the layout.
+    // Resize the window, it can be no smaller than the layout unless only floating panes are
+    // in it.
+    let tiled = layout_root(w)
+        .is_some_and(|root| crate::layout::read_tree(w, |t| t.takes_part(root)) == Some(true));
     // A window always has a layout; the size 0 only keeps this code sound without one.
     let root = layout_root(w)
         .and_then(|root| layout_cell_geometry(w, root))
@@ -159,11 +162,9 @@ pub fn resize_window(w: WindowId, mut sx: u32, mut sy: u32, xpixel: i32, ypixel:
             xoff: 0,
             yoff: 0,
         });
-    if sx < root.sx {
-        sx = root.sx;
-    }
-    if sy < root.sy {
-        sy = root.sy;
+    if tiled {
+        sx = sx.max(root.sx);
+        sy = sy.max(root.sy);
     }
     window_resize_id(w, sx, sy, xpixel, ypixel);
     log_debug!(

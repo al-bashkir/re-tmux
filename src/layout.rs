@@ -619,11 +619,7 @@ pub fn layout_resize(wid: WindowId, sx: c_uint, sy: c_uint) {
     };
     // The size of the root now (it changes when the layout is adjusted).
     let root_size = || layout_cell_geometry(wid, lc).map_or((0, 0), |g| (g.sx, g.sy));
-    let floating_leaf = read_tree(wid, |t| {
-        t.get(lc).is_some_and(|c| {
-            c.type_ == layout_type::LAYOUT_WINDOWPANE && c.flags & LAYOUT_CELL_FLOATING != 0
-        })
-    }) == Some(true);
+    let only_floating = read_tree(wid, |t| !t.takes_part(lc)) == Some(true);
 
     // Adjust horizontally. Do not attempt to reduce the layout lower than
     // the minimum (more than the amount returned by layout_resize_check).
@@ -636,7 +632,15 @@ pub fn layout_resize(wid: WindowId, sx: c_uint, sy: c_uint) {
     // Instead, spread the difference between the minimum and the new size
     // out proportionately - this should leave the layout fitting the new
     // window size.
-    if floating_leaf {
+    if only_floating {
+        // Only floating panes: the root takes the size of the window.
+        with_tree(wid, |t| {
+            if t.get(lc)
+                .is_some_and(|c| c.type_ != layout_type::LAYOUT_WINDOWPANE)
+            {
+                t.set_size(lc, sx, sy, 0, 0);
+            }
+        });
         layout_clamp_floating_panes(wid, sx, sy);
         layout_fix_panes(wid, None);
         return;
