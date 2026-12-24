@@ -40,8 +40,9 @@ struct LayoutCctx {
     leaf: LayoutJsonLeaf,
 }
 
-/// Layout parse context.
-struct LayoutParseCtx {
+/// Layout parse context: a layout that is parsed and checked, but not yet the layout of the
+/// window.
+pub struct LayoutParseCtx {
     version: i64,
     root: Option<LayoutCellId>,
     /// The pane cells (version 2 only).
@@ -388,42 +389,39 @@ fn layout_check(t: &LayoutTree, lc: LayoutCellId) -> bool {
     true
 }
 
-/// Parse a layout string and arrange window as layout. The error is the cause text.
-pub fn layout_parse(w: WindowId, input: &[u8]) -> Result<(), String> {
+/// Parse and check a layout string. Nothing of the window changes; `layout_apply` must take the
+/// result. The error is the cause text.
+pub fn layout_parse(w: WindowId, input: &[u8]) -> Result<LayoutParseCtx, String> {
     assert_no_scope("layout_parse");
     if read_tree(w, |_| ()).is_none() {
         return Err("no such window".to_string());
     }
 
     let mut pctx = LayoutParseCtx::new();
-    // The root once it is taken from the parse context; it is freed here if the layout is refused.
-    let mut lc = None;
-
-    let result = layout_parse_apply(w, input, &mut pctx, &mut lc);
-    if result.is_err()
-        && let Some(lc) = lc
-    {
-        layout_free_cell_id(w, lc, false);
+    match layout_parse_check(w, input, &mut pctx) {
+        Ok(()) => Ok(pctx),
+        Err(cause) => {
+            pctx.free(w);
+            Err(cause)
+        }
     }
-    pctx.free(w);
-    result
 }
 
 /// The steps of `layout_parse`. The error is the cause text.
-fn layout_parse_apply(
-    w: WindowId,
-    input: &[u8],
-    pctx: &mut LayoutParseCtx,
-    lc_out: &mut Option<LayoutCellId>,
-) -> Result<(), String> {
+fn layout_parse_check(w: WindowId, input: &[u8], pctx: &mut LayoutParseCtx) -> Result<(), String> {
     const FUNC: &str = "layout_parse";
 
     // Build the layout.
     layout_construct(w, input, pctx)?;
     let with_floating = pctx.version > 1;
 
-    // Check this window will fit into the layout.
-    let npanes = window_count_panes_id(w, with_floating);
+    // Check this window will fit into the layout. A string without floating panes is for the
+    // layout that a zoom saved.
+    let saved_root = read_tree(w, LayoutTree::saved_root).flatten();
+    let npanes = match saved_root {
+        Some(root) if !with_floating => read_tree(w, |t| t.count_cells(root, false)).unwrap_or(0),
+        _ => window_count_panes_id(w, with_floating),
+    };
     if npanes == 0 {
         return Err(format!("window @{} has no panes", w.0));
     }
@@ -453,14 +451,12 @@ fn layout_parse_apply(
     })
     .unwrap_or_else(|| Err("no such window".to_string()))?;
 
-    // The root is now owned by lc.
-    let lc = pctx.root.take().ok_or("invalid layout")?;
-    *lc_out = Some(lc);
+    let lc = pctx.root.ok_or("invalid layout")?;
 
     // It appears older versions of tmux were able to generate layouts with an incorrect top cell
     // size - if it is larger than the top child then correct that (if this is still wrong the
     // check code will catch it).
-    let resize = with_tree(w, |t| {
+    with_tree(w, |t| {
         let mut sx = 0u32;
         let mut sy = 0u32;
         let cell = t.get(lc).ok_or("invalid layout")?;
@@ -498,11 +494,19 @@ fn layout_parse_apply(
         if !layout_check(t, lc) {
             return Err("size mismatch after applying layout".to_string());
         }
-
-        // Is the window resized to the size of the layout?
-        Ok(t.takes_part(lc))
+        Ok(())
     })
-    .unwrap_or_else(|| Err("no such window".to_string()))?;
+    .unwrap_or_else(|| Err("no such window".to_string()))
+}
+
+/// Make a layout that `layout_parse` gave the layout of the window.
+pub fn layout_apply(w: WindowId, mut pctx: LayoutParseCtx) {
+    assert_no_scope("layout_apply");
+    const FUNC: &str = "layout_parse";
+
+    let Some(lc) = pctx.root.take() else {
+        return;
+    };
 
     // Preserve floating panes for version 1.
     if pctx.version == 1 {
@@ -528,21 +532,22 @@ fn layout_parse_apply(
         layout_free_cell_id(w, old, false);
     }
     with_tree(w, |t| t.set_root(Some(lc)));
-    *lc_out = None;
 
     // Assign the panes into the cells.
-    layout_assign(w, pctx);
+    layout_assign(w, &mut pctx);
 
     // Update pane attributes.
     layout_fit(w);
     // Resize the window to the layout size (with separate borders the layout can have grown).
-    if resize && let Some(g) = layout_cell_geometry(w, lc) {
+    if read_tree(w, |t| t.takes_part(lc)) == Some(true)
+        && let Some(g) = layout_cell_geometry(w, lc)
+    {
         layout_resize_window(w, g.sx, g.sy);
     }
     layout_fix_offsets(w);
     layout_fix_panes(w, None);
     if pctx.version > 1 {
-        layout_parse_apply_ctx(w, pctx);
+        layout_parse_apply_ctx(w, &mut pctx);
         redraw_invalidate_scene_id(w);
     }
     recalculate_sizes();
@@ -553,7 +558,7 @@ fn layout_parse_apply(
         events_fire_window("window-layout-changed", w);
     }
 
-    Ok(())
+    pctx.free(w);
 }
 
 /// Is the cell floating?

@@ -1197,7 +1197,9 @@ fn restore_panes(r: &Restore, w: WindowId, sw: &SavedWindow, made: &[Made]) {
     };
     let mut cause = None;
     let applied = made.len() == sw.panes.len() && !sw.layout.is_empty() && {
-        cause = layout_parse(w, layout).err();
+        cause = layout_parse(w, layout)
+            .map(|pctx| layout_apply(w, pctx))
+            .err();
         cause.is_none()
     };
     if !applied {
