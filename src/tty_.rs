@@ -51,6 +51,9 @@ fn tty_full_width(tty: &tty, ctx: &tty_ctx) -> bool {
 const TTY_BLOCK_INTERVAL: libc::suseconds_t = 100_000; // 100 millis
 const TTY_BLOCK_GRACE: libc::suseconds_t = 10_000; // 10 millis
 const TTY_QUERY_TIMEOUT: i32 = 5;
+/// A Kitty graphics query of one pixel: a terminal with the protocol answers it.
+const TTY_KITTY_GRAPHICS_QUERY: &[u8] =
+    b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24,o=z;eJxjYGAAAAADAAE=\x1b\\";
 const TTY_REQUEST_LIMIT: i32 = 30;
 
 /// The output size at which a client that cannot keep up is blocked. C `u_int` arithmetic: a very
@@ -739,6 +742,15 @@ pub fn tty_send_requests(tty: &mut tty) {
         }
         if !tty.flags.intersects(tty_flags::TTY_HAVEPROGRAMSTATUS) {
             tty_puts_(tty, b"\x1b]7501;?\x1b\\");
+        }
+        if cfg!(feature = "images")
+            && tty.term().flag(tty_code_code::TTYC_XT) != 0
+            && !tty.flags.intersects(tty_flags::TTY_HAVEKITTYGRAPHICS)
+        {
+            tty_puts_(tty, TTY_KITTY_GRAPHICS_QUERY);
+        } else {
+            // No query is sent, so no reply comes.
+            tty.flags |= tty_flags::TTY_HAVEKITTYGRAPHICS;
         }
         tty_puts_(tty, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
         tty.flags |= tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG;

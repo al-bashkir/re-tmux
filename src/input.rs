@@ -2999,10 +2999,15 @@ fn input_exit_apc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     ictx.input_buf = buf;
 }
 
-/// APC terminator (ST) received, with the string that was collected: it is the title.
+/// APC terminator (ST) received, with the string that was collected: it is the title, except for
+/// a command of the Kitty graphics protocol.
 fn input_apc_bytes(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
     log_debug!("input_exit_apc: \"{}\"", _b(title));
 
+    // The protocol has no input side yet: a command of a pane is dropped.
+    if cfg!(feature = "images") && ictx.pane().is_some() && title.len() > 1 && title[0] == b'G' {
+        return;
+    }
     input_set_title(ictx, sctx, title);
 }
 

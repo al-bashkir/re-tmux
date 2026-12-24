@@ -28,6 +28,12 @@ do_test "from-osc" on '\033]2;from-osc\033\\\\'
 # A new pane has the name of the host as its title, not the string.
 do_test "$($TMUX display -p '#{host}')" off '\033_from-apc\033\\\\'
 do_test "$($TMUX display -p '#{host}')" off '\033]2;from-osc\033\\\\'
+# With image support, an APC string that starts with G is for the Kitty
+# graphics protocol and is never a title. A lone G is a title.
+if [ "$($TMUX display -p '#{image_support}')" = 1 ]; then
+	do_test "$($TMUX display -p '#{host}')" on '\033_Gi=31,a=q\033\\\\'
+	do_test "G" on '\033_G\033\\\\'
+fi
 
 $TMUX kill-server 2>/dev/null
 exit 0

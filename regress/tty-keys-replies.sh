@@ -69,7 +69,7 @@ def matches(name, value):
             "kittygraphics", "margins", "sync", "usstyle", "progressbar"} <= features
     if name == "XDA-WezTerm":
         return kind == "WezTerm 20240203-110809-5046fc22" and {
-            "overline", "sync", "usstyle"} <= features and \
+            "sixel", "overline", "sync", "usstyle"} <= features and \
             "margins" not in features
     if name == "sync":
         return "sync" in features
@@ -84,8 +84,16 @@ reports = [
     ("DA", b"\033[?65;4;21;28;52c"),
     ("DA2", b"\033[>85;1;0c"),
     ("XDA", b"\033P>|ReplyTest\033\\"),
+    ("XDA-kitty", b"\033P>|kitty(0.43.0)\033\\"),
+    ("XDA-kitty-nosync", b"\033P>|kitty(0.43.0)\033\\"),
+    ("XDA-ghostty", b"\033P>|ghostty 1.2.0\033\\"),
     ("XDA-WezTerm", b"\033P>|WezTerm 20240203-110809-5046fc22\033\\"),
     ("sync", b"\033[?2026;2$y"),
+    ("kitty-graphics", b"\033_Gi=31;OK\033\\"),
+    ("kitty-graphics-disabled", b"\033_Gi=31;OK\033\\"),
+    ("kitty-graphics-error", b"\033_Gi=31;EINVAL:invalid image data\033\\"),
+    ("kitty-graphics-near-ok", b"\033_Gi=31;OKAY\033\\"),
+    ("kitty-graphics-no-query", b""),
     ("characters", b"\033[8;17;61t"),
     ("pixels", b"\033[4;480;800t"),
 ]
@@ -138,8 +146,7 @@ for name, report in reports:
                         ",*:XT@"]
                 run(*setup)
                 if images is None:
-                    images = run("display-message", "-p",
-                        "#{||:#{image_support},#{sixel_support}}") == "1"
+                    images = run("display-message", "-p", "#{image_support}") == "1"
                 deadline = time.monotonic() + 10
                 while run("display-message", "-p", "#{pane_title}") != "ready":
                     assert time.monotonic() < deadline, (context, "pane not ready")

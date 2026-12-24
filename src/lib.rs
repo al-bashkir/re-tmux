@@ -2320,6 +2320,7 @@ bitflags::bitflags! {
         const TTY_WAITFG = 0x2000;
         const TTY_WAITBG = 0x4000;
         const TTY_HAVESYNC = 0x10000;
+        const TTY_HAVEKITTYGRAPHICS = 0x20000;
         const TTY_WINSZPIXELS = 0x40000;
         const TTY_WINSZAPPLY = 0x80000;
         /// The output is large: the timer gives the terminal a short time before the tty blocks.
@@ -2332,6 +2333,7 @@ const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVEDA2)
     .union(tty_flags::TTY_HAVEXDA)
     .union(tty_flags::TTY_HAVESYNC)
+    .union(tty_flags::TTY_HAVEKITTYGRAPHICS)
     .union(tty_flags::TTY_HAVEPROGRAMSTATUS);
 
 /// Terminal style context: the default cell, the palette and the hyperlinks that apply to what is

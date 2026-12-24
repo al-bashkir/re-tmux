@@ -1245,6 +1245,24 @@ fn tty_keys_program_status_parse(buf: &[u8]) -> Reply<usize> {
     })
 }
 
+/// A Kitty graphics query reply, `\x1b_Gi=31;text\x1b\`: the size and the text, which is printable
+/// ASCII and not empty.
+fn tty_keys_kitty_graphics_parse(buf: &[u8]) -> Reply<(usize, &[u8])> {
+    let rest = tty_keys_prefix(buf, b"\x1b_Gi=31;")?;
+    let end = rest
+        .iter()
+        .position(|&b| !(b' '..=b'~').contains(&b))
+        .ok_or(Stop::Partial)?;
+    if rest[end] != b'\x1b' {
+        return Err(Stop::No);
+    }
+    let &after = rest.get(end + 1).ok_or(Stop::Partial)?;
+    if end == 0 || after != b'\\' {
+        return Err(Stop::No);
+    }
+    Ok((buf.len() - rest.len() + end + 2, &rest[..end]))
+}
+
 /// An extended device attributes reply, \x1bP>|text\x1b\: the size and the text, up to its first
 /// NUL as C reads it.
 fn tty_keys_xda_parse(buf: &[u8]) -> Reply<(usize, &[u8])> {
@@ -1747,11 +1765,12 @@ enum ReplyKind {
     Colours,
     Palette,
     WindowSize,
+    KittyGraphics,
 }
 
 impl ReplyKind {
     /// The replies in the order they are looked for.
-    const ALL: [ReplyKind; 9] = [
+    const ALL: [ReplyKind; 10] = [
         ReplyKind::Clipboard,
         ReplyKind::ProgramStatus,
         ReplyKind::Sync,
@@ -1761,6 +1780,7 @@ impl ReplyKind {
         ReplyKind::Colours,
         ReplyKind::Palette,
         ReplyKind::WindowSize,
+        ReplyKind::KittyGraphics,
     ];
 
     /// The size of this reply at the start of `buf`. A reply that the terminal has given already,
@@ -1793,6 +1813,14 @@ impl ReplyKind {
                 tty_keys_xda_parse(buf).map(|(size, _)| size)
             }
             ReplyKind::Colours => tty_keys_colours_parse(buf).map(|r| r.size),
+            ReplyKind::KittyGraphics => {
+                // A build without images has no such reply.
+                if !cfg!(feature = "images") {
+                    return Err(Stop::No);
+                }
+                have(tty_flags::TTY_HAVEKITTYGRAPHICS)?;
+                tty_keys_kitty_graphics_parse(buf).map(|(size, _)| size)
+            }
             ReplyKind::Palette => match tty_keys_palette_parse(buf) {
                 palette_parse::No => Err(Stop::No),
                 palette_parse::Partial => Err(Stop::Partial),
@@ -1844,6 +1872,7 @@ impl ReplyKind {
             }
             ReplyKind::Palette => tty_keys_palette(buf, effects),
             ReplyKind::WindowSize => tty_keys_winsz(&mut c.tty, buf, effects),
+            ReplyKind::KittyGraphics => tty_keys_kitty_graphics(c, buf),
         };
     }
 }
@@ -2492,6 +2521,32 @@ fn tty_keys_sync(c: &mut client, buf: &[u8]) -> Reply<usize> {
     Ok(size)
 }
 
+/// Handle a Kitty graphics query response: "OK" says that the terminal has the protocol.
+fn tty_keys_kitty_graphics(c: &mut client, buf: &[u8]) -> Reply<usize> {
+    if c.tty.flags.intersects(tty_flags::TTY_HAVEKITTYGRAPHICS) {
+        return Err(Stop::No);
+    }
+    let (size, text) = tty_keys_kitty_graphics_parse(buf)?;
+
+    if text == b"OK" {
+        tty_parse_features(
+            b"kittygraphics",
+            b",",
+            &mut c.term_features,
+            Some(&mut c.term_nofeatures),
+        );
+        tty_update_features(c);
+    }
+    log_debug!(
+        "{}: received Kitty graphics response {}",
+        _b(client_name_of(&c.name)),
+        _b(buf.get(..size).unwrap_or_default())
+    );
+    c.tty.flags |= tty_flags::TTY_HAVEKITTYGRAPHICS;
+
+    Ok(size)
+}
+
 /// Handle secondary device attributes input.
 fn tty_keys_device_attributes2(c: &mut client, buf: &[u8]) -> Reply<usize> {
     if c.tty.flags.intersects(tty_flags::TTY_HAVEDA2) {
@@ -2872,6 +2927,31 @@ mod tests {
         // A reply that adds no feature does not touch the terminal.
         let (rc, size) = code(tty_keys_sync(&mut c, input));
         (rc, size, c.tty)
+    }
+
+    #[test]
+    fn kitty_graphics_reply_is_checked_byte_by_byte() {
+        let parse = |buf| match tty_keys_kitty_graphics_parse(buf) {
+            Ok((size, text)) => (0, size, text.to_vec()),
+            Err(Stop::No) => (-1, 0, Vec::new()),
+            Err(Stop::Partial) => (1, 0, Vec::new()),
+        };
+        let reply = b"\x1b_Gi=31;OK\x1b\\";
+        for n in 0..reply.len() {
+            assert_eq!(parse(&reply[..n]).0, 1, "prefix {n}");
+        }
+        assert_eq!(parse(reply), (0, reply.len(), b"OK".to_vec()));
+        // Any printable text is a reply, and what follows it is not part of it.
+        assert_eq!(parse(b"\x1b_Gi=31; ~\x1b\\Z"), (0, 12, b" ~".to_vec()));
+        for wrong in [
+            &b"\x1b_Gi=32;OK\x1b\\"[..],
+            b"\x1b_Gi=31;\x1b\\",
+            b"\x1b_Gi=31;OK\x07",
+            b"\x1b_Gi=31;OK\x7f\x1b\\",
+            b"\x1b_Gi=31;OK\x1bx",
+        ] {
+            assert_eq!(parse(wrong).0, -1, "{wrong:?}");
+        }
     }
 
     #[test]
