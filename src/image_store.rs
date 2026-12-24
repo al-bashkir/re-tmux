@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
 use crate::image_grid::{GridImages, image_grid_remove_all};
+use crate::image_sixel::SixelCache;
 use crate::options_::options_global_number;
 use crate::server_state::{all_client_ids, with_image_store_mut};
 use crate::*;
@@ -146,6 +147,8 @@ pub struct ImageStore {
     images: BTreeMap<u32, Weak<Image>>,
     /// The placements of all grids, for `image_grid_remove_all`.
     grids: Vec<Weak<RefCell<GridImages>>>,
+    /// The images converted to SIXEL (`image_sixel.rs`).
+    sixel_cache: SixelCache,
 }
 
 impl ImageStore {
@@ -156,7 +159,16 @@ impl ImageStore {
             next_index: 0,
             images: BTreeMap::new(),
             grids: Vec::new(),
+            sixel_cache: SixelCache::new(),
         }
+    }
+
+    /// The SIXEL cache, and the test for an ID that still has its image.
+    pub(crate) fn sixel_cache(&mut self) -> (&mut SixelCache, impl Fn(u32) -> bool + '_) {
+        let images = &self.images;
+        (&mut self.sixel_cache, move |id| {
+            images.get(&id).is_some_and(|im| im.strong_count() != 0)
+        })
     }
 
     fn totals(&mut self) -> Rc<Totals> {
