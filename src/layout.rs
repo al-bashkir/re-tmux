@@ -160,15 +160,7 @@ pub fn layout_set_cell_floating_geometry(w: WindowId, lc: LayoutCellId, fg: layo
 
 /// Set or clear the flag of a floating cell.
 pub fn layout_set_cell_floating(w: WindowId, lc: LayoutCellId, floating: bool) {
-    with_tree(w, |t| {
-        if let Some(c) = t.get_mut(lc) {
-            if floating {
-                c.flags |= LAYOUT_CELL_FLOATING;
-            } else {
-                c.flags &= !LAYOUT_CELL_FLOATING;
-            }
-        }
-    });
+    with_tree(w, |t| t.set_floating(lc, floating));
 }
 
 /// Make the cell of a pane name the pane (the cell can be the cell of another pane before).
@@ -1160,24 +1152,34 @@ pub fn layout_remove_tile(w: WindowId, lc: LayoutCellId) -> bool {
     with_tree(w, |t| t.remove_cell_tile(lc, &env)).unwrap_or(false)
 }
 
-/// Inserts a cell back into the tiled layout by taking half the space from its nearest neighbour.
-/// Return false if the cell is tiled already or there is no space.
-pub fn layout_insert_tile(w: WindowId, lc: Option<LayoutCellId>) -> bool {
+/// Put a floating cell back into the tiled layout (see `LayoutTree::insert_cell_tile`). The
+/// window grows if the panes or their separate borders need the room.
+pub fn layout_insert_tile(w: WindowId, lc: LayoutCellId) {
     assert_no_scope("layout_insert_tile");
-    let Some(lc) = lc else {
-        fatalx("layout cell cannot be null when tiling");
-    };
     let Some(env) = layout_window_env(w) else {
-        return false;
+        return;
     };
-    with_state(|st| {
+    let grew = with_state(|st| {
         st.windows.with_mut_any(w, |win| {
             let size = (win.sx, win.sy);
             win.layout
                 .insert_cell_tile(lc, &env, size, &|wp| pane_scrollbar_size(Some(wp)))
         })
-    })
-    .unwrap_or(false)
+    }) == Some(true);
+
+    let root = if env.separate {
+        layout_fit(w).0
+    } else if grew {
+        layout_root(w)
+    } else {
+        return;
+    };
+    if let Some(g) = root.and_then(|root| layout_cell_geometry(w, root))
+        && let Some((sx, sy)) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy)))
+        && (g.sx > sx || g.sy > sy)
+    {
+        window_resize_id(w, g.sx, g.sy, -1, -1);
+    }
 }
 
 /// Spread out a pane and its parent cells

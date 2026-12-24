@@ -280,6 +280,17 @@ impl LayoutTree {
         }
     }
 
+    /// Make a cell floating or tiled.
+    pub fn set_floating(&mut self, id: LayoutCellId, floating: bool) {
+        if let Some(lc) = self.get_mut(id) {
+            if floating {
+                lc.flags |= LAYOUT_CELL_FLOATING;
+            } else {
+                lc.flags &= !LAYOUT_CELL_FLOATING;
+            }
+        }
+    }
+
     /// Drop the tiled geometry that a cell saved.
     pub fn forget_saved(&mut self, id: LayoutCellId) {
         if let Some(lc) = self.get_mut(id) {

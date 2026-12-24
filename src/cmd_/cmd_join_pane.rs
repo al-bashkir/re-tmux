@@ -411,11 +411,7 @@ fn cmd_join_pane_tile(item: CmdqItemId, args: &args, w: WindowId, wp: PaneId) ->
         layout_set_cell_floating_geometry(w, lc, g);
     }
 
-    if !layout_insert_tile(w, Some(lc)) {
-        cmdq_error_id!(item, "no space for a new pane");
-        return cmd_retval::CMD_RETURN_ERROR;
-    }
-    layout_set_cell_floating(w, lc, false);
+    layout_insert_tile(w, lc);
 
     pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, wp);
 

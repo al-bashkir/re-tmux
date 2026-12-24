@@ -382,7 +382,7 @@ impl LayoutTree {
     }
 
     /// The size of a cell in one direction.
-    fn size_of(&self, id: LayoutCellId, type_: layout_type) -> u32 {
+    pub(crate) fn size_of(&self, id: LayoutCellId, type_: layout_type) -> u32 {
         self.get(id).map_or(0, |lc| {
             if type_ == layout_type::LAYOUT_LEFTRIGHT {
                 lc.g.sx
