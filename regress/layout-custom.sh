@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: a refused layout string unzooms the window there.
 
 # Tests of the custom layout dumper and evaluator in layout-custom.c, and of
 # the JSON tokenizer and parser in json.c that the current layout format is
