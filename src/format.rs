@@ -2557,53 +2557,15 @@ pub fn format_cb_pane_tty(ft: &format_tree) -> format_table_type {
         .unwrap_or_default()
 }
 
-/// The place of a cell without its separate borders (none with joined borders).
-fn format_inside_borders(
-    w: WindowId,
-    root: Option<LayoutCellId>,
-    lc: LayoutCellId,
-    mut g: layout_geometry,
-) -> layout_geometry {
-    if window_border_type_is_separate_id(w)
-        && let Some(env) = layout_window_env(w)
-    {
-        read_tree(w, |t| t.apply_borders(root, lc, &env, &mut g));
-    }
-    g
+/// The size of a pane in the layout that a zoom saved.
+fn format_unzoomed_geometry(ft: &format_tree) -> Option<layout_geometry> {
+    let wp = ft.with_pane(|wp| PaneId(wp.id))?;
+    layout_get_pane_geometry(wp, true)
 }
 
 /// Callback for `pane_unzoomed_height`.
 pub fn format_cb_pane_unzoomed_height(ft: &format_tree) -> format_table_type {
-    let Some(wpid) = ft.with_pane(|wp| PaneId(wp.id)) else {
-        return format_table_type::None;
-    };
-
-    let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(wpid) else {
-        return format_table_type::None;
-    };
-    let (Some(g), Some(flags)) = (layout_cell_geometry(cw, lc), layout_cell_flags(cw, lc)) else {
-        return format_table_type::None;
-    };
-    let mut sy = g.sy;
-    let floating = flags & LAYOUT_CELL_FLOATING != 0;
-
-    let root = layout_unzoomed_root(cw);
-    let status = match pane_window_id(wpid) {
-        Some(w) if saved && !floating => window_get_pane_status_id(w),
-        _ => window_pane_get_pane_status_id(wpid),
-    };
-    let status: pane_status = pane_status::try_from(status).unwrap();
-    if window_border_type_is_separate_id(cw) {
-        sy = format_inside_borders(cw, root, lc, g).sy;
-    } else if !floating
-        && root.is_some()
-        && layout_add_horizontal_border(cw, root, lc, status)
-        && sy > 1
-    {
-        sy -= 1;
-    }
-
-    format!("{sy}").into()
+    format_unzoomed_geometry(ft).map_or(format_table_type::None, |g| g.sy.to_string().into())
 }
 
 /// Callback for `pane_visible`.
@@ -2626,38 +2588,7 @@ pub fn format_cb_pane_visible(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_unzoomed_width`.
 pub fn format_cb_pane_unzoomed_width(ft: &format_tree) -> format_table_type {
-    let Some((wpid, alternate, sb_w, sb_pad)) = ft.with_pane(|wp| {
-        (
-            PaneId(wp.id),
-            wp.base.saved_grid.is_some(),
-            wp.scrollbar_style.width.max(1),
-            wp.scrollbar_style.pad.max(0),
-        )
-    }) else {
-        return format_table_type::None;
-    };
-
-    let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(wpid) else {
-        return format_table_type::None;
-    };
-    let Some(g) = layout_cell_geometry(cw, lc) else {
-        return format_table_type::None;
-    };
-    let mut sx = format_inside_borders(cw, layout_unzoomed_root(cw), lc, g).sx;
-
-    let always = || {
-        pane_window_id(wpid).and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.sb)))
-            == Some(PANE_SCROLLBARS_ALWAYS)
-    };
-    if (saved && !alternate && always()) || (!saved && window_pane_scrollbar_reserve_id(wpid)) {
-        if i64::from(sx) - i64::from(sb_w) - i64::from(sb_pad) < i64::from(PANE_MINIMUM) {
-            sx = PANE_MINIMUM;
-        } else {
-            sx -= (sb_w + sb_pad) as u32;
-        }
-    }
-
-    format!("{sx}").into()
+    format_unzoomed_geometry(ft).map_or(format_table_type::None, |g| g.sx.to_string().into())
 }
 
 /// Callback for `pane_width`.

@@ -390,99 +390,121 @@ pub fn layout_add_horizontal_border(
     read_tree(w, |t| t.add_horizontal_border(root, lc, status)) == Some(true)
 }
 
+/// The size code environment of a window with separate borders, none with joined borders.
+fn layout_separate_env(w: WindowId) -> Option<LayoutEnv> {
+    window_border_type_is_separate_id(w)
+        .then(|| layout_window_env(w))
+        .flatten()
+}
+
+/// The place of the contents of a pane: its cell without borders, status line and scrollbar. With
+/// `unzoomed` it is the place in the layout that a zoom saved. None if the pane has no cell.
+pub fn layout_get_pane_geometry(wp: PaneId, unzoomed: bool) -> Option<layout_geometry> {
+    let w = pane_window_id(wp)?;
+    layout_place_pane(w, wp, unzoomed, layout_separate_env(w).as_ref())
+}
+
+/// `layout_get_pane_geometry` with the environment of `layout_separate_env`.
+fn layout_place_pane(
+    w: WindowId,
+    wp: PaneId,
+    unzoomed: bool,
+    env: Option<&LayoutEnv>,
+) -> Option<layout_geometry> {
+    let (lc, saved) = if unzoomed {
+        let (_, lc, saved) = layout_pane_unzoomed_cell(wp)?;
+        (lc, saved)
+    } else {
+        (layout_pane_cell(wp)?.1, false)
+    };
+    let root = if unzoomed {
+        layout_unzoomed_root(w)
+    } else {
+        layout_root(w)
+    };
+    let mut g = layout_cell_geometry(w, lc)?;
+
+    // A mode that fills the zoomed window has no borders.
+    if let Some(env) = env
+        && (unzoomed || !window_is_zoomed_id(w) || !pane_mode_fills_window(wp))
+    {
+        read_tree(w, |t| t.apply_borders(root, lc, env, &mut g));
+    }
+
+    let (status, reserve) = if saved {
+        let always =
+            with_state(|st| st.windows.with_any(w, |win| win.sb)) == Some(PANE_SCROLLBARS_ALWAYS);
+        let alternate = with_state(|st| st.panes.with_any(wp, |p| p.base.saved_grid.is_some()));
+        (
+            window_get_pane_status_id(w),
+            always && alternate == Some(false),
+        )
+    } else {
+        (
+            window_pane_get_pane_status_id(wp),
+            window_pane_scrollbar_reserve_id(wp),
+        )
+    };
+    let status = pane_status::try_from(status).unwrap_or(pane_status::PANE_STATUS_OFF);
+    let floating = layout_cell_flags(w, lc).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0);
+    // With separate borders the status line is on the border.
+    if env.is_none() && !floating && layout_add_horizontal_border(w, root, lc, status) {
+        if status == pane_status::PANE_STATUS_TOP {
+            g.yoff += 1;
+        }
+        if g.sy > 1 {
+            g.sy -= 1;
+        }
+    }
+    if reserve {
+        let style = with_state(|st| {
+            st.panes
+                .with_any(wp, |p| (p.scrollbar_style.width, p.scrollbar_style.pad))
+        });
+        let (width, pad) = style?;
+        let mut width = width.max(1).wrapping_add(pad.max(0));
+        if (g.sx as i32).wrapping_sub(width) < PANE_MINIMUM as i32 {
+            width = (g.sx as i32).wrapping_sub(PANE_MINIMUM as i32);
+        }
+        g.sx = g.sx.wrapping_sub(width as u32);
+        if with_state(|st| st.windows.with_any(w, |win| win.sb_pos)) == Some(PANE_SCROLLBARS_LEFT) {
+            g.xoff = g.xoff.wrapping_add(width);
+        }
+    }
+    Some(g)
+}
+
 /// Update pane offsets and sizes based on their cells. True if a pane moved or changed size.
 pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) -> bool {
     assert_no_scope("layout_fix_panes");
     if !window_exists_any(wid) {
         return false;
     }
-    let root = layout_root(wid);
     let mut changed = false;
     // Only separate borders need the environment here.
-    let env = window_border_type_is_separate_id(wid)
-        .then(|| layout_window_env(wid))
-        .flatten();
-    let zoomed = window_is_zoomed_id(wid);
+    let env = layout_separate_env(wid);
 
     for wp in window_pane_ids_of(wid, PaneList::Panes) {
-        let Some(lc) = with_state(|st| st.panes.with_any(wp, |p| p.layout_cell)).flatten() else {
-            continue;
-        };
-        let Some(g) = layout_cell_geometry(wid, lc) else {
-            continue;
-        };
         if Some(wp) == skip {
             continue;
         }
-
-        // A mode that fills the zoomed window has no borders.
-        let mut inside = g;
-        if let Some(env) = &env
-            && !(zoomed && pane_mode_fills_window(wp))
-        {
-            read_tree(wid, |t| t.apply_borders(root, lc, env, &mut inside));
-        }
-        let Some((old_xoff, old_yoff, old_sx, old_sy)) = with_state(|st| {
+        let Some(g) = layout_place_pane(wid, wp, false, env.as_ref()) else {
+            continue;
+        };
+        let Some(moved) = with_state(|st| {
             st.panes.with_mut_any(wp, |p| {
-                let old = (p.xoff, p.yoff, p.sx, p.sy);
-                p.xoff = inside.xoff;
-                p.yoff = inside.yoff;
-                old
+                let moved = p.xoff != g.xoff || p.yoff != g.yoff || p.sx != g.sx || p.sy != g.sy;
+                p.xoff = g.xoff;
+                p.yoff = g.yoff;
+                moved
             })
         }) else {
             continue;
         };
-        let mut sx = inside.sx;
-        let mut sy = inside.sy;
 
-        let status: pane_status =
-            pane_status::try_from(window_pane_get_pane_status_id(wp)).unwrap();
-        let floating = layout_cell_flags(wid, lc).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0);
-        // With separate borders the status line is on the border.
-        if env.is_none() && !floating && layout_add_horizontal_border(wid, root, lc, status) {
-            if status == pane_status::PANE_STATUS_TOP {
-                with_state(|st| st.panes.with_mut_any(wp, |p| p.yoff += 1));
-            }
-            if sy > 1 {
-                sy -= 1;
-            }
-        }
+        window_pane_resize_id(wp, g.sx, g.sy);
 
-        if window_pane_scrollbar_reserve_id(wp) {
-            let sb_pos = with_state(|st| st.windows.with_any(wid, |w| w.sb_pos));
-            with_state(|st| {
-                st.panes.with_mut_any(wp, |p| {
-                    let sb_w = p.scrollbar_style.width.max(1);
-                    let sb_pad = p.scrollbar_style.pad.max(0);
-                    if sb_pos == Some(PANE_SCROLLBARS_LEFT) {
-                        if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32
-                        {
-                            p.xoff = p.xoff.wrapping_add(sx as i32 - PANE_MINIMUM as i32);
-                            sx = PANE_MINIMUM;
-                        } else {
-                            sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
-                            p.xoff += sb_w + sb_pad;
-                        }
-                    } else if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad)
-                        < PANE_MINIMUM as i32
-                    {
-                        // sb_pos == PANE_SCROLLBARS_RIGHT
-                        sx = PANE_MINIMUM;
-                    } else {
-                        sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
-                    }
-                })
-            });
-        }
-
-        window_pane_resize_id(wp, sx, sy);
-
-        let moved = with_state(|st| {
-            st.panes.with_any(wp, |p| {
-                p.xoff != old_xoff || p.yoff != old_yoff || p.sx != old_sx || p.sy != old_sy
-            })
-        });
-        if moved == Some(true) {
+        if moved {
             if window_pane_scrollbar_reserve_id(wp) {
                 window_pane_set_flags_id(wp, window_pane_flags::PANE_REDRAWSCROLLBAR);
             }

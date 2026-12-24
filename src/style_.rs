@@ -72,6 +72,9 @@ fn style_number(s: &[u8], max: u32) -> Result<u32, ()> {
     strtonum_(s, 0u32, max).map_err(|_| ())
 }
 
+/// The largest `width=` (not a percentage) and `pad=`.
+const STYLE_SIZE_MAXIMUM: u32 = 1000;
+
 /// A colour in the bytes of a word. -1 if it is not one.
 fn style_colour(s: &[u8]) -> i32 {
     colour_fromstring(&String::from_utf8_lossy(s))
@@ -313,11 +316,11 @@ fn style_parse_words(sy: &mut style, base: &grid_cell, mut input: &[u8]) -> Resu
                 sy.width = style_number(number.strip_suffix(b"%").unwrap_or(number), 100)? as i32;
                 sy.width_percentage = 1;
             } else {
-                sy.width = style_number(after(6), u32::MAX)? as i32;
+                sy.width = style_number(after(6), STYLE_SIZE_MAXIMUM)? as i32;
                 sy.width_percentage = 0;
             }
         } else if end > 4 && style_prefix(&tmp, 0, c"pad=") {
-            sy.pad = style_number(after(4), u32::MAX)? as i32;
+            sy.pad = style_number(after(4), STYLE_SIZE_MAXIMUM)? as i32;
         } else if style_prefix(&tmp, 0, c"link=") {
             match tmp
                 .get(5..)
@@ -688,8 +691,6 @@ mod tests {
             "noitalics",
             "nolink",
             "link=",
-            "width=4294967295",
-            "pad=4294967295",
             "range=foo",
             "range=foo|bar",
             "fg=red,default",
@@ -747,6 +748,10 @@ mod tests {
             "NOLINK",
             "width=101%",
             "width=4294967296",
+            "width=4294967295",
+            "pad=4294967295",
+            "width=1001",
+            "pad=1001",
             "width=%",
             "width=",
             "pad=4294967296",
