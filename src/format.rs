@@ -2784,8 +2784,8 @@ pub fn format_cb_retmux_version(_ft: &format_tree) -> format_table_type {
     env!("CARGO_PKG_VERSION").into()
 }
 
-/// Callback for `sixel_support`.
-pub fn format_cb_sixel_support(_ft: &format_tree) -> format_table_type {
+/// Callback for `image_support` and `sixel_support`, its old name.
+pub fn format_cb_image_support(_ft: &format_tree) -> format_table_type {
     if cfg!(feature = "images") { "1" } else { "0" }.into()
 }
 
@@ -3250,6 +3250,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("history_size", format_cb_history_size),
     format_table_entry::safe("host", format_cb_host),
     format_table_entry::safe("host_short", format_cb_host_short),
+    format_table_entry::safe("image_support", format_cb_image_support),
     format_table_entry::safe("insert_flag", format_cb_insert_flag),
     format_table_entry::safe("keypad_cursor_flag", format_cb_keypad_cursor_flag),
     format_table_entry::safe("keypad_flag", format_cb_keypad_flag),
@@ -3379,7 +3380,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("session_silence_flag", format_cb_session_silence_flag),
     format_table_entry::safe("session_stack", format_cb_session_stack),
     format_table_entry::safe("session_windows", format_cb_session_windows),
-    format_table_entry::safe("sixel_support", format_cb_sixel_support),
+    format_table_entry::safe("sixel_support", format_cb_image_support),
     format_table_entry::safe("socket_path", format_cb_socket_path),
     format_table_entry::safe("start_time", format_cb_start_time),
     format_table_entry::safe(

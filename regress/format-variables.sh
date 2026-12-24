@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fails on tmux 3.8 on purpose: #{line} of a list is the count there
+# Fails on tmux 3.8 on purpose: #{line} of a list is the count there and there is no image_support
 
 . ./regress-common.inc
 
@@ -396,6 +396,14 @@ fi
 # Version reported by the variable matches tmux -V.
 VER=$($TMUX -V | sed 's/^tmux //')
 test_var version "$VER" -t "$TGT"
+
+# Image support is 1 or 0, and the old name of the variable has the same value.
+IMAGES=$($TMUX display-message -p '#{image_support}')
+case "$IMAGES" in
+0|1) ;;
+*) fail "image_support is '$IMAGES'" ;;
+esac
+test_var sixel_support "$IMAGES" -t "$TGT"
 
 # Client variables from each kind of client.
 test_var client_name "$CLIENT" -c "$CLIENT"
