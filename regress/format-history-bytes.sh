@@ -24,10 +24,10 @@ until $TMUX capture-pane -p | grep -q '^abXY$'; do
 done
 
 all=$($TMUX display -p '#{history_all_bytes}')
-[ "$all" = "24,1152,20,100,8,192" ] ||
-    fail "history_all_bytes is '$all', expected '24,1152,20,100,8,192'"
+[ "$all" = "24,1344,20,100,8,192" ] ||
+    fail "history_all_bytes is '$all', expected '24,1344,20,100,8,192'"
 bytes=$($TMUX display -p '#{history_bytes}')
-[ "$bytes" = 1444 ] || fail "history_bytes is '$bytes', expected '1444'"
+[ "$bytes" = 1636 ] || fail "history_bytes is '$bytes', expected '1636'"
 
 $TMUX kill-server 2>/dev/null
 exit 0

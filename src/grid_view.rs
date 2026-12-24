@@ -55,7 +55,12 @@ pub fn grid_view_clear_history(gd: &mut grid, bg: u32) {
 
     for yy in 0..gd.sy {
         let y = grid_view_y(gd, yy);
-        if grid_get_line(gd, y).cellused != 0 {
+        let gl = grid_get_line(gd, y);
+        if gl.cellused != 0 {
+            last = yy + 1;
+        }
+        #[cfg(feature = "images")]
+        if crate::image_grid::image_grid_line_has_images(gl) {
             last = yy + 1;
         }
     }
@@ -90,7 +95,17 @@ pub fn grid_view_scroll_region_up(gd: &mut grid, mut rupper: u32, mut rlower: u3
         } else {
             rupper = grid_view_y(gd, rupper);
             rlower = grid_view_y(gd, rlower);
+            #[cfg(feature = "images")]
+            let saved = crate::image_grid::image_grid_save_lines(
+                gd,
+                rupper,
+                rupper + 1,
+                rlower - rupper,
+                true,
+            );
             grid_scroll_history_region(gd, rupper, rlower, bg);
+            #[cfg(feature = "images")]
+            crate::image_grid::image_grid_restore_lines(gd, saved);
         }
     } else {
         rupper = grid_view_y(gd, rupper);
@@ -99,8 +114,19 @@ pub fn grid_view_scroll_region_up(gd: &mut grid, mut rupper: u32, mut rlower: u3
             grid_view_discard_line(gd, rupper, bg);
             return;
         }
-        grid_move_lines(gd, rupper, rupper + 1, rlower - rupper, bg);
+        grid_view_move_lines(gd, rupper, rupper + 1, rlower - rupper, bg, true);
     }
+}
+
+/// `grid_move_lines`, with the images of the lines.
+fn grid_view_move_lines(gd: &mut grid, dy: u32, py: u32, ny: u32, bg: u32, scroll: bool) {
+    #[cfg(feature = "images")]
+    let saved = crate::image_grid::image_grid_save_lines(gd, dy, py, ny, scroll);
+    #[cfg(not(feature = "images"))]
+    let _ = scroll;
+    grid_move_lines(gd, dy, py, ny, bg);
+    #[cfg(feature = "images")]
+    crate::image_grid::image_grid_restore_lines(gd, saved);
 }
 
 pub fn grid_view_scroll_region_down(gd: &mut grid, mut rupper: u32, mut rlower: u32, bg: u32) {
@@ -111,7 +137,7 @@ pub fn grid_view_scroll_region_down(gd: &mut grid, mut rupper: u32, mut rlower: 
         grid_view_discard_line(gd, rupper, bg);
         return;
     }
-    grid_move_lines(gd, rupper + 1, rupper, rlower - rupper, bg);
+    grid_view_move_lines(gd, rupper + 1, rupper, rlower - rupper, bg, true);
 }
 
 /// Clear the line of a scroll region of one line: there is no line to move.
@@ -135,7 +161,7 @@ pub fn grid_view_insert_lines_region(
     py = grid_view_y(gd, py);
 
     let ny2 = rlower + 1 - py - ny;
-    grid_move_lines(gd, rlower + 1 - ny2, py, ny2, bg);
+    grid_view_move_lines(gd, rlower + 1 - ny2, py, ny2, bg, false);
     // As C: when ny < ny2 the count wraps in u_int. grid_clear_lines then clears no line,
     // but it clears the wrapped flag of the line before.
     let sx = gd.sx;
@@ -148,7 +174,7 @@ pub fn grid_view_delete_lines(gd: &mut grid, mut py: u32, ny: u32, bg: u32) {
 
     let sy = grid_view_y(gd, gd.sy);
 
-    grid_move_lines(gd, py, py + ny, sy - py - ny, bg);
+    grid_view_move_lines(gd, py, py + ny, sy - py - ny, bg, false);
     let sx = gd.sx;
     grid_clear(gd, 0, sy.saturating_sub(ny), sx, ny, bg);
 }
@@ -166,7 +192,7 @@ pub fn grid_view_delete_lines_region(
     py = grid_view_y(gd, py);
 
     let ny2 = rlower + 1 - py - ny;
-    grid_move_lines(gd, py, py + ny, ny2, bg);
+    grid_view_move_lines(gd, py, py + ny, ny2, bg, false);
     // As C: see grid_view_insert_lines_region.
     let sx = gd.sx;
     grid_clear(gd, 0, py + ny2, sx, ny.wrapping_sub(ny2), bg);

@@ -46,8 +46,8 @@ pub const GRID_CLEARED_ENTRY: grid_cell_entry =
 const GRID_ZERO_ENTRY: grid_cell_entry = grid_cell_entry::new(0, 0, 0, 0, grid_flag::empty());
 
 /// Grid line. The cells and the extended entries are owned by the line. The line is a few bytes
-/// longer than the line of C (56 bytes, not 48); the format `history_bytes` counts the size of
-/// C.
+/// longer than the line of C (64 bytes, not 56, with images); the format `history_bytes` counts
+/// the size of C.
 pub struct grid_line {
     /// The cells of the line. There are at least `cellsize` of them; reflow lowers `cellsize`
     /// and keeps the array, so the ones after it are not in use.
@@ -64,6 +64,10 @@ pub struct grid_line {
     pub(crate) time: u32,
     pub(crate) osc133_data: osc133_data,
     pub(crate) flags: grid_line_flag,
+
+    /// The image spans of the line. They move with the line; a copy of the line has none.
+    #[cfg(feature = "images")]
+    pub(crate) images: Option<std::rc::Rc<std::cell::RefCell<crate::image_grid::ImageLine>>>,
 }
 
 impl Default for grid_line {
@@ -78,6 +82,8 @@ impl Default for grid_line {
             time: 0,
             osc133_data: osc133_data::default(),
             flags: grid_line_flag::empty(),
+            #[cfg(feature = "images")]
+            images: None,
         }
     }
 }
@@ -94,6 +100,8 @@ impl Clone for grid_line {
             time: self.time,
             osc133_data: self.osc133_data,
             flags: self.flags,
+            #[cfg(feature = "images")]
+            images: None,
         }
     }
 }
@@ -582,6 +590,8 @@ fn grid_line_set_time(gl: &mut grid_line) {
 
 /// Adjust number of lines. The lines that are cut off are dropped, and new lines are empty.
 pub fn grid_adjust_lines(gd: &mut grid, lines: c_uint) {
+    #[cfg(feature = "images")]
+    grid_free_images(gd, lines as usize..gd.linedata.len());
     gd.linedata.resize_with(lines as usize, grid_line::default);
 }
 
@@ -641,7 +651,22 @@ pub fn grid_set_tab(gc: &mut grid_cell, width: u32) {
 
 /// Free one line: the line is empty after it.
 fn grid_free_line(gd: &mut grid, py: c_uint) {
+    #[cfg(feature = "images")]
+    if gd.linedata[py as usize].images.is_some() {
+        crate::image_grid::image_grid_free_line(gd, py);
+    }
     gd.linedata[py as usize] = grid_line::default();
+}
+
+/// Free the images of lines that are about to be dropped.
+#[cfg(feature = "images")]
+fn grid_free_images(gd: &mut grid, lines: std::ops::Range<usize>) {
+    if gd.images.is_none() {
+        return;
+    }
+    for py in lines {
+        crate::image_grid::image_grid_free_line(gd, py as u32);
+    }
 }
 
 /// A new grid as a value (the container for the lines of a reflow).
@@ -660,6 +685,8 @@ fn grid_new(sx: u32, sy: u32, hlimit: u32) -> grid {
         scroll_generation: 0,
         resize_generation: 0,
         linedata,
+        #[cfg(feature = "images")]
+        images: None,
     }
 }
 
@@ -702,6 +729,8 @@ pub fn grid_compare(ga: &grid, gb: &grid) -> bool {
 
 /// Trim lines from the history: the oldest `ny` lines are freed.
 fn grid_trim_history(gd: &mut grid, ny: c_uint) {
+    #[cfg(feature = "images")]
+    grid_free_images(gd, 0..ny as usize);
     gd.linedata.drain(..ny as usize);
 }
 
@@ -752,6 +781,8 @@ pub fn grid_remove_history(gd: &mut grid, ny: c_uint) {
         return;
     }
     let start = gd.hsize + gd.sy - ny;
+    #[cfg(feature = "images")]
+    grid_free_images(gd, start as usize..(start + ny) as usize);
     gd.linedata.truncate(start as usize);
     gd.hsize -= ny;
     gd.hscrolled = gd.hscrolled.saturating_sub(ny);
@@ -835,7 +866,7 @@ fn grid_expand_line(gd: &mut grid, py: c_uint, mut sx: c_uint, bg: c_uint) {
 
 /// Empty a line and set background colour if needed.
 pub fn grid_empty_line(gd: &mut grid, py: c_uint, bg: c_uint) {
-    gd.linedata[py as usize] = grid_line::default();
+    grid_free_line(gd, py);
     if !COLOUR_DEFAULT(bg as i32) {
         let sx = gd.sx;
         grid_expand_line(gd, py, sx, bg);
@@ -973,6 +1004,8 @@ pub fn grid_clear(gd: &mut grid, px: c_uint, py: c_uint, nx: c_uint, ny: c_uint,
     if grid_check_y(gd, "grid_clear", py + ny - 1) {
         return;
     }
+    #[cfg(feature = "images")]
+    crate::image_grid::image_grid_overwrite(gd, px, py, nx, ny);
 
     for yy in py..py + ny {
         let gl = &mut gd.linedata[yy as usize];
@@ -1017,8 +1050,17 @@ pub fn grid_clear_lines(gd: &mut grid, py: c_uint, ny: c_uint, bg: c_uint) {
     }
 
     for yy in py..py.wrapping_add(ny) {
-        grid_free_line(gd, yy);
+        // The images that text does not overwrite stay on the cleared line.
+        #[cfg(feature = "images")]
+        let images = {
+            crate::image_grid::image_grid_overwrite(gd, 0, yy, gd.sx, 1);
+            gd.linedata[yy as usize].images.take()
+        };
         grid_empty_line(gd, yy, bg);
+        #[cfg(feature = "images")]
+        {
+            gd.linedata[yy as usize].images = images;
+        }
     }
     if py != 0 {
         gd.linedata[py as usize - 1].flags &= !grid_line_flag::WRAPPED;
@@ -1135,6 +1177,8 @@ pub fn grid_move_cells(gd: &mut grid, dx: c_uint, px: c_uint, py: c_uint, nx: c_
 
     grid_expand_line(gd, py, px + nx, 8);
     grid_expand_line(gd, py, dx + nx, 8);
+    #[cfg(feature = "images")]
+    crate::image_grid::image_grid_move_cells(gd, dx, px, py, nx);
 
     let gl = &mut gd.linedata[py as usize];
     if gl.extdsize != 0 {
@@ -1607,13 +1651,17 @@ pub fn grid_duplicate_lines(
     if sy + ny > src.hsize + src.sy {
         ny = src.hsize + src.sy - sy;
     }
+    #[cfg(feature = "images")]
+    let (ody, osy) = (dy, sy);
     for _ in 0..ny {
-        // The old line of the destination is freed by the assignment.
+        grid_free_line(dst, dy);
         dst.linedata[dy as usize] = src.linedata[sy as usize].clone();
 
         sy += 1;
         dy += 1;
     }
+    #[cfg(feature = "images")]
+    crate::image_grid::image_grid_duplicate_lines(dst, ody, src, osy, ny);
 }
 
 /// Mark line as dead. The old content of the line is freed.
@@ -1734,6 +1782,12 @@ fn grid_reflow_join(
         }
         let line = yy + 1 + lines;
         let next = &gd.linedata[line as usize];
+
+        // A line with images is not joined.
+        #[cfg(feature = "images")]
+        if crate::image_grid::image_grid_line_has_images(next) {
+            break;
+        }
 
         // Consume empty lines, including any markers
         if !next.flags.intersects(grid_line_flag::WRAPPED) {
@@ -1916,6 +1970,13 @@ pub fn grid_reflow(gd: &mut grid, sx: u32) {
     for yy in 0..(gd.hsize + gd.sy) {
         let gl = &mut gd.linedata[yy as usize];
         if gl.flags.intersects(grid_line_flag::DEAD) {
+            continue;
+        }
+
+        // A line with images keeps its width.
+        #[cfg(feature = "images")]
+        if crate::image_grid::image_grid_line_has_images(gl) {
+            grid_reflow_move(&mut target, gl);
             continue;
         }
 
@@ -2268,11 +2329,11 @@ mod tests {
         assert_eq!(grid_cell_flags_string(grid_flag::NOERASE), "NOERASE");
     }
 
-    /// The line is 56 bytes (the formats count the 40 bytes of C), and the time counts from the
-    /// server start.
+    /// The line is one pointer longer with images, and the time counts from the server start.
     #[test]
     fn line_size_and_time() {
-        assert_eq!(std::mem::size_of::<grid_line>(), 56);
+        let images = if cfg!(feature = "images") { 8 } else { 0 };
+        assert_eq!(std::mem::size_of::<grid_line>(), 56 + images);
         // The times are only used by this test (they are per thread).
         let mut gl = grid_line::default();
         assert_eq!(grid_line_time(&gl), 0);

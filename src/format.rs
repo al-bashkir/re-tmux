@@ -1265,10 +1265,10 @@ pub fn format_cb_current_path(ft: &format_tree) -> format_table_type {
     cwd.map_or_default(format_table_type::Bytes)
 }
 
-/// The size of a grid line in tmux (without images). A line of retmux has more bytes, but the
+/// The size of a grid line in tmux (with images, one pointer more). A line of retmux has more bytes, but the
 /// formats `history_bytes` and `history_all_bytes` count the size of C, so that their numbers
 /// stay the same.
-const C_GRID_LINE_SIZE: usize = 48;
+const C_GRID_LINE_SIZE: usize = if cfg!(feature = "images") { 56 } else { 48 };
 
 /// Callback for `history_bytes`.
 pub fn format_cb_history_bytes(ft: &format_tree) -> format_table_type {

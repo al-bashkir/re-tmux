@@ -281,7 +281,11 @@ use crate::{
 #[cfg(feature = "images")]
 mod image_;
 #[cfg(feature = "images")]
+mod image_grid;
+#[cfg(feature = "images")]
 mod image_sixel;
+#[cfg(feature = "images")]
+mod image_store;
 #[cfg(feature = "images")]
 use image_::{ImageId, ImageList};
 #[cfg(feature = "images")]
@@ -1007,6 +1011,10 @@ struct grid {
 
     /// The lines: the history, then the screen. The length is always `hsize + sy`.
     linedata: VecDeque<grid_line>,
+
+    /// The image placements of the grid (none until there is one).
+    #[cfg(feature = "images")]
+    images: Option<Rc<std::cell::RefCell<image_grid::GridImages>>>,
 }
 
 /// Virtual cursor in a grid.

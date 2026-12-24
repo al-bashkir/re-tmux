@@ -346,7 +346,8 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 289 + cfg!(feature = "utempter") as usize] = [
+pub static OPTIONS_TABLE: [options_table_entry;
+    289 + cfg!(feature = "utempter") as usize + 3 * cfg!(feature = "images") as usize] = [
     options_table_entry {
         name: "ambiguous-width",
         type_: options_table_type::OPTIONS_TABLE_NUMBER,
@@ -543,6 +544,41 @@ pub static OPTIONS_TABLE: [options_table_entry; 289 + cfg!(feature = "utempter")
         text: Some(
             "Location of the command prompt history file. Empty does not write a history file.",
         ),
+        ..options_table_entry::const_default()
+    },
+    #[cfg(feature = "images")]
+    options_table_entry {
+        name: "image-size-limit",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SERVER,
+        minimum: 1,
+        maximum: u32::MAX,
+        default_num: 64 * 1024 * 1024,
+        unit: Some("bytes"),
+        text: Some("Maximum size of an uploaded or decoded image."),
+        ..options_table_entry::const_default()
+    },
+    #[cfg(feature = "images")]
+    options_table_entry {
+        name: "image-total-count-limit",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SERVER,
+        minimum: 1,
+        maximum: i32::MAX as u32,
+        default_num: 1000,
+        text: Some("Maximum number of stored images."),
+        ..options_table_entry::const_default()
+    },
+    #[cfg(feature = "images")]
+    options_table_entry {
+        name: "image-total-size-limit",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SERVER,
+        minimum: 1,
+        maximum: u32::MAX,
+        default_num: 1024 * 1024 * 1024,
+        unit: Some("bytes"),
+        text: Some("Maximum total image pixel memory."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

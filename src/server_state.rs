@@ -909,6 +909,9 @@ pub struct ServerState {
     /// The sixel images of all screens. Use `with_images` and `with_images_mut`.
     #[cfg(feature = "images")]
     images: RefCell<ImageStore>,
+    /// The decoded images and the placements of the grids. Use `with_image_store_mut`.
+    #[cfg(feature = "images")]
+    image_store: RefCell<crate::image_store::ImageStore>,
     /// The number of the next terminal description (see `next_term_seq`). It is 64-bit, so it does
     /// not wrap in practice.
     pub next_term: Cell<u64>,
@@ -968,6 +971,8 @@ impl ServerState {
             hyperlinks: RefCell::new(HyperlinkStore::new()),
             #[cfg(feature = "images")]
             images: RefCell::new(ImageStore::new()),
+            #[cfg(feature = "images")]
+            image_store: RefCell::new(crate::image_store::ImageStore::new()),
             next_term: Cell::new(0),
             requests: RefCell::new(RequestStore::new()),
             next_request: Cell::new(0),
@@ -1056,6 +1061,13 @@ pub fn with_images<R>(f: impl FnOnce(&ImageStore) -> R) -> R {
 #[cfg(feature = "images")]
 pub fn with_images_mut<R>(f: impl FnOnce(&mut ImageStore) -> R) -> R {
     with_state(|st| f(&mut st.images.borrow_mut()))
+}
+
+/// Run `f` on the image store (`image_store.rs`). The same rules as `with_images`. The drop of an
+/// image does not use the store.
+#[cfg(feature = "images")]
+pub fn with_image_store_mut<R>(f: impl FnOnce(&mut crate::image_store::ImageStore) -> R) -> R {
+    with_state(|st| f(&mut st.image_store.borrow_mut()))
 }
 
 /// Run `f` on the input requests. Inside `f`, call no other server code and no other

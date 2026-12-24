@@ -541,6 +541,11 @@ fn screen_resize_y(s: &mut screen, sy: u32, eat_empty: bool, cy: &mut u32) {
                 if available > needed {
                     available = needed;
                 }
+                // All images of the lines that go, also those that a clear keeps.
+                #[cfg(feature = "images")]
+                for i in oldy - available..oldy {
+                    crate::image_grid::image_grid_free_line(gd, gd.hsize + i);
+                }
                 grid_view_delete_lines(gd, oldy - available, available, 8);
             }
             needed -= available;
