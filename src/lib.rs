@@ -453,6 +453,7 @@ enum tty_code_code {
     TTYC_IND,
     TTYC_INDN,
     TTYC_INVIS,
+    TTYC_ISCRL,
     TTYC_KCBT,
     TTYC_KCUB1,
     TTYC_KCUD1,
@@ -2265,6 +2266,7 @@ bitflags::bitflags! {
         const TERM_SIXEL = 0x40;
         const TERM_INVALIDMS = 0x80;
         const TERM_NOREPLACE = 0x100;
+        const TERM_KITTYGRAPHICS = 0x200;
         /// `cup` is the standard string of a VT100: it is written with no `tparm`.
         const TERM_DIRECTCUP = 0x400;
         /// `setrgbf` and `setrgbb` are the strings of the RGB feature.

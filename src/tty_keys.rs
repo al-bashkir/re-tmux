@@ -1266,12 +1266,13 @@ fn tty_keys_xda_parse(buf: &[u8]) -> Reply<(usize, &[u8])> {
 /// The terminal that the text of an extended device attributes reply starts with. C compares as
 /// many bytes as the name has, but 7 for `"WezTerm "` (no space is needed).
 fn tty_keys_xda_terminal(text: &[u8]) -> Option<&'static CStr> {
-    const TERMINALS: [(&[u8], &CStr); 8] = [
+    const TERMINALS: [(&[u8], &CStr); 9] = [
         (b"iTerm2 ", c"iTerm2"),
         (b"tmux ", c"tmux"),
         (b"XTerm(", c"XTerm"),
         (b"mintty ", c"mintty"),
         (b"foot(", c"foot"),
+        (b"kitty(", c"kitty"),
         (b"WezTerm", c"WezTerm"),
         (b"ghostty ", c"ghostty"),
         (b"Rio ", c"Rio"),

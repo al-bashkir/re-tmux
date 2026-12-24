@@ -107,10 +107,14 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
         " ",
         window_client_feature!("hyperlinks"),
         " ",
-        window_client_feature!("ignorefkeys")
+        window_client_feature!("ignorefkeys"),
+        " ",
+        window_client_feature!("imagescroll")
     ),
     concat!(
         "              #[#{E:tree-mode-border-style},acs]x#[default] ",
+        window_client_feature!("kittygraphics"),
+        " ",
         window_client_feature!("margins"),
         " ",
         window_client_feature!("mouse"),

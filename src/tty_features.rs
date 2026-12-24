@@ -227,6 +227,14 @@ static TTY_FEATURE_SIXEL: tty_feature = tty_feature::new(
     term_flags::TERM_SIXEL,
 );
 
+/// Terminal supports the Kitty graphics protocol.
+static TTY_FEATURE_KITTYGRAPHICS: tty_feature =
+    tty_feature::new("kittygraphics", &[], term_flags::TERM_KITTYGRAPHICS);
+
+/// Terminal moves images with scroll regions.
+static TTY_FEATURE_IMAGESCROLL: tty_feature =
+    tty_feature::new("imagescroll", &["Iscrl"], term_flags::empty());
+
 /// Terminal supports the OSC 9;4 progress bar.
 static TTY_FEATURE_PROGRESSBAR_CAPABILITIES: &[&str] = &["Spb=\\E]9;4;%p1%d;%p2%d\\E\\\\"];
 static TTY_FEATURE_PROGRESSBAR: tty_feature = tty_feature::new(
@@ -251,7 +259,7 @@ static TTY_FEATURE_POINTER: tty_feature = tty_feature::new(
 static TTY_FEATURE_UTF8: tty_feature = tty_feature::new("utf8", &[], term_flags::empty());
 
 /// Available terminal features.
-static TTY_FEATURES: [&tty_feature; 26] = [
+static TTY_FEATURES: [&tty_feature; 28] = [
     &TTY_FEATURE_256,
     &TTY_FEATURE_APPESC,
     &TTY_FEATURE_BPASTE,
@@ -263,6 +271,8 @@ static TTY_FEATURES: [&tty_feature; 26] = [
     &TTY_FEATURE_FOCUS,
     &TTY_FEATURE_HYPERLINKS,
     &TTY_FEATURE_IGNOREFKEYS,
+    &TTY_FEATURE_IMAGESCROLL,
+    &TTY_FEATURE_KITTYGRAPHICS,
     &TTY_FEATURE_MARGINS,
     &TTY_FEATURE_MOUSE,
     &TTY_FEATURE_OSC7,
@@ -435,8 +445,9 @@ pub fn tty_default_features(enabled: &mut i32, disabled: &mut i32, name: &CStr, 
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
         entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,pointer,progressbar"), version: 0, },
         entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks,pointer"), version: 0, },
-        entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,overline,sync,usstyle"), version: 0, },
-        entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,margins,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
+        entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,imagescroll,overline,sixel,sync,usstyle"), version: 0, },
+        entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,imagescroll,kittygraphics,margins,osc7,overline,progressbar,sync,usstyle"), version: 0, },
+        entry { name: c"kitty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,imagescroll,kittygraphics,osc7,pointer,progressbar,sync,usstyle"), version: 0, },
         entry { name: c"Rio", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be
         // disabled so not set it here - they will be added if
@@ -674,6 +685,56 @@ mod tests {
             !features.split(',').any(|x| x == "extkeys"),
             "extkeys in {features}"
         );
+    }
+
+    // The whole table of tty-features.c of tmux, in the order of the feature list.
+    #[test]
+    fn every_terminal_has_the_features_of_tmux() {
+        let table = [
+            (
+                "mintty",
+                "256,appesc,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,margins,mouse,overline,RGB,strikethrough,title,usstyle",
+            ),
+            (
+                "tmux",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,hyperlinks,mouse,overline,progressbar,RGB,strikethrough,title,usstyle",
+            ),
+            (
+                "rxvt-unicode",
+                "256,bpaste,ccolour,cstyle,ignorefkeys,mouse,title",
+            ),
+            (
+                "iTerm2",
+                "256,bpaste,clipboard,cstyle,ecmasgr,extkeys,hyperlinks,margins,mouse,osc7,pointer,progressbar,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "foot",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,hyperlinks,mouse,osc7,pointer,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "WezTerm",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,hyperlinks,imagescroll,mouse,overline,RGB,sixel,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "ghostty",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,hyperlinks,imagescroll,kittygraphics,margins,mouse,osc7,overline,progressbar,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "kitty",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,hyperlinks,imagescroll,kittygraphics,mouse,osc7,pointer,progressbar,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "Rio",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,focus,hyperlinks,mouse,osc7,overline,progressbar,RGB,strikethrough,sync,title,usstyle",
+            ),
+            (
+                "XTerm",
+                "256,bpaste,ccolour,clipboard,cstyle,ecmasgr,extkeys,focus,mouse,pointer,RGB,strikethrough,title",
+            ),
+        ];
+        for (name, features) in table {
+            assert_eq!(default_features(name), features, "{name}");
+        }
     }
 
     // A nested tmux asks the outer one for extended keys.

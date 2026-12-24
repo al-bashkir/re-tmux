@@ -43,7 +43,8 @@ done
 [ "$(count BBBB)" = 0 ] || fail "i: preview shown"
 # The rows of the feature table.
 [ "$(count 'extkeys.*focus')" = 0 ] || fail "i: focus on the clipboard row"
-for text in 'focus  *hyperlinks  *ignorefkeys' 'margins  *mouse  *osc7' \
+for text in 'focus  *hyperlinks  *ignorefkeys  *imagescroll' \
+    'kittygraphics  *margins  *mouse  *osc7' \
     'overline  *programstatus  *progressbar  *rectfill' \
     'sixel  *strikethrough  *sync  *title' 'usstyle  *utf8'; do
 	[ "$(count "$text")" = 1 ] || fail "i: no row '$text'"
