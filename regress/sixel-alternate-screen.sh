@@ -41,6 +41,7 @@ sleep 10
 EOF
 $TMUX -f/dev/null new -d -x40 -y10 "sh $D/pane.sh" || exit 1
 $TMUX set -g status off || exit 1
+$TMUX set -as terminal-features ',*:kittygraphics@' || exit 1
 $TMUX2 -f/dev/null new -d -x80 -y24 "env TERM=xterm-256color $TMUX -T sixel attach" || exit 1
 sleep 1
 $TMUX2 pipe-pane -O "cat >$OUT" || exit 1
