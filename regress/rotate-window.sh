@@ -1,11 +1,12 @@
 #!/bin/sh
+# Fails on tmux 3.8 on purpose: a floating pane takes part in the rotation there.
 
 # rotate-window: -U (the default) moves each pane to the place of the next
 # one, -D to the place of the previous one (the places keep their sizes, so
 # the titles move through the places), and the pane after (-U) or before (-D)
 # the old active pane becomes the active pane. -Z keeps a zoomed window
 # zoomed, and a rotate without -Z unzooms it. A window with one pane stays as
-# it is, -t names another window, a floating pane takes part in the rotation,
+# it is, -t names another window, a floating pane keeps its place,
 # and a bad target or argument gives the error of the command.
 
 PATH=/bin:/usr/bin
@@ -129,7 +130,7 @@ $TMUX rotate-window -t t:2 || fail "rotate-window of one pane failed"
 $TMUX rotate-window -D -t t:2 || fail "rotate-window -D of one pane failed"
 [ "$(titles t:2)" = '0:single:1 ' ] || fail "window 2: '$(titles t:2)'"
 
-# A floating pane takes part in the rotation.
+# A floating pane keeps its place: only the tiled panes rotate.
 $TMUX new-pane -t t:0 sleep 100 || fail "new-pane failed"
 $TMUX select-pane -t t:0.4 -T float || fail "select-pane -T failed"
 $TMUX select-pane -t t:0.0 || fail "select-pane failed"
@@ -137,10 +138,19 @@ f=$($TMUX list-panes -t t:0 -F '#{pane_floating_flag}' | tr '\n' ' ')
 [ "$f" = '0 0 0 0 1 ' ] || fail "floating flags: '$f'"
 $TMUX rotate-window -t t:0 || fail "rotate-window with a floating pane failed"
 got=$(titles t:0)
-[ "$got" = '0:title2:1 1:title3:0 2:title0:0 3:float:0 4:title1:0 ' ] ||
+[ "$got" = '0:title2:1 1:title3:0 2:title0:0 3:title1:0 4:float:0 ' ] ||
 	fail "titles after the rotate with a floating pane: '$got'"
 f=$($TMUX list-panes -t t:0 -F '#{pane_floating_flag}' | tr '\n' ' ')
 [ "$f" = '0 0 0 0 1 ' ] || fail "floating flags after the rotate: '$f'"
+
+# An active floating pane stays active and in front.
+$TMUX select-pane -t t:0.4 || fail "select-pane failed"
+$TMUX rotate-window -D -t t:0 || fail "rotate-window -D failed"
+got=$(titles t:0)
+[ "$got" = '0:title1:0 1:title2:0 2:title3:0 3:title0:0 4:float:1 ' ] ||
+	fail "titles after the rotate of an active floating pane: '$got'"
+z=$($TMUX display-message -p -t t:0.4 '#{pane_z}')
+[ "$z" = 0 ] || fail "the floating pane is not in front: '$z'"
 
 # Errors.
 got=$($TMUX rotate-window -t nowin 2>&1)
