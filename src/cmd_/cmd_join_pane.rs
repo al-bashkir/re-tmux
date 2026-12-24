@@ -95,6 +95,11 @@ fn cmd_join_pane_z_before(w: WindowId, wp: PaneId, owp: Option<PaneId>) {
     pane_list_insert(w, PaneList::ZIndex, pos, wp);
 }
 
+/// The pane in front of `wp` in the Z order: it changes when `wp` moves.
+fn cmd_join_pane_z_previous(w: WindowId, wp: PaneId) -> Option<PaneId> {
+    pane_list_neighbour(w, PaneList::ZIndex, wp, false).map(|i| i.id)
+}
+
 /// Move a floating pane to a place in the window or in the Z order (move-pane -P).
 fn cmd_join_pane_place(item: CmdqItemId, w: WindowId, wp: PaneId, position: &[u8]) -> cmd_retval {
     // The caller made sure that the pane is floating, so it has a cell.
@@ -110,6 +115,7 @@ fn cmd_join_pane_place(item: CmdqItemId, w: WindowId, wp: PaneId, position: &[u8
     let mut yoff = lcg.yoff;
     // The cells of a pane with a border start one cell in.
     let border = i32::from(window_pane_get_pane_lines_id(wp) != pane_lines::PANE_LINES_NONE);
+    let previous = cmd_join_pane_z_previous(w, wp);
 
     match position {
         b"top-left" => (xoff, yoff) = (border, border),
@@ -181,6 +187,8 @@ fn cmd_join_pane_place(item: CmdqItemId, w: WindowId, wp: PaneId, position: &[u8
     if xoff != lcg.xoff || yoff != lcg.yoff {
         layout_set_pane_offsets(wp, xoff, yoff);
         layout_fix_panes(w, None);
+    } else if previous == cmd_join_pane_z_previous(w, wp) {
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
     redraw_invalidate_scene_id(w);
     events_fire_window("window-layout-changed", w);
@@ -352,6 +360,7 @@ fn cmd_join_pane_zindex(item: CmdqItemId, args: &args, w: WindowId, wp: PaneId) 
             return cmd_retval::CMD_RETURN_ERROR;
         }
     };
+    let previous = cmd_join_pane_z_previous(w, wp);
     pane_list_remove(w, PaneList::ZIndex, wp);
 
     // The first pane that is tiled, or the one at the index (the hidden panes are not counted):
@@ -372,6 +381,9 @@ fn cmd_join_pane_zindex(item: CmdqItemId, args: &args, w: WindowId, wp: PaneId) 
         }
     }
     cmd_join_pane_z_before(w, wp, before);
+    if previous == cmd_join_pane_z_previous(w, wp) {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
 
     redraw_invalidate_scene_id(w);
     events_fire_window("window-layout-changed", w);
