@@ -179,22 +179,31 @@ impl grid_line {
             })
     }
 
+    /// Make room for more extended entries in a line that has none left. As C, the room starts at
+    /// 8 entries and doubles, so most new entries take no allocation. A line that has room for 4
+    /// entries for each cell gets no more: a cell has one entry at most, so the unused ones go.
+    #[cold]
+    #[inline(never)]
+    fn make_extended_room(&mut self) {
+        let room = self.extd.len();
+        if room / 4 >= self.cells.len() {
+            self.keep_used_entries(room);
+            return;
+        }
+        let alloc = if room == 0 { 8 } else { room * 2 };
+        let mut extd = std::mem::take(&mut self.extd).into_vec();
+        extd.reserve_exact(alloc - extd.len());
+        extd.resize(alloc, grid_extd_entry::default());
+        self.extd = extd.into_boxed_slice();
+    }
+
     /// Add an extended entry for the cell at `px`.
     fn get_extended_cell(&mut self, px: usize, flags: grid_flag) {
-        // As C: the room starts at 8 entries and doubles, so most new entries take no
-        // allocation. The new entry is set by the caller.
-        let at = self.extdsize + 1;
-        if at > self.extdalloc() {
-            let alloc = if self.extd.is_empty() {
-                8
-            } else {
-                self.extd.len().saturating_mul(2)
-            };
-            let mut extd = std::mem::take(&mut self.extd).into_vec();
-            extd.reserve_exact(alloc - extd.len());
-            extd.resize(alloc, grid_extd_entry::default());
-            self.extd = extd.into_boxed_slice();
+        if self.extdsize == self.extdalloc() {
+            self.make_extended_room();
         }
+        // The new entry is set by the caller.
+        let at = self.extdsize + 1;
         self.extdsize = at;
 
         let gce = &mut self.cells[px];
@@ -263,7 +272,7 @@ impl grid_line {
         }
 
         // The entries are counted only if some can be unused.
-        let used = &mut self.cells[..self.cellsize as usize];
+        let used = &self.cells[..self.cellsize as usize];
         let new_extdsize = if self.flags.contains(grid_line_flag::NEEDS_COMPACT) {
             used.iter()
                 .filter(|gce| gce.flags().contains(grid_flag::EXTENDED))
@@ -281,21 +290,21 @@ impl grid_line {
             }
             return;
         }
-        self.extdsize = new_extdsize as u32;
-        if new_extdsize == 0 {
-            self.extd = Box::default();
-            return;
-        }
+        self.keep_used_entries(new_extdsize);
+    }
 
-        // Allocate new array
-        let mut new_extd = Vec::with_capacity(new_extdsize);
-        for gce in used {
+    /// Keep only the extended entries that a cell uses, in a new array with room for `alloc`.
+    fn keep_used_entries(&mut self, alloc: usize) {
+        let mut extd = Vec::with_capacity(alloc);
+        for gce in &mut self.cells[..self.cellsize as usize] {
             if gce.flags().contains(grid_flag::EXTENDED) {
-                new_extd.push(self.extd[gce.offset() as usize]);
-                gce.set_offset(new_extd.len() as u32 - 1);
+                extd.push(self.extd[gce.offset() as usize]);
+                gce.set_offset(extd.len() as u32 - 1);
             }
         }
-        self.extd = new_extd.into_boxed_slice();
+        self.extdsize = extd.len() as u32;
+        extd.resize(alloc, grid_extd_entry::default());
+        self.extd = extd.into_boxed_slice();
     }
 
     /// Make room for `sx` cells, with `new` in the entries from `cellsize` on (reflow lowers
@@ -2837,6 +2846,31 @@ mod tests {
         assert_eq!((gl.extdsize(), gl.extdalloc()), (2, 2));
         assert_eq!(gl.cells.len(), 5);
         assert_eq!(grid_line_flags_string(gl.flags), "EXTENDED");
+    }
+
+    /// Cells that are written and moved again and again use the room of the entries that no cell
+    /// has any more, and the cells that stay read the same.
+    #[test]
+    fn a_line_uses_the_room_of_unused_entries_again() {
+        let mut gd = grid_create(10, 1, 100);
+        let rgb = grid_cell {
+            fg: COLOUR_FLAG_RGB | 0x010203,
+            ..GRID_DEFAULT_CELL
+        };
+        for i in 0..500 {
+            let text: [u8; 10] = std::array::from_fn(|px| b'a' + ((i + px) % 26) as u8);
+            grid_set_cells(&mut gd, 0, 0, &rgb, &text, false);
+            grid_move_cells(&mut gd, 0, 7, 0, 3, 8);
+            for px in 0..3 {
+                let gc = grid_get_cell(&gd, px, 0);
+                assert_eq!((gc.data.data[0], gc.fg), (text[px as usize + 7], rgb.fg));
+            }
+            assert!(grid_get_line(&mut gd, 0).extdalloc() <= 80, "round {i}");
+        }
+        grid_scroll_history(&mut gd, 8);
+        compact_all(&mut gd);
+        // The 3 cells that moved and the 4 between them and their old place.
+        assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 7);
     }
 
     #[test]
