@@ -286,12 +286,16 @@ cICPmDCVcLLIoFFspCALsCALsPLT";
     Some(out)
 }
 
-/// Where libpng stops to read the image data: after the chunk in which the zlib stream ends. None
-/// if the stream does not end, which the decoder does not check. As libpng, an error of the stream
-/// after more than the `size` bytes of the rows only ends the data.
+/// Where to stop to read the image data: after the chunk in which the zlib stream ends, or has
+/// much more than the `size` bytes of the rows. None if the stream does not get there, which the
+/// decoder does not check. As libpng, an error of the stream after more than `size` bytes only
+/// ends the data.
 fn png_idat_end(data: &[u8], size: u64) -> Option<usize> {
     let mut state = InflateState::new_boxed(DataFormat::Zlib);
     let mut out = [0; 4096];
+    // What follows the rows is not inflated: it can be a thousand times the size of the file. The
+    // decoder inflates only for the rows.
+    let most = size.saturating_add(out.len() as u64);
     let mut total = 0;
     let mut end = 8;
     for (kind, chunk, mut input) in png_chunks(data) {
@@ -305,6 +309,7 @@ fn png_idat_end(data: &[u8], size: u64) -> Option<usize> {
             total += result.bytes_written as u64;
             match result.status {
                 Ok(MZStatus::StreamEnd) => return Some(end),
+                _ if total > most => return Some(end),
                 Ok(_) if result.bytes_written != 0 || !input.is_empty() => (),
                 // The next chunk has the rest.
                 Ok(_) | Err(MZError::Buf) => break,
@@ -492,6 +497,9 @@ mod tests {
     use super::*;
 
     use miniz_oxide::deflate::compress_to_vec_zlib;
+    use miniz_oxide::deflate::core::CompressorOxide;
+    use miniz_oxide::deflate::stream::deflate;
+    use miniz_oxide::inflate::TINFLStatus;
 
     const LIMIT: u64 = 1 << 20;
 
@@ -618,6 +626,45 @@ mod tests {
             &[1, 2, 3, 4, 5, 6],
         );
         assert_eq!(png_pixels(&file), Some(vec![1, 2, 3, 0, 4, 5, 6, 255]));
+    }
+
+    /// The rows of a 1x1 image, then 64 MiB of zeros and no end of the stream. An inflate that
+    /// reads to there refuses the file, so the pixel shows that nothing does.
+    #[test]
+    fn png_data_after_the_rows_is_not_read() {
+        let mut compressor = CompressorOxide::default();
+        compressor.set_format_and_level(DataFormat::Zlib, 6);
+        let mut block = |input: &[u8]| {
+            let mut out = vec![0; input.len() + 1024];
+            let result = deflate(&mut compressor, input, &mut out, MZFlush::Full);
+            assert_eq!(result.bytes_consumed, input.len());
+            out.truncate(result.bytes_written);
+            out
+        };
+        // A full flush ends on a byte and forgets the past, so the block can be repeated.
+        let mut stream = block(&[0, 1, 2, 3, 4]);
+        let zeros = block(&[0; 1 << 16]);
+        for _ in 0..1024 {
+            stream.extend_from_slice(&zeros);
+        }
+
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_chunk(png::chunk::IDAT, &stream).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(png_pixels(&file), Some(vec![1, 2, 3, 4]));
+    }
+
+    /// The inflate of the other formats stops at the size that they need.
+    #[test]
+    fn zlib_stops_at_the_expected_size() {
+        let stream = compress_to_vec_zlib(&[0; 1 << 20], 6);
+        let error = decompress_to_vec_zlib_with_limit(&stream, 4).unwrap_err();
+        assert_eq!(error.status, TINFLStatus::HasMoreOutput);
+        assert_eq!(error.output.len(), 4);
+        assert_eq!(image_zlib_decode(&stream, 4, LIMIT), None);
     }
 
     #[test]
