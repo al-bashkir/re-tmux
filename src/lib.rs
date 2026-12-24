@@ -2690,6 +2690,7 @@ bitflags::bitflags! {
         const CMD_FIND_EXACT_SESSION = 0x10;
         const CMD_FIND_EXACT_WINDOW = 0x20;
         const CMD_FIND_CANFAIL = 0x40;
+        const CMD_FIND_BEST_WINDOW = 0x80;
     }
 }
 
