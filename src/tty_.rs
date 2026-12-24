@@ -265,6 +265,12 @@ impl tty {
             last_cell: grid_cell::ZERO,
             flags: tty_flags::empty(),
             term: None,
+            #[cfg(feature = "images")]
+            scroll_window: None,
+            #[cfg(feature = "images")]
+            scroll_generation: 0,
+            #[cfg(feature = "images")]
+            scroll_failed: false,
             mouse_last_x: 0,
             mouse_last_y: 0,
             mouse_last_b: 0,
@@ -2340,10 +2346,14 @@ pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || ctx.sx == 1
         || ctx.sy == 1
     {
+        #[cfg(feature = "images")]
+        redraw_scroll_result(tty, ctx, true);
         tty_redraw_region(c, ctx, src.screen());
         return;
     }
 
+    #[cfg(feature = "images")]
+    redraw_scroll_result(tty, ctx, false);
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
     tty_region_pane(tty, ctx, ctx.orupper, ctx.orlower);
@@ -2367,10 +2377,14 @@ pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || ctx.sx == 1
         || ctx.sy == 1
     {
+        #[cfg(feature = "images")]
+        redraw_scroll_result(tty, ctx, true);
         tty_redraw_region(c, ctx, src.screen());
         return;
     }
 
+    #[cfg(feature = "images")]
+    redraw_scroll_result(tty, ctx, false);
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
     tty_region_pane(tty, ctx, ctx.orupper, ctx.orlower);
@@ -2406,10 +2420,14 @@ pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || ctx.sx == 1
         || ctx.sy == 1
     {
+        #[cfg(feature = "images")]
+        redraw_scroll_result(tty, ctx, true);
         tty_redraw_region(c, ctx, src.screen());
         return;
     }
 
+    #[cfg(feature = "images")]
+    redraw_scroll_result(tty, ctx, false);
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
     tty_region_pane(tty, ctx, ctx.orupper, ctx.orlower);
@@ -4438,6 +4456,8 @@ mod tests {
             y: 3,
             sx: 80,
             sy: 2,
+            #[cfg(feature = "images")]
+            scroll: false,
         };
         assert_eq!(damage(), Some(vec![lines]));
         // A pane that is gone damages nothing, and there is no panic.

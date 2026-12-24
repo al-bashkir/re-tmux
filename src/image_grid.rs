@@ -27,7 +27,7 @@ use std::rc::{Rc, Weak};
 use crate::image_store::{
     Image, ImageRect, ImageRef, ImageStore, ImageType, image_get_pixel_area, image_touch,
 };
-use crate::screen_redraw::redraw_damage_window;
+use crate::screen_redraw::{redraw_damage_scroll, redraw_damage_window};
 use crate::server_state::with_image_store_mut;
 use crate::*;
 
@@ -936,9 +936,12 @@ pub fn image_redraw_all(ctx: &screen_write_ctx) {
 
 /// Record damage for the images in the scroll region, before it scrolls.
 pub fn image_redraw_scroll(ctx: &screen_write_ctx) {
+    let Some(id) = ctx.pane else {
+        return;
+    };
     let s = ctx.screen();
     let gd = s.grid();
-    if ctx.pane.is_none() || gd.images.is_none() {
+    if gd.images.is_none() {
         return;
     }
     let (rupper, rlower, hsize) = (s.rupper, s.rlower, gd.hsize);
@@ -946,8 +949,17 @@ pub fn image_redraw_scroll(ctx: &screen_write_ctx) {
     if !image_grid_area_has_images(gd, 0, hsize + rupper, sx, sy) {
         return;
     }
-    image_grid_mark_scroll(gd, hsize + rupper, hsize + rlower);
-    image_redraw_area(ctx, 0, rupper, sx, sy);
+    if image_grid_mark_scroll(gd, hsize + rupper, hsize + rlower) {
+        image_redraw_area(ctx, 0, rupper, sx, sy);
+        return;
+    }
+    let Some((Some(w), xoff, yoff)) =
+        with_state(|st| st.panes.with_any(id, |p| (p.window_id, p.xoff, p.yoff)))
+    else {
+        return;
+    };
+    // As in `image_redraw_area`, C adds in u_int.
+    redraw_damage_scroll(w, xoff as u32, (yoff as u32).wrapping_add(rupper), sx, sy);
 }
 
 /// Redraw the images under changed cells, and for output of the program remove the SIXEL images

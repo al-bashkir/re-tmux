@@ -2801,6 +2801,10 @@ pub fn server_client_loop() -> bool {
         with_state(|st| {
             st.windows.with_mut_any(w, |win| {
                 win.damage.clear();
+                #[cfg(feature = "images")]
+                {
+                    win.scroll_pending = false;
+                }
                 win.flags &= !window_flag::UPDATEPOINTER;
             })
         });

@@ -1810,6 +1810,9 @@ struct redraw_damage {
     y: u32,
     sx: u32,
     sy: u32,
+    /// All of it is damage of a scroll that a terminal can do itself (C: `REDRAW_DAMAGE_SCROLL`).
+    #[cfg(feature = "images")]
+    scroll: bool,
 }
 
 /// Window structure.
@@ -1877,6 +1880,12 @@ struct window {
 
     /// The rectangles of the window to draw again, not yet drawn (`redraw_damage_window`).
     damage: Vec<redraw_damage>,
+    /// Counts the sets of damage that have damage of a scroll.
+    #[cfg(feature = "images")]
+    scroll_generation: u64,
+    /// Has the pending damage a part that is damage of a scroll?
+    #[cfg(feature = "images")]
+    scroll_pending: bool,
 
     /// The menu shown on the window.
     menu: Option<MenuId>,
@@ -2424,6 +2433,15 @@ struct tty {
     /// The terminal description: made by `tty_open` and dropped by `tty_close`. None for a tty that
     /// is not open.
     term: Option<Box<tty_term>>,
+
+    /// The window and its `scroll_generation` that the terminal got scroll commands for, and did
+    /// one of them have to draw the lines again instead?
+    #[cfg(feature = "images")]
+    scroll_window: Option<WindowId>,
+    #[cfg(feature = "images")]
+    scroll_generation: u64,
+    #[cfg(feature = "images")]
+    scroll_failed: bool,
 
     mouse_last_x: u32,
     mouse_last_y: u32,

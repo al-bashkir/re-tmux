@@ -69,6 +69,13 @@ pub fn image_tty_free(tty: &mut tty) {
     tty.image_backend = None;
 }
 
+/// Do the images of a terminal move with its text when it scrolls? The text of the fallback does;
+/// SIXEL images do with the `imagescroll` feature.
+pub fn image_backend_scrolls(tty: &mut tty) -> bool {
+    image_tty_update(tty);
+    !matches!(tty.image_backend, Some(ImageBackend::Sixel(_))) || tty.has(tty_code_code::TTYC_ISCRL)
+}
+
 /// Add a part of a line to the pending image of a SIXEL terminal. Rows that continue it are
 /// joined to it; else it is sent first.
 fn sixel_draw_rect(tty: &mut tty, rect: ImageRect) {

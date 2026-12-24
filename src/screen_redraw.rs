@@ -1393,7 +1393,7 @@ const REDRAW_DAMAGE_MAX: usize = 16;
 /// Add a rectangle to the damage of a window of the size `(wsx, wsy)`: cut to the window, joined
 /// with one that it touches if the result is not much larger, and all joined if there are too many.
 fn redraw_add_damage(damage: &mut Vec<redraw_damage>, (wsx, wsy): (u32, u32), r: redraw_damage) {
-    let redraw_damage { x, y, sx, sy } = r;
+    let redraw_damage { x, y, sx, sy, .. } = r;
     if x >= wsx || y >= wsy {
         return;
     }
@@ -1408,9 +1408,11 @@ fn redraw_add_damage(damage: &mut Vec<redraw_damage>, (wsx, wsy): (u32, u32), r:
             y,
             sx: max(a.x + a.sx, b.x + b.sx) - x,
             sy: max(a.y + a.sy, b.y + b.sy) - y,
+            #[cfg(feature = "images")]
+            scroll: a.scroll && b.scroll,
         }
     };
-    let r = redraw_damage { x, y, sx, sy };
+    let r = redraw_damage { sx, sy, ..r };
     let area = |r: redraw_damage| u64::from(r.sx) * u64::from(r.sy);
 
     for rd in damage.iter_mut() {
@@ -1439,9 +1441,88 @@ pub fn redraw_damage_window(w: WindowId, x: u32, y: u32, sx: u32, sy: u32) {
     with_state(|st| {
         st.windows.with_mut_any(w, |win| {
             let size = (win.sx, win.sy);
-            redraw_add_damage(&mut win.damage, size, redraw_damage { x, y, sx, sy });
+            let r = redraw_damage {
+                x,
+                y,
+                sx,
+                sy,
+                #[cfg(feature = "images")]
+                scroll: false,
+            };
+            redraw_add_damage(&mut win.damage, size, r);
         })
     });
+}
+
+/// Record damage of a scroll. A terminal that did the scroll itself and moves the images with its
+/// text does not draw it.
+#[cfg(feature = "images")]
+pub fn redraw_damage_scroll(w: WindowId, x: u32, y: u32, sx: u32, sy: u32) {
+    with_state(|st| {
+        st.windows.with_mut_any(w, |win| {
+            if !win.scroll_pending {
+                win.scroll_generation += 1;
+                win.scroll_pending = true;
+            }
+            let size = (win.sx, win.sy);
+            let scroll = true;
+            redraw_add_damage(
+                &mut win.damage,
+                size,
+                redraw_damage {
+                    x,
+                    y,
+                    sx,
+                    sy,
+                    scroll,
+                },
+            );
+        })
+    });
+}
+
+/// Keep whether the terminal did the scroll of the pane of a command itself (`failed`: it draws
+/// the lines again), for the damage of the scroll.
+#[cfg(feature = "images")]
+pub fn redraw_scroll_result(tty: &mut tty, ctx: &tty_ctx, failed: bool) {
+    let (TtyTarget::Pane(id) | TtyTarget::PanePending(id)) = ctx.target else {
+        return;
+    };
+    let pending = pane_window_id(id).and_then(|w| {
+        with_state(|st| {
+            st.windows.with_any(w, |win| {
+                win.scroll_pending.then_some((w, win.scroll_generation))
+            })
+        })
+        .flatten()
+    });
+    let Some((w, generation)) = pending else {
+        return;
+    };
+    if tty.scroll_window != Some(w) || tty.scroll_generation != generation {
+        tty.scroll_window = Some(w);
+        tty.scroll_generation = generation;
+        tty.scroll_failed = false;
+    }
+    tty.scroll_failed |= failed;
+}
+
+/// Did the terminal of the client do all the scrolls of the pending damage of the window itself,
+/// and do its images move with its text?
+#[cfg(feature = "images")]
+fn redraw_client_scrolled(cid: ClientId, w: WindowId) -> bool {
+    let Some(generation) = with_state(|st| st.windows.with_any(w, |win| win.scroll_generation))
+    else {
+        return false;
+    };
+    with_state(|st| {
+        st.clients.with_mut_any(cid, |c| {
+            crate::image_draw::image_backend_scrolls(&mut c.tty)
+                && c.tty.scroll_window == Some(w)
+                && c.tty.scroll_generation == generation
+                && !c.tty.scroll_failed
+        })
+    }) == Some(true)
 }
 
 /// Does the cached scene of a client show this window?
@@ -2369,6 +2450,10 @@ pub fn redraw_client_damage(cid: ClientId) {
         }
         dctx.start();
         for rd in &damage {
+            #[cfg(feature = "images")]
+            if rd.scroll && redraw_client_scrolled(cid, w) {
+                continue;
+            }
             let (x0, y0) = (max(rd.x, ox), max(rd.y, oy));
             let x1 = min(rd.x + rd.sx, ox.saturating_add(sx));
             let y1 = min(rd.y + rd.sy, oy.saturating_add(sy));
@@ -2953,7 +3038,14 @@ mod tests {
     }
 
     fn rect(x: u32, y: u32, sx: u32, sy: u32) -> redraw_damage {
-        redraw_damage { x, y, sx, sy }
+        redraw_damage {
+            x,
+            y,
+            sx,
+            sy,
+            #[cfg(feature = "images")]
+            scroll: false,
+        }
     }
 
     #[test]

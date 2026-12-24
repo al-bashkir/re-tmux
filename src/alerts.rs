@@ -401,6 +401,10 @@ mod tests {
             new_ypixel: 0,
             redraw_scene_generation: 0,
             damage: Vec::new(),
+            #[cfg(feature = "images")]
+            scroll_generation: 0,
+            #[cfg(feature = "images")]
+            scroll_pending: false,
             menu: None,
             menu_last_px: 0,
             menu_last_py: 0,
